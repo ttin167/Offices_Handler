@@ -92,6 +92,26 @@ def diff_token_sequences(
     return diff_chunks
 
 
+def _build_rpr_xml(font_name: Optional[str], font_size_pt: Optional[float]) -> str:
+    if not font_name and not font_size_pt:
+        return ""
+    xml = "<w:rPr>"
+    if font_name:
+        safe_fn = (
+            str(font_name)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
+        xml += f'<w:rFonts w:ascii="{safe_fn}" w:hAnsi="{safe_fn}" w:eastAsia="{safe_fn}" w:cs="{safe_fn}"/>'
+    if font_size_pt:
+        half_pts = int(round(font_size_pt * 2))
+        xml += f'<w:sz w:val="{half_pts}"/><w:szCs w:val="{half_pts}"/>'
+    xml += "</w:rPr>"
+    return xml
+
+
 def create_ins_element(
     text: str,
     change_id: int,
@@ -104,24 +124,15 @@ def create_ins_element(
     Build an OpenXML <w:ins> element containing inserted text (ERR_DOCX_008 compliant).
     """
     ins_xml = f'<w:ins {nsdecls("w")} w:id="{change_id}" w:author="{author}" w:date="{date_str}">'
-    ins_xml += '<w:r>'
-    if font_name or font_size_pt:
-        ins_xml += '<w:rPr>'
-        if font_name:
-            ins_xml += f'<w:rFonts w:ascii="{font_name}" w:hAnsi="{font_name}"/>'
-        if font_size_pt:
-            half_pts = int(round(font_size_pt * 2))
-            ins_xml += f'<w:sz w:val="{half_pts}"/>'
-        ins_xml += '</w:rPr>'
-    
-    # Escape XML special characters
+    ins_xml += "<w:r>" + _build_rpr_xml(font_name, font_size_pt)
+
     safe_text = (
         text.replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     )
     ins_xml += f'<w:t xml:space="preserve">{safe_text}</w:t>'
-    ins_xml += '</w:r></w:ins>'
+    ins_xml += "</w:r></w:ins>"
     return parse_xml(ins_xml)
 
 
@@ -137,15 +148,7 @@ def create_del_element(
     Build an OpenXML <w:del> element containing deleted text using <w:delText> (ERR_DOCX_008 compliant).
     """
     del_xml = f'<w:del {nsdecls("w")} w:id="{change_id}" w:author="{author}" w:date="{date_str}">'
-    del_xml += '<w:r>'
-    if font_name or font_size_pt:
-        del_xml += '<w:rPr>'
-        if font_name:
-            del_xml += f'<w:rFonts w:ascii="{font_name}" w:hAnsi="{font_name}"/>'
-        if font_size_pt:
-            half_pts = int(round(font_size_pt * 2))
-            del_xml += f'<w:sz w:val="{half_pts}"/>'
-        del_xml += '</w:rPr>'
+    del_xml += "<w:r>" + _build_rpr_xml(font_name, font_size_pt)
 
     safe_text = (
         text.replace("&", "&amp;")
@@ -153,7 +156,7 @@ def create_del_element(
         .replace(">", "&gt;")
     )
     del_xml += f'<w:delText xml:space="preserve">{safe_text}</w:delText>'
-    del_xml += '</w:r></w:del>'
+    del_xml += "</w:r></w:del>"
     return parse_xml(del_xml)
 
 
@@ -163,15 +166,7 @@ def create_equal_run(
     font_size_pt: Optional[float] = None,
 ) -> Any:
     """Build a normal un-tracked run element."""
-    r_xml = f'<w:r {nsdecls("w")}>'
-    if font_name or font_size_pt:
-        r_xml += '<w:rPr>'
-        if font_name:
-            r_xml += f'<w:rFonts w:ascii="{font_name}" w:hAnsi="{font_name}"/>'
-        if font_size_pt:
-            half_pts = int(round(font_size_pt * 2))
-            r_xml += f'<w:sz w:val="{half_pts}"/>'
-        r_xml += '</w:rPr>'
+    r_xml = f'<w:r {nsdecls("w")}>' + _build_rpr_xml(font_name, font_size_pt)
 
     safe_text = (
         text.replace("&", "&amp;")
@@ -241,6 +236,8 @@ class RedlineDiffEngine:
         text_a: str,
         text_b: str,
         comment_text: Optional[str] = None,
+        font_name: Optional[str] = None,
+        font_size_pt: Optional[float] = None,
     ) -> Dict[str, int]:
         """
         Diff text_a and text_b, populating target_p._p with <w:ins>, <w:del>, and normal runs.
@@ -261,13 +258,20 @@ class RedlineDiffEngine:
                 continue
 
             if tag == "equal":
-                target_p._p.append(create_equal_run(chunk_text))
+                target_p._p.append(
+                    create_equal_run(chunk_text, font_name=font_name, font_size_pt=font_size_pt)
+                )
                 stats["equals"] += 1
             elif tag == "insert":
                 cid = self.id_gen.next_id()
                 target_p._p.append(
                     create_ins_element(
-                        chunk_text, cid, self.author, self.date_str
+                        chunk_text,
+                        cid,
+                        self.author,
+                        self.date_str,
+                        font_name=font_name,
+                        font_size_pt=font_size_pt,
                     )
                 )
                 stats["insertions"] += 1
@@ -275,7 +279,12 @@ class RedlineDiffEngine:
                 cid = self.id_gen.next_id()
                 target_p._p.append(
                     create_del_element(
-                        chunk_text, cid, self.author, self.date_str
+                        chunk_text,
+                        cid,
+                        self.author,
+                        self.date_str,
+                        font_name=font_name,
+                        font_size_pt=font_size_pt,
                     )
                 )
                 stats["deletions"] += 1
@@ -304,8 +313,29 @@ class RedlineDiffEngine:
         if not os.path.exists(doc_b_path):
             raise FileNotFoundError(f"Revised document not found: {doc_b_path}")
 
+        from core.docx.design_system import (
+            DocxTheme,
+            apply_document_typography,
+            configure_document_page_setup,
+            resolve_document_font,
+            set_cell_properties_clean,
+        )
+
         doc_a = Document(doc_a_path)
         doc_b = Document(doc_b_path)
+
+        base_font = resolve_document_font(
+            doc_b, fallback=resolve_document_font(doc_a, fallback="Calibri")
+        )
+        base_size_pt = 11.0
+        for src_doc in (doc_b, doc_a):
+            try:
+                sz = src_doc.styles["Normal"].font.size
+                if sz is not None:
+                    base_size_pt = float(sz.pt)
+                    break
+            except Exception:
+                pass
 
         out_doc = Document()
         if len(out_doc.paragraphs) > 0:
@@ -313,6 +343,34 @@ class RedlineDiffEngine:
             p_parent = p_elem.getparent()
             if p_parent is not None:
                 p_parent.remove(p_elem)
+
+        # Inherit A4 defaults and source section geometry cleanly
+        configure_document_page_setup(out_doc, page_size="A4", margins_cm=(2.0, 2.0, 2.5, 2.0))
+        src_sec = doc_b.sections[0] if doc_b.sections else (doc_a.sections[0] if doc_a.sections else None)
+        if src_sec is not None and out_doc.sections:
+            out_sec = out_doc.sections[0]
+            for dim_attr in (
+                "page_width",
+                "page_height",
+                "top_margin",
+                "bottom_margin",
+                "left_margin",
+                "right_margin",
+            ):
+                val = getattr(src_sec, dim_attr, None)
+                if val is not None:
+                    try:
+                        setattr(out_sec, dim_attr, val)
+                    except Exception:
+                        pass
+
+        diff_theme = DocxTheme(
+            name="redline_diff",
+            font_primary=base_font,
+            font_heading=base_font,
+            body_size_pt=base_size_pt,
+        )
+        apply_document_typography(out_doc, theme=diff_theme, body_size_pt=base_size_pt, configure_page=False)
 
         total_stats = {
             "insertions_count": 0,
@@ -335,7 +393,9 @@ class RedlineDiffEngine:
             if tag == "equal":
                 for idx in range(alo, ahi):
                     new_p = out_doc.add_paragraph()
-                    self.diff_paragraph_pair(new_p, paras_a[idx], paras_a[idx])
+                    self.diff_paragraph_pair(
+                        new_p, paras_a[idx], paras_a[idx], font_name=base_font, font_size_pt=base_size_pt
+                    )
                     total_stats["equals_count"] += 1
                     total_stats["paragraphs_compared"] += 1
 
@@ -345,7 +405,12 @@ class RedlineDiffEngine:
                     cid = self.id_gen.next_id()
                     new_p._p.append(
                         create_del_element(
-                            paras_a[idx], cid, self.author, self.date_str
+                            paras_a[idx],
+                            cid,
+                            self.author,
+                            self.date_str,
+                            font_name=base_font,
+                            font_size_pt=base_size_pt,
                         )
                     )
                     total_stats["deletions_count"] += 1
@@ -357,7 +422,12 @@ class RedlineDiffEngine:
                     cid = self.id_gen.next_id()
                     new_p._p.append(
                         create_ins_element(
-                            paras_b[idx], cid, self.author, self.date_str
+                            paras_b[idx],
+                            cid,
+                            self.author,
+                            self.date_str,
+                            font_name=base_font,
+                            font_size_pt=base_size_pt,
                         )
                     )
                     total_stats["insertions_count"] += 1
@@ -375,7 +445,12 @@ class RedlineDiffEngine:
                         cmt = user_comments[comment_idx].get("text")
                         comment_idx += 1
                     p_stats = self.diff_paragraph_pair(
-                        new_p, paras_a[alo + k], paras_b[blo + k], comment_text=cmt
+                        new_p,
+                        paras_a[alo + k],
+                        paras_b[blo + k],
+                        comment_text=cmt,
+                        font_name=base_font,
+                        font_size_pt=base_size_pt,
                     )
                     total_stats["insertions_count"] += p_stats["insertions"]
                     total_stats["deletions_count"] += p_stats["deletions"]
@@ -388,7 +463,12 @@ class RedlineDiffEngine:
                         cid = self.id_gen.next_id()
                         new_p._p.append(
                             create_del_element(
-                                paras_a[alo + k], cid, self.author, self.date_str
+                                paras_a[alo + k],
+                                cid,
+                                self.author,
+                                self.date_str,
+                                font_name=base_font,
+                                font_size_pt=base_size_pt,
                             )
                         )
                         total_stats["deletions_count"] += 1
@@ -399,7 +479,12 @@ class RedlineDiffEngine:
                         cid = self.id_gen.next_id()
                         new_p._p.append(
                             create_ins_element(
-                                paras_b[blo + k], cid, self.author, self.date_str
+                                paras_b[blo + k],
+                                cid,
+                                self.author,
+                                self.date_str,
+                                font_name=base_font,
+                                font_size_pt=base_size_pt,
                             )
                         )
                         total_stats["insertions_count"] += 1
@@ -419,7 +504,9 @@ class RedlineDiffEngine:
 
             new_tbl = out_doc.add_table(rows=num_rows, cols=num_cols)
             new_tbl.style = "Table Grid"
+            new_tbl.autofit = False
 
+            tbl_font_pt = max(8.5, base_size_pt - 1.5)
             for r_idx, row_b in enumerate(tbl_b.rows):
                 trPr = new_tbl.rows[r_idx]._tr.get_or_add_trPr()
                 trPr.append(parse_xml(f'<w:cantSplit {nsdecls("w")}/>'))
@@ -440,8 +527,17 @@ class RedlineDiffEngine:
                     text_b = cell_b.text
 
                     target_cell = new_tbl.rows[r_idx].cells[c_idx]
+                    set_cell_properties_clean(
+                        target_cell._tc,
+                        border_color="CBD5E1",
+                        fill_hex=("F1F5F9" if r_idx == 0 else None),
+                        margins_dxa=(100, 100, 140, 140),
+                        valign="center",
+                    )
                     p = target_cell.paragraphs[0]
-                    p_stats = self.diff_paragraph_pair(p, text_a, text_b)
+                    p_stats = self.diff_paragraph_pair(
+                        p, text_a, text_b, font_name=base_font, font_size_pt=tbl_font_pt
+                    )
                     total_stats["insertions_count"] += p_stats["insertions"]
                     total_stats["deletions_count"] += p_stats["deletions"]
 

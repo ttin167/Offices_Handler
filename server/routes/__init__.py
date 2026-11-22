@@ -14,6 +14,10 @@ from . import doc_routes
 from . import copilot_routes
 from . import xlsx_routes
 from . import docx_routes
+from . import convert_routes
+from . import pdf_routes
+from . import visual_routes
+from . import qa_routes
 
 __all__ = [
     "Router",

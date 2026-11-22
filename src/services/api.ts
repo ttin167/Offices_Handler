@@ -7,6 +7,8 @@ import type {
   JobStatusResponse,
   JobSubmitResponse,
   MaintenanceReport,
+  RagDocumentItem,
+  RagSearchChunk,
   SessionPurgeResponse,
   SystemVitals,
   UploadResponse,
@@ -258,6 +260,29 @@ export async function getCopilotStatus(): Promise<CopilotStatusResponse> {
 
 export async function indexFileForRag(filePath: string): Promise<Record<string, unknown>> {
   return apiPost<Record<string, unknown>>('/api/copilot/index', { file_path: filePath });
+}
+
+export async function listRagDocuments(): Promise<RagDocumentItem[]> {
+  const res = await apiGet<{ success?: boolean; documents?: RagDocumentItem[] }>('/api/copilot/documents');
+  return res.documents || [];
+}
+
+export async function deleteRagDocument(docId: string): Promise<{ success: boolean; removed?: boolean }> {
+  return apiDelete<{ success: boolean; removed?: boolean }>(
+    `/api/copilot/documents/${encodeURIComponent(docId)}`
+  );
+}
+
+export async function clearRagDocuments(): Promise<{ success: boolean; removed_documents?: number }> {
+  return apiPost<{ success: boolean; removed_documents?: number }>('/api/copilot/clear', {});
+}
+
+export async function searchRagChunks(query: string, topK = 5): Promise<RagSearchChunk[]> {
+  const res = await apiPost<{ results?: RagSearchChunk[] }>('/api/copilot/search', {
+    query,
+    top_k: topK,
+  });
+  return res.results || [];
 }
 
 export async function chatCopilot(payload: {

@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "build": "vite build",
     "preview": "vite preview",
+    "test:e2e": "playwright test",
     "bump": "python tools/bump_version.py",
     "bump:patch": "python tools/bump_version.py patch",
     "bump:minor": "python tools/bump_version.py minor",
@@ -22,6 +23,7 @@
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",

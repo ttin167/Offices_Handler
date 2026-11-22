@@ -35,6 +35,7 @@ export function ExcelReportingPage() {
   // To Brief
   const [excelFile, setExcelFile] = useState<SelectedFileInfo | null>(null);
   const [targetFormat, setTargetFormat] = useState<'docx' | 'pdf' | 'md'>('docx');
+  const [briefTheme, setBriefTheme] = useState<'modern_tech' | 'nghidinh30' | 'executive_classic'>('modern_tech');
   const [briefTitle, setBriefTitle] = useState('');
   const [includeKpi, setIncludeKpi] = useState(true);
 
@@ -101,6 +102,7 @@ export function ExcelReportingPage() {
           target_format: targetFormat,
           title: briefTitle.trim() || undefined,
           include_kpi_summary: includeKpi,
+          theme: briefTheme,
         });
         const sf = addSessionFile({
           filePath: res.output_path || res.filename,
@@ -198,7 +200,7 @@ export function ExcelReportingPage() {
                 onChange={(e) => setTargetFormat(e.target.value as 'docx' | 'pdf' | 'md')}
                 className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
               >
-                <option value="docx">Word Hành chính (.docx)</option>
+                <option value="docx">Word Báo cáo (.docx)</option>
                 <option value="pdf">PDF Trình ký (.pdf)</option>
                 <option value="md">Markdown (.md)</option>
               </select>
@@ -214,6 +216,22 @@ export function ExcelReportingPage() {
               />
             </div>
           </div>
+          {targetFormat !== 'md' ? (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Phong cách &amp; Phông chữ trình bày
+              </label>
+              <select
+                value={briefTheme}
+                onChange={(e) => setBriefTheme(e.target.value as 'modern_tech' | 'nghidinh30' | 'executive_classic')}
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+              >
+                <option value="modern_tech">Modern Tech (Calibri 11pt, bảng Navy, A4)</option>
+                <option value="nghidinh30">Nghị định 30 (Times New Roman 13pt, A4)</option>
+                <option value="executive_classic">Executive Classic (Times New Roman, bảng Navy, A4)</option>
+              </select>
+            </div>
+          ) : null}
           <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
             <input type="checkbox" checked={includeKpi} onChange={(e) => setIncludeKpi(e.target.checked)} />
             <span>Tự động tổng hợp chỉ số KPI (Tổng / Trung bình / Min / Max) bằng Dual-Formula Evaluator</span>

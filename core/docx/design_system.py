@@ -3,16 +3,21 @@ core.docx.design_system — Centralized Enterprise Document Design System & Prem
 
 Implements:
 1. Multi-Theme Registry:
-   - 'modern_tech' (Default): Clean Slate/Indigo theme (Inter / Segoe UI / Aptos, #0F172A, #2563EB, #E2E8F0).
+   - 'modern_tech' (Default): Clean Slate/Indigo theme (Calibri / Consolas, #0F172A, #2563EB, #E2E8F0).
    - 'executive_classic': Formal Corporate Report (Times New Roman, #0F294A, #881337).
    - 'nghidinh30': Vietnam Administrative Standard (Decree 30/2020/ND-CP).
-2. Executive Cover Page Builder (Modern Bauhaus accent bar, metadata grid card, clean typography).
-3. Native Dynamic Table of Contents (Word TOC field with F9 update capability).
-4. Dual Header/Footer Injector (Right-aligned title header + 'Trang X / Y' page numbering footer).
-5. High-Impact Callout Cards (NOTE, TIP, WARNING, IMPORTANT) with colored accent borders and soft background.
-6. Fenced Code Block Cards with language badges and Consolas typography.
-7. Modern Clean Studio Table Engine (6pt/8pt cell padding, ultra-thin borders, intelligent data auto-alignment).
-8. Template Token Formatters (Currency, Dates, Number formatting).
+2. Deep OpenXML Font Binding & Page Layout (`set_element_rfonts`, `apply_run_font`, `apply_document_typography`):
+   - Strips theme font/color locks (`w:asciiTheme`, `w:hAnsiTheme`, `w:themeColor`) and binds all 4 font
+     channels (`w:ascii`, `w:hAnsi`, `w:eastAsia`, `w:cs`) across `docDefaults`, Styles, and Runs so
+     Vietnamese diacritics never fall back to mismatched fonts across Word and LibreOffice.
+   - Enforces ECMA-376 `<w:tcPr>` element ordering (`tcBorders` -> `shd` -> `tcMar` -> `vAlign`).
+3. Executive Cover Page Builder (Modern Bauhaus accent bar, metadata grid card, clean typography).
+4. Native Dynamic Table of Contents (Word TOC field with F9 update capability).
+5. Dual Header/Footer Injector (Right-aligned title header + 'Trang X / Y' page numbering footer).
+6. High-Impact Callout Cards (NOTE, TIP, WARNING, IMPORTANT) with colored accent borders and soft background.
+7. Fenced Code Block Cards with language badges and monospace typography.
+8. Modern Clean Studio Table Engine (6pt/8pt cell padding, ultra-thin borders, intelligent data auto-alignment).
+9. Template Token Formatters (Currency, Dates, Number formatting, Vietnamese words).
 """
 
 from __future__ import annotations
@@ -42,9 +47,10 @@ NS_W = nsdecls("w")
 @dataclass
 class DocxTheme:
     name: str
-    font_primary: str = "Segoe UI"
-    font_heading: str = "Segoe UI"
+    font_primary: str = "Calibri"
+    font_heading: str = "Calibri"
     font_code: str = "Consolas"
+    body_size_pt: float = 11.0
     
     # Color Palette (Hex without #)
     color_primary: str = "0F172A"       # Deep Slate / Dark Title
@@ -63,14 +69,14 @@ class DocxTheme:
     table_pad_right_pt: float = 8.0
 
     # Margins (Centimeters)
-    margin_top_cm: float = 2.2
-    margin_bottom_cm: float = 2.2
+    margin_top_cm: float = 2.0
+    margin_bottom_cm: float = 2.0
     margin_left_cm: float = 2.5
     margin_right_cm: float = 2.0
 
     # Line & Paragraph Spacing
-    line_spacing: float = 1.18
-    space_after_pt: float = 4.0
+    line_spacing: float = 1.2
+    space_after_pt: float = 5.0
 
     def hex_to_rgb(self, hex_val: str) -> RGBColor:
         clean = hex_val.lstrip("#")
@@ -81,9 +87,10 @@ class DocxTheme:
 
 THEME_MODERN_TECH = DocxTheme(
     name="modern_tech",
-    font_primary="Segoe UI",
-    font_heading="Segoe UI",
+    font_primary="Calibri",
+    font_heading="Calibri",
     font_code="Consolas",
+    body_size_pt=11.0,
     color_primary="0F172A",
     color_accent="2563EB",
     color_body="1E293B",
@@ -96,12 +103,12 @@ THEME_MODERN_TECH = DocxTheme(
     table_pad_bottom_pt=6.0,
     table_pad_left_pt=8.0,
     table_pad_right_pt=8.0,
-    margin_top_cm=2.2,
-    margin_bottom_cm=2.2,
+    margin_top_cm=2.0,
+    margin_bottom_cm=2.0,
     margin_left_cm=2.5,
     margin_right_cm=2.0,
-    line_spacing=1.18,
-    space_after_pt=4.0,
+    line_spacing=1.2,
+    space_after_pt=5.0,
 )
 
 THEME_EXECUTIVE_CLASSIC = DocxTheme(
@@ -109,6 +116,7 @@ THEME_EXECUTIVE_CLASSIC = DocxTheme(
     font_primary="Times New Roman",
     font_heading="Times New Roman",
     font_code="Courier New",
+    body_size_pt=12.0,
     color_primary="0F294A",
     color_accent="881337",
     color_body="000000",
@@ -134,6 +142,7 @@ THEME_NGHIDINH30 = DocxTheme(
     font_primary="Times New Roman",
     font_heading="Times New Roman",
     font_code="Courier New",
+    body_size_pt=13.0,
     color_primary="000000",
     color_accent="000000",
     color_body="000000",
@@ -149,20 +158,26 @@ THEME_NGHIDINH30 = DocxTheme(
     margin_top_cm=2.0,
     margin_bottom_cm=2.0,
     margin_left_cm=3.0,
-    margin_right_cm=1.8,
-    line_spacing=1.35,
+    margin_right_cm=2.0,
+    line_spacing=1.3,
     space_after_pt=6.0,
 )
 
 THEME_REGISTRY: Dict[str, DocxTheme] = {
     "modern_tech": THEME_MODERN_TECH,
     "modern": THEME_MODERN_TECH,
+    "modern_report": THEME_MODERN_TECH,
     "default": THEME_MODERN_TECH,
     "executive_classic": THEME_EXECUTIVE_CLASSIC,
     "executive": THEME_EXECUTIVE_CLASSIC,
     "classic": THEME_EXECUTIVE_CLASSIC,
+    "corporate_report": THEME_EXECUTIVE_CLASSIC,
+    "academic_thesis": THEME_EXECUTIVE_CLASSIC,
+    "academic": THEME_EXECUTIVE_CLASSIC,
     "nghidinh30": THEME_NGHIDINH30,
     "nd30": THEME_NGHIDINH30,
+    "nd30_hanh_chinh": THEME_NGHIDINH30,
+    "nd30_report": THEME_NGHIDINH30,
 }
 
 
@@ -172,6 +187,379 @@ def get_theme(name: Optional[str] = None) -> DocxTheme:
         return THEME_MODERN_TECH
     key = name.strip().lower().replace("-", "_")
     return THEME_REGISTRY.get(key, THEME_MODERN_TECH)
+
+
+# ---------------------------------------------------------------------------
+# 1.5. Deep OpenXML Font Binding, Page Setup & Schema-Safe Element Helpers
+# ---------------------------------------------------------------------------
+
+CODE_FONT_NAMES = {
+    "consolas",
+    "courier new",
+    "monospace",
+    "cascadia code",
+    "fira code",
+    "jetbrains mono",
+}
+
+SYMBOL_FONT_NAMES = {
+    "segoe ui symbol",
+    "segoe ui emoji",
+    "wingdings",
+    "symbol",
+    "dejavu sans",
+    "noto color emoji",
+    "cambria math",
+}
+
+
+def set_element_rfonts(rPr: Any, font_name: str) -> None:
+    """
+    Bind all 4 OpenXML font channels (`ascii`, `hAnsi`, `eastAsia`, `cs`) on `<w:rPr>`
+    and strip any theme-font attributes (`asciiTheme`, `hAnsiTheme`, etc.) so Vietnamese
+    diacritics never silently fall back to mismatched system fonts.
+    """
+    if rPr is None or not font_name:
+        return
+    for existing in rPr.findall(qn("w:rFonts")):
+        rPr.remove(existing)
+    rFonts = OxmlElement("w:rFonts")
+    for attr in ("ascii", "hAnsi", "eastAsia", "cs"):
+        rFonts.set(qn(f"w:{attr}"), font_name)
+
+    # ECMA-376 <w:rPr>: <w:rStyle> (if present) precedes <w:rFonts>
+    r_style = rPr.find(qn("w:rStyle"))
+    if r_style is not None:
+        r_style.addnext(rFonts)
+    else:
+        rPr.insert(0, rFonts)
+
+
+def _strip_color_theme_attrs(rPr: Any) -> None:
+    """Remove Word themeColor locks from <w:color> inside <w:rPr>."""
+    if rPr is None:
+        return
+    for clr in rPr.findall(qn("w:color")):
+        for attr in ("themeColor", "themeTint", "themeShade"):
+            q_attr = qn(f"w:{attr}")
+            if q_attr in clr.attrib:
+                del clr.attrib[q_attr]
+
+
+def apply_run_font(
+    run: Any,
+    font_name: str,
+    size_pt: Optional[float] = None,
+    bold: Optional[bool] = None,
+    italic: Optional[bool] = None,
+    color_rgb: Optional[RGBColor] = None,
+) -> Any:
+    """Apply font family (4 OpenXML channels), size, weight, and color cleanly to a Run."""
+    if font_name:
+        run.font.name = font_name
+        set_element_rfonts(run._r.get_or_add_rPr(), font_name)
+    if size_pt is not None:
+        run.font.size = Pt(float(size_pt))
+    if bold is not None:
+        run.bold = bool(bold)
+    if italic is not None:
+        run.italic = bool(italic)
+    if color_rgb is not None:
+        run.font.color.rgb = color_rgb
+        _strip_color_theme_attrs(run._r.get_or_add_rPr())
+    return run
+
+
+def resolve_document_font(doc: DocumentType, fallback: str = "Calibri") -> str:
+    """Detect the effective base font family of a Document from Normal style or docDefaults."""
+    try:
+        normal_st = doc.styles["Normal"]
+        rPr = normal_st._element.find(qn("w:rPr"))
+        if rPr is not None:
+            rf = rPr.find(qn("w:rFonts"))
+            if rf is not None:
+                for attr in ("w:ascii", "w:hAnsi", "w:cs"):
+                    val = rf.get(qn(attr))
+                    if val and val.strip():
+                        return val.strip()
+        if normal_st.font.name:
+            return normal_st.font.name
+    except Exception:
+        pass
+
+    try:
+        styles_el = doc.styles.element
+        doc_defaults = styles_el.find(qn("w:docDefaults"))
+        if doc_defaults is not None:
+            rPr_def = doc_defaults.find(qn("w:rPrDefault"))
+            if rPr_def is not None:
+                rPr = rPr_def.find(qn("w:rPr"))
+                if rPr is not None:
+                    rf = rPr.find(qn("w:rFonts"))
+                    if rf is not None:
+                        for attr in ("w:ascii", "w:hAnsi", "w:cs"):
+                            val = rf.get(qn(attr))
+                            if val and val.strip():
+                                return val.strip()
+    except Exception:
+        pass
+
+    return fallback
+
+
+def set_cell_properties_clean(
+    tc_elem: Any,
+    *,
+    border_color: Optional[str] = None,
+    border_sz: str = "4",
+    borders_xml: Optional[str] = None,
+    fill_hex: Optional[str] = None,
+    margins_dxa: Optional[Tuple[int, int, int, int]] = None,
+    valign: Optional[str] = None,
+) -> None:
+    """
+    Update `<w:tcPr>` cell borders, shading, margins, and vertical alignment without
+    creating duplicate tags and strictly preserving ECMA-376 element ordering:
+    `tcW` -> `gridSpan`/`hMerge`/`vMerge` -> `tcBorders` -> `shd` -> `tcMar` -> `vAlign`.
+    """
+    tcPr = tc_elem.get_or_add_tcPr()
+
+    if borders_xml is not None or border_color is not None:
+        for old in tcPr.findall(qn("w:tcBorders")):
+            tcPr.remove(old)
+    if fill_hex is not None:
+        for old in tcPr.findall(qn("w:shd")):
+            tcPr.remove(old)
+    if margins_dxa is not None:
+        for old in tcPr.findall(qn("w:tcMar")):
+            tcPr.remove(old)
+    if valign is not None:
+        for old in tcPr.findall(qn("w:vAlign")):
+            tcPr.remove(old)
+
+    # Preserve non-managed properties in their natural ECMA-376 slots
+    new_nodes: List[Any] = []
+    if borders_xml is not None:
+        new_nodes.append(parse_xml(borders_xml))
+    elif border_color is not None:
+        clean_bc = border_color.lstrip("#")
+        new_nodes.append(
+            parse_xml(
+                f'<w:tcBorders {NS_W}>'
+                f'  <w:top w:val="single" w:sz="{border_sz}" w:space="0" w:color="{clean_bc}"/>'
+                f'  <w:left w:val="single" w:sz="{border_sz}" w:space="0" w:color="{clean_bc}"/>'
+                f'  <w:bottom w:val="single" w:sz="{border_sz}" w:space="0" w:color="{clean_bc}"/>'
+                f'  <w:right w:val="single" w:sz="{border_sz}" w:space="0" w:color="{clean_bc}"/>'
+                f'</w:tcBorders>'
+            )
+        )
+
+    if fill_hex is not None:
+        clean_fill = fill_hex.lstrip("#").upper()
+        if len(clean_fill) == 8:
+            clean_fill = clean_fill[2:8]
+        new_nodes.append(
+            parse_xml(f'<w:shd {NS_W} w:val="clear" w:color="auto" w:fill="{clean_fill}"/>')
+        )
+
+    if margins_dxa is not None:
+        mt, mb, ml, mr = margins_dxa
+        new_nodes.append(
+            parse_xml(
+                f'<w:tcMar {NS_W}>'
+                f'  <w:top w:w="{mt}" w:type="dxa"/>'
+                f'  <w:bottom w:w="{mb}" w:type="dxa"/>'
+                f'  <w:left w:w="{ml}" w:type="dxa"/>'
+                f'  <w:right w:w="{mr}" w:type="dxa"/>'
+                f'</w:tcMar>'
+            )
+        )
+
+    if valign is not None:
+        new_nodes.append(parse_xml(f'<w:vAlign {NS_W} w:val="{valign}"/>'))
+
+    # Insert before trailing elements (hideMark / textDirection / tcFitText / existing vAlign)
+    after_tags = {qn("w:tcW"), qn("w:gridSpan"), qn("w:hMerge"), qn("w:vMerge")}
+    insert_idx = 0
+    for idx, child in enumerate(list(tcPr)):
+        if child.tag in after_tags:
+            insert_idx = idx + 1
+    for offset, node in enumerate(new_nodes):
+        tcPr.insert(insert_idx + offset, node)
+
+
+def configure_document_page_setup(
+    doc: DocumentType,
+    page_size: str = "A4",
+    margins_cm: Tuple[float, float, float, float] = (2.0, 2.0, 2.5, 2.0),
+) -> None:
+    """Apply consistent A4 (default) or Letter page geometry and margins across all sections."""
+    is_letter = str(page_size or "A4").strip().lower() == "letter"
+    top_cm, bottom_cm, left_cm, right_cm = margins_cm
+    for sec in doc.sections:
+        if is_letter:
+            sec.page_width = Inches(8.5)
+            sec.page_height = Inches(11.0)
+        else:
+            sec.page_width = Mm(210)
+            sec.page_height = Mm(297)
+        sec.top_margin = Cm(top_cm)
+        sec.bottom_margin = Cm(bottom_cm)
+        sec.left_margin = Cm(left_cm)
+        sec.right_margin = Cm(right_cm)
+
+
+def apply_document_typography(
+    doc: DocumentType,
+    theme: Optional[DocxTheme] = None,
+    *,
+    body_size_pt: Optional[float] = None,
+    line_spacing: Optional[float] = None,
+    space_after_pt: Optional[float] = None,
+    first_line_indent_cm: float = 0.0,
+    configure_page: bool = True,
+    page_size: str = "A4",
+    margins_cm: Optional[Tuple[float, float, float, float]] = None,
+    heading_sizes_pt: Optional[Dict[int, float]] = None,
+    heading_color_hex: Optional[str] = None,
+    body_color_hex: Optional[str] = None,
+) -> DocxTheme:
+    """
+    Configure full document-level OpenXML typography (`docDefaults`, `Normal`, `List Paragraph`,
+    `Title`, `Subtitle`, `Heading 1..6`) and page geometry so newly created or edited documents
+    share cohesive, clean typography without hidden theme font/color overrides.
+    """
+    th = theme or THEME_MODERN_TECH
+    eff_size = float(body_size_pt if body_size_pt is not None else th.body_size_pt)
+    eff_ls = float(line_spacing if line_spacing is not None else th.line_spacing)
+    eff_sa = float(space_after_pt if space_after_pt is not None else th.space_after_pt)
+    eff_body_hex = (body_color_hex or th.color_body).lstrip("#")
+    eff_head_hex = (heading_color_hex or th.color_primary).lstrip("#")
+    body_rgb = th.hex_to_rgb(eff_body_hex)
+    head_rgb = th.hex_to_rgb(eff_head_hex)
+
+    if configure_page:
+        eff_margins = margins_cm or (
+            th.margin_top_cm,
+            th.margin_bottom_cm,
+            th.margin_left_cm,
+            th.margin_right_cm,
+        )
+        configure_document_page_setup(doc, page_size=page_size, margins_cm=eff_margins)
+
+    # 1. Configure <w:docDefaults>/<w:rPrDefault>/<w:rPr>
+    try:
+        styles_el = doc.styles.element
+        doc_defaults = styles_el.find(qn("w:docDefaults"))
+        if doc_defaults is None:
+            doc_defaults = OxmlElement("w:docDefaults")
+            styles_el.insert(0, doc_defaults)
+        rPrDefault = doc_defaults.find(qn("w:rPrDefault"))
+        if rPrDefault is None:
+            rPrDefault = OxmlElement("w:rPrDefault")
+            doc_defaults.insert(0, rPrDefault)
+        def_rPr = rPrDefault.find(qn("w:rPr"))
+        if def_rPr is None:
+            def_rPr = OxmlElement("w:rPr")
+            rPrDefault.append(def_rPr)
+        set_element_rfonts(def_rPr, th.font_primary)
+
+        half_pts = str(int(round(eff_size * 2)))
+        for sz_tag in ("w:sz", "w:szCs"):
+            sz_el = def_rPr.find(qn(sz_tag))
+            if sz_el is None:
+                sz_el = OxmlElement(sz_tag)
+                def_rPr.append(sz_el)
+            sz_el.set(qn("w:val"), half_pts)
+    except Exception:
+        pass
+
+    # 2. Configure Base Body Styles
+    for st_name in ("Normal", "List Paragraph", "No Spacing"):
+        if st_name not in doc.styles:
+            continue
+        st = doc.styles[st_name]
+        st.font.name = th.font_primary
+        st.font.size = Pt(eff_size)
+        st.font.color.rgb = body_rgb
+        st_rPr = st._element.get_or_add_rPr()
+        set_element_rfonts(st_rPr, th.font_primary)
+        _strip_color_theme_attrs(st_rPr)
+        if st_name == "Normal":
+            st.paragraph_format.line_spacing = eff_ls
+            st.paragraph_format.space_before = Pt(0)
+            st.paragraph_format.space_after = Pt(eff_sa)
+            if first_line_indent_cm > 0:
+                st.paragraph_format.first_line_indent = Cm(first_line_indent_cm)
+
+    # 3. Configure Title / Subtitle
+    if "Title" in doc.styles:
+        t_st = doc.styles["Title"]
+        t_st.font.name = th.font_heading
+        t_st.font.size = Pt(round(eff_size + 9.0, 1))
+        t_st.font.bold = True
+        t_st.font.color.rgb = head_rgb
+        t_rPr = t_st._element.get_or_add_rPr()
+        set_element_rfonts(t_rPr, th.font_heading)
+        _strip_color_theme_attrs(t_rPr)
+        t_st.paragraph_format.space_before = Pt(6)
+        t_st.paragraph_format.space_after = Pt(10)
+
+    if "Subtitle" in doc.styles:
+        sub_st = doc.styles["Subtitle"]
+        sub_st.font.name = th.font_primary
+        sub_st.font.size = Pt(round(eff_size + 2.0, 1))
+        sub_st.font.italic = True
+        sub_st.font.color.rgb = th.hex_to_rgb(th.color_muted)
+        sub_rPr = sub_st._element.get_or_add_rPr()
+        set_element_rfonts(sub_rPr, th.font_primary)
+        _strip_color_theme_attrs(sub_rPr)
+
+    # 4. Configure Heading 1..6 Hierarchy
+    default_h_sizes: Dict[int, float] = (
+        {1: 14.0, 2: 13.0, 3: 13.0, 4: 13.0, 5: 13.0, 6: 13.0}
+        if th.name == "nghidinh30"
+        else {
+            1: round(eff_size + 5.0, 1),
+            2: round(eff_size + 2.5, 1),
+            3: round(eff_size + 1.0, 1),
+            4: round(eff_size, 1),
+            5: round(eff_size, 1),
+            6: round(max(10.0, eff_size - 0.5), 1),
+        }
+    )
+    if heading_sizes_pt:
+        default_h_sizes.update(heading_sizes_pt)
+
+    heading_spacing: Dict[int, Tuple[float, float]] = {
+        1: (14.0, 6.0),
+        2: (11.0, 4.0),
+        3: (8.0, 3.0),
+        4: (6.0, 2.0),
+        5: (5.0, 2.0),
+        6: (4.0, 2.0),
+    }
+
+    for lvl in range(1, 7):
+        st_name = f"Heading {lvl}"
+        if st_name not in doc.styles:
+            continue
+        h_st = doc.styles[st_name]
+        h_st.font.name = th.font_heading
+        h_st.font.size = Pt(default_h_sizes[lvl])
+        h_st.font.bold = True
+        h_st.font.italic = False
+        h_st.font.color.rgb = head_rgb
+        h_rPr = h_st._element.get_or_add_rPr()
+        set_element_rfonts(h_rPr, th.font_heading)
+        _strip_color_theme_attrs(h_rPr)
+        sb, sa = heading_spacing[lvl]
+        h_st.paragraph_format.space_before = Pt(sb)
+        h_st.paragraph_format.space_after = Pt(sa)
+        h_st.paragraph_format.line_spacing = 1.15
+        h_st.paragraph_format.keep_with_next = True
+
+    return th
 
 
 # ---------------------------------------------------------------------------
@@ -200,6 +588,8 @@ def build_cover_page(
     p_band.paragraph_format.space_before = Pt(12)
     p_band.paragraph_format.space_after = Pt(28)
     pPr = p_band._p.get_or_add_pPr()
+    for old_bdr in pPr.findall(qn("w:pBdr")):
+        pPr.remove(old_bdr)
     pBdr = parse_xml(
         f'<w:pBdr {NS_W}>'
         f'  <w:bottom w:val="single" w:sz="36" w:space="1" w:color="{th.color_accent}"/>'
@@ -212,30 +602,21 @@ def build_cover_page(
         p_org = doc.add_paragraph()
         p_org.paragraph_format.space_after = Pt(36)
         r_org = p_org.add_run(org.upper())
-        r_org.font.name = th.font_heading
-        r_org.font.size = Pt(10.5)
-        r_org.bold = True
-        r_org.font.color.rgb = th.hex_to_rgb(th.color_muted)
+        apply_run_font(r_org, th.font_heading, 10.5, bold=True, color_rgb=th.hex_to_rgb(th.color_muted))
 
     # Title
     p_title = doc.add_paragraph()
     p_title.paragraph_format.space_after = Pt(12)
     p_title.paragraph_format.line_spacing = 1.12
     r_title = p_title.add_run(title.upper())
-    r_title.font.name = th.font_heading
-    r_title.font.size = Pt(24)
-    r_title.bold = True
-    r_title.font.color.rgb = th.hex_to_rgb(th.color_primary)
+    apply_run_font(r_title, th.font_heading, 24.0, bold=True, color_rgb=th.hex_to_rgb(th.color_primary))
 
     # Subtitle
     if subtitle:
         p_sub = doc.add_paragraph()
         p_sub.paragraph_format.space_after = Pt(48)
         r_sub = p_sub.add_run(subtitle)
-        r_sub.font.name = th.font_primary
-        r_sub.font.size = Pt(13)
-        r_sub.italic = True
-        r_sub.font.color.rgb = th.hex_to_rgb(th.color_accent)
+        apply_run_font(r_sub, th.font_primary, 13.0, italic=True, color_rgb=th.hex_to_rgb(th.color_accent))
     else:
         doc.add_paragraph().paragraph_format.space_after = Pt(36)
 
@@ -249,15 +630,23 @@ def build_cover_page(
     t_card.autofit = False
 
     trPr_card = t_card.rows[0]._tr.get_or_add_trPr()
-    trPr_card.append(parse_xml(f'<w:tblHeader {NS_W}/>'))
-    trPr_card.append(parse_xml(f'<w:cantSplit {NS_W}/>'))
+    if trPr_card.find(qn("w:tblHeader")) is None:
+        trPr_card.append(parse_xml(f'<w:tblHeader {NS_W}/>'))
+    if trPr_card.find(qn("w:cantSplit")) is None:
+        trPr_card.append(parse_xml(f'<w:cantSplit {NS_W}/>'))
+
+    # Compute printable width safely for A4 or Letter sections
+    try:
+        sec0 = doc.sections[0]
+        usable_emu = int(sec0.page_width) - int(sec0.left_margin) - int(sec0.right_margin)
+        card_width = min(Inches(6.5), usable_emu) if usable_emu > 0 else Mm(160)
+    except Exception:
+        card_width = Mm(160)
 
     cell_card = t_card.cell(0, 0)
-    cell_card.width = Inches(6.5)
+    cell_card.width = card_width
 
-    tcPr = cell_card._tc.get_or_add_tcPr()
-    shd = parse_xml(f'<w:shd {NS_W} w:fill="{th.table_zebra_fill}"/>')
-    tcBorders = parse_xml(
+    card_borders_xml = (
         f'<w:tcBorders {NS_W}>'
         f'  <w:left w:val="single" w:sz="24" w:space="0" w:color="{th.color_accent}"/>'
         f'  <w:top w:val="single" w:sz="4" w:space="0" w:color="{th.table_border_color}"/>'
@@ -265,25 +654,18 @@ def build_cover_page(
         f'  <w:right w:val="single" w:sz="4" w:space="0" w:color="{th.table_border_color}"/>'
         f'</w:tcBorders>'
     )
-    tcMar = parse_xml(
-        f'<w:tcMar {NS_W}>'
-        f'  <w:top w:w="240" w:type="dxa"/>'
-        f'  <w:bottom w:w="240" w:type="dxa"/>'
-        f'  <w:left w:w="300" w:type="dxa"/>'
-        f'  <w:right w:w="300" w:type="dxa"/>'
-        f'</w:tcMar>'
+    set_cell_properties_clean(
+        cell_card._tc,
+        borders_xml=card_borders_xml,
+        fill_hex=th.table_zebra_fill,
+        margins_dxa=(240, 240, 300, 300),
     )
-    tcPr.append(shd)
-    tcPr.append(tcBorders)
-    tcPr.append(tcMar)
 
     p_c0 = cell_card.paragraphs[0]
     p_c0.paragraph_format.space_before = Pt(4)
     p_c0.paragraph_format.space_after = Pt(2)
     r_hdr = p_c0.add_run("THÔNG TIN HỒ SƠ TÀI LIỆU")
-    r_hdr.bold = True
-    r_hdr.font.size = Pt(10)
-    r_hdr.font.color.rgb = th.hex_to_rgb(th.color_primary)
+    apply_run_font(r_hdr, th.font_heading, 10.0, bold=True, color_rgb=th.hex_to_rgb(th.color_primary))
 
     meta_items = [
         ("Tác giả / Chủ biên:", author),
@@ -296,12 +678,9 @@ def build_cover_page(
         p_row.paragraph_format.space_before = Pt(1)
         p_row.paragraph_format.space_after = Pt(2)
         r_l = p_row.add_run(f"• {label} ")
-        r_l.bold = True
-        r_l.font.size = Pt(9.5)
-        r_l.font.color.rgb = th.hex_to_rgb(th.color_muted)
+        apply_run_font(r_l, th.font_primary, 9.5, bold=True, color_rgb=th.hex_to_rgb(th.color_muted))
         r_v = p_row.add_run(val)
-        r_v.font.size = Pt(9.5)
-        r_v.font.color.rgb = th.hex_to_rgb(th.color_body)
+        apply_run_font(r_v, th.font_primary, 9.5, color_rgb=th.hex_to_rgb(th.color_body))
 
     # End with clean page break
     doc.add_page_break()
@@ -328,24 +707,25 @@ def inject_native_toc(
     p_toc_title.paragraph_format.space_before = Pt(14)
     p_toc_title.paragraph_format.space_after = Pt(10)
     r_t = p_toc_title.add_run(title.upper())
-    r_t.font.name = th.font_heading
-    r_t.font.size = Pt(16)
-    r_t.bold = True
-    r_t.font.color.rgb = th.hex_to_rgb(th.color_primary)
+    apply_run_font(r_t, th.font_heading, 16.0, bold=True, color_rgb=th.hex_to_rgb(th.color_primary))
 
     p_field = doc.add_paragraph()
     p_field.paragraph_format.space_after = Pt(16)
     fldSimple = OxmlElement("w:fldSimple")
     fldSimple.set(qn("w:instr"), f'TOC \\o "1-{max_level}" \\h \\z \\u')
 
-    # Fallback initial prompt text inside field
+    # Fallback initial prompt text inside field (bound cleanly to 4 OpenXML font channels)
     r_fld = OxmlElement("w:r")
     rPr = OxmlElement("w:rPr")
-    i_el = OxmlElement("w:i")
-    rPr.append(i_el)
+    set_element_rfonts(rPr, th.font_primary)
+    rPr.append(OxmlElement("w:i"))
     color_el = OxmlElement("w:color")
     color_el.set(qn("w:val"), th.color_muted)
     rPr.append(color_el)
+    for sz_tag in ("w:sz", "w:szCs"):
+        sz_el = OxmlElement(sz_tag)
+        sz_el.set(qn("w:val"), "20")
+        rPr.append(sz_el)
     t_el = OxmlElement("w:t")
     t_el.text = "Nhấp chuột phải hoặc bấm F9 để cập nhật toàn bộ mục lục..."
     r_fld.append(rPr)
@@ -359,6 +739,29 @@ def inject_native_toc(
 # ---------------------------------------------------------------------------
 # 4. Dual Header & Footer with 'Trang X / Y' Native Fields
 # ---------------------------------------------------------------------------
+
+def _build_field_simple_xml(instr: str, font_name: str, color_hex: str, size_pt: float = 8.5, placeholder: str = "1") -> Any:
+    """Create a schema-clean `<w:fldSimple>` element with explicit 4-channel `<w:rFonts>` and size."""
+    fld = OxmlElement("w:fldSimple")
+    fld.set(qn("w:instr"), instr)
+    r_el = OxmlElement("w:r")
+    rPr = OxmlElement("w:rPr")
+    set_element_rfonts(rPr, font_name)
+    clr = OxmlElement("w:color")
+    clr.set(qn("w:val"), color_hex.lstrip("#"))
+    rPr.append(clr)
+    half_pts = str(int(round(size_pt * 2)))
+    for sz_tag in ("w:sz", "w:szCs"):
+        sz_el = OxmlElement(sz_tag)
+        sz_el.set(qn("w:val"), half_pts)
+        rPr.append(sz_el)
+    t_el = OxmlElement("w:t")
+    t_el.text = placeholder
+    r_el.append(rPr)
+    r_el.append(t_el)
+    fld.append(r_el)
+    return fld
+
 
 def setup_header_footer(
     doc: DocumentType,
@@ -375,34 +778,37 @@ def setup_header_footer(
     if confidentiality is not None:
         classification = confidentiality
     th = theme or THEME_MODERN_TECH
+    muted_rgb = th.hex_to_rgb(th.color_muted)
 
     for sec in doc.sections:
         # 1. Header
         if header_title:
             hp = sec.header.paragraphs[0] if sec.header.paragraphs else sec.header.add_paragraph()
             hp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            hp.paragraph_format.first_line_indent = Pt(0)
             hp.text = ""
             r_hdr = hp.add_run(header_title)
-            r_hdr.font.name = th.font_primary
-            r_hdr.font.size = Pt(8.5)
-            r_hdr.font.color.rgb = th.hex_to_rgb(th.color_muted)
+            apply_run_font(r_hdr, th.font_primary, 8.5, color_rgb=muted_rgb)
 
         # 2. Footer
         fp = sec.footer.paragraphs[0] if sec.footer.paragraphs else sec.footer.add_paragraph()
         fp.text = ""
         fp.paragraph_format.space_before = Pt(4)
         fp.paragraph_format.space_after = Pt(0)
+        fp.paragraph_format.first_line_indent = Pt(0)
 
         # Tab stop at right margin for 2-column footer (Left: Class, Right: Page X/Y)
         try:
-            pw = sec.page_width or Inches(8.5)
-            lm = sec.left_margin or Inches(1.0)
-            rm = sec.right_margin or Inches(1.0)
-            avail_w_twips = int((int(pw) - int(lm) - int(rm)) / 635)
+            pw = sec.page_width or Mm(210)
+            lm = sec.left_margin or Cm(2.5)
+            rm = sec.right_margin or Cm(2.0)
+            avail_w_twips = max(1440, int((int(pw) - int(lm) - int(rm)) / 635))
         except Exception:
-            avail_w_twips = 9360
+            avail_w_twips = 9355
 
         pPr = fp._p.get_or_add_pPr()
+        for old_tabs in pPr.findall(qn("w:tabs")):
+            pPr.remove(old_tabs)
         tabs_el = parse_xml(
             f'<w:tabs {NS_W}>'
             f'  <w:tab w:val="right" w:pos="{avail_w_twips}"/>'
@@ -412,44 +818,22 @@ def setup_header_footer(
 
         # Left label: Classification
         r_left = fp.add_run(classification.upper())
-        r_left.font.name = th.font_primary
-        r_left.font.size = Pt(8.5)
-        r_left.font.bold = True
-        r_left.font.color.rgb = th.hex_to_rgb(th.color_muted)
+        apply_run_font(r_left, th.font_primary, 8.5, bold=True, color_rgb=muted_rgb)
 
         # Tab separator
         r_tab = fp.add_run("\t")
+        apply_run_font(r_tab, th.font_primary, 8.5)
 
         # Right label: Trang {PAGE} / {NUMPAGES}
         r_pg_label = fp.add_run("Trang ")
-        r_pg_label.font.name = th.font_primary
-        r_pg_label.font.size = Pt(8.5)
-        r_pg_label.font.color.rgb = th.hex_to_rgb(th.color_muted)
+        apply_run_font(r_pg_label, th.font_primary, 8.5, color_rgb=muted_rgb)
 
-        # Dynamic PAGE field
-        fld_page = OxmlElement("w:fldSimple")
-        fld_page.set(qn("w:instr"), "PAGE")
-        r_p = OxmlElement("w:r")
-        t_p = OxmlElement("w:t")
-        t_p.text = "1"
-        r_p.append(t_p)
-        fld_page.append(r_p)
-        fp._p.append(fld_page)
+        fp._p.append(_build_field_simple_xml("PAGE", th.font_primary, th.color_muted, 8.5, "1"))
 
         r_sep = fp.add_run(" / ")
-        r_sep.font.name = th.font_primary
-        r_sep.font.size = Pt(8.5)
-        r_sep.font.color.rgb = th.hex_to_rgb(th.color_muted)
+        apply_run_font(r_sep, th.font_primary, 8.5, color_rgb=muted_rgb)
 
-        # Dynamic NUMPAGES field
-        fld_numpages = OxmlElement("w:fldSimple")
-        fld_numpages.set(qn("w:instr"), "NUMPAGES")
-        r_np = OxmlElement("w:r")
-        t_np = OxmlElement("w:t")
-        t_np.text = "1"
-        r_np.append(t_np)
-        fld_numpages.append(r_np)
-        fp._p.append(fld_numpages)
+        fp._p.append(_build_field_simple_xml("NUMPAGES", th.font_primary, th.color_muted, 8.5, "1"))
 
 
 # ---------------------------------------------------------------------------
@@ -469,9 +853,10 @@ CALLOUT_SPECS: Dict[str, Dict[str, str]] = {
 def render_inline_markdown_runs(
     paragraph: Any,
     text: str,
-    font_name: str = "Segoe UI",
+    font_name: str = "Calibri",
     font_size_pt: float = 9.5,
     color_rgb: Optional[RGBColor] = None,
+    font_code: str = "Consolas",
 ) -> None:
     """
     Renders inline markdown (bold **...**, italic *...*, code `...`) into docx runs.
@@ -487,10 +872,7 @@ def render_inline_markdown_runs(
             continue
         if c_part.startswith("`") and c_part.endswith("`") and len(c_part) >= 2:
             r = paragraph.add_run(c_part[1:-1])
-            r.font.name = "Consolas"
-            r.font.size = Pt(font_size_pt)
-            if color_rgb:
-                r.font.color.rgb = color_rgb
+            apply_run_font(r, font_code, font_size_pt, color_rgb=color_rgb)
             continue
 
         # Split by bold **...** and italic *...*
@@ -500,24 +882,13 @@ def render_inline_markdown_runs(
                 continue
             if tok.startswith("**") and tok.endswith("**") and len(tok) >= 4:
                 r = paragraph.add_run(tok[2:-2])
-                r.bold = True
-                r.font.name = font_name
-                r.font.size = Pt(font_size_pt)
-                if color_rgb:
-                    r.font.color.rgb = color_rgb
+                apply_run_font(r, font_name, font_size_pt, bold=True, color_rgb=color_rgb)
             elif tok.startswith("*") and tok.endswith("*") and len(tok) >= 2:
                 r = paragraph.add_run(tok[1:-1])
-                r.italic = True
-                r.font.name = font_name
-                r.font.size = Pt(font_size_pt)
-                if color_rgb:
-                    r.font.color.rgb = color_rgb
+                apply_run_font(r, font_name, font_size_pt, italic=True, color_rgb=color_rgb)
             else:
                 r = paragraph.add_run(tok)
-                r.font.name = font_name
-                r.font.size = Pt(font_size_pt)
-                if color_rgb:
-                    r.font.color.rgb = color_rgb
+                apply_run_font(r, font_name, font_size_pt, color_rgb=color_rgb)
 
 
 def build_callout_box(
@@ -541,15 +912,22 @@ def build_callout_box(
     tbl.autofit = False
 
     trPr_box = tbl.rows[0]._tr.get_or_add_trPr()
-    trPr_box.append(parse_xml(f'<w:tblHeader {NS_W}/>'))
-    trPr_box.append(parse_xml(f'<w:cantSplit {NS_W}/>'))
+    if trPr_box.find(qn("w:tblHeader")) is None:
+        trPr_box.append(parse_xml(f'<w:tblHeader {NS_W}/>'))
+    if trPr_box.find(qn("w:cantSplit")) is None:
+        trPr_box.append(parse_xml(f'<w:cantSplit {NS_W}/>'))
+
+    try:
+        sec0 = doc.sections[0]
+        usable_emu = int(sec0.page_width) - int(sec0.left_margin) - int(sec0.right_margin)
+        box_width = min(Inches(6.5), usable_emu) if usable_emu > 0 else Mm(160)
+    except Exception:
+        box_width = Mm(160)
 
     cell = tbl.cell(0, 0)
-    cell.width = Inches(6.5)
+    cell.width = box_width
 
-    tcPr = cell._tc.get_or_add_tcPr()
-    shd = parse_xml(f'<w:shd {NS_W} w:fill="{spec["fill"]}"/>')
-    tcBorders = parse_xml(
+    callout_borders_xml = (
         f'<w:tcBorders {NS_W}>'
         f'  <w:left w:val="single" w:sz="24" w:space="0" w:color="{spec["border"]}"/>'
         f'  <w:top w:val="none"/>'
@@ -557,21 +935,17 @@ def build_callout_box(
         f'  <w:bottom w:val="none"/>'
         f'</w:tcBorders>'
     )
-    tcMar = parse_xml(
-        f'<w:tcMar {NS_W}>'
-        f'  <w:top w:w="160" w:type="dxa"/>'
-        f'  <w:bottom w:w="160" w:type="dxa"/>'
-        f'  <w:left w:w="240" w:type="dxa"/>'
-        f'  <w:right w:w="240" w:type="dxa"/>'
-        f'</w:tcMar>'
+    set_cell_properties_clean(
+        cell._tc,
+        borders_xml=callout_borders_xml,
+        fill_hex=spec["fill"],
+        margins_dxa=(160, 160, 240, 240),
     )
-    tcPr.append(shd)
-    tcPr.append(tcBorders)
-    tcPr.append(tcMar)
 
     p0 = cell.paragraphs[0]
     p0.paragraph_format.space_before = Pt(3)
     p0.paragraph_format.space_after = Pt(2)
+    p0.paragraph_format.first_line_indent = Pt(0)
     header_label = title or spec["label"]
     icon_val = spec.get("icon", "").strip()
     if icon_val:
@@ -581,10 +955,7 @@ def build_callout_box(
     else:
         hdr_text = f"[{header_label}]"
     r_hdr = p0.add_run(hdr_text)
-    r_hdr.bold = True
-    r_hdr.font.name = th.font_heading
-    r_hdr.font.size = Pt(9.5)
-    r_hdr.font.color.rgb = th.hex_to_rgb(spec["border"])
+    apply_run_font(r_hdr, th.font_heading, 9.5, bold=True, color_rgb=th.hex_to_rgb(spec["border"]))
 
     lines = [content] if isinstance(content, str) else content
     for line in lines:
@@ -595,6 +966,7 @@ def build_callout_box(
         p.paragraph_format.space_before = Pt(1)
         p.paragraph_format.space_after = Pt(2)
         p.paragraph_format.line_spacing = 1.15
+        p.paragraph_format.first_line_indent = Pt(0)
 
         if render_fn is not None:
             render_fn(p, stripped)
@@ -605,6 +977,7 @@ def build_callout_box(
                 font_name=th.font_primary,
                 font_size_pt=9.5,
                 color_rgb=th.hex_to_rgb(th.color_body),
+                font_code=th.font_code,
             )
 
     # Empty paragraph spacer after table
@@ -638,45 +1011,38 @@ def build_code_card(
     tbl.autofit = False
 
     trPr_box = tbl.rows[0]._tr.get_or_add_trPr()
-    trPr_box.append(parse_xml(f'<w:tblHeader {NS_W}/>'))
-    trPr_box.append(parse_xml(f'<w:cantSplit {NS_W}/>'))
+    if trPr_box.find(qn("w:tblHeader")) is None:
+        trPr_box.append(parse_xml(f'<w:tblHeader {NS_W}/>'))
+    if trPr_box.find(qn("w:cantSplit")) is None:
+        trPr_box.append(parse_xml(f'<w:cantSplit {NS_W}/>'))
+
+    try:
+        sec0 = doc.sections[0]
+        usable_emu = int(sec0.page_width) - int(sec0.left_margin) - int(sec0.right_margin)
+        box_width = min(Inches(6.5), usable_emu) if usable_emu > 0 else Mm(160)
+    except Exception:
+        box_width = Mm(160)
 
     cell = tbl.cell(0, 0)
-    cell.width = Inches(6.5)
+    cell.width = box_width
 
-    tcPr = cell._tc.get_or_add_tcPr()
-    shd = parse_xml(f'<w:shd {NS_W} w:fill="F8FAFC"/>')
-    tcBorders = parse_xml(
-        f'<w:tcBorders {NS_W}>'
-        f'  <w:left w:val="single" w:sz="6" w:space="0" w:color="{th.table_border_color}"/>'
-        f'  <w:top w:val="single" w:sz="6" w:space="0" w:color="{th.table_border_color}"/>'
-        f'  <w:right w:val="single" w:sz="6" w:space="0" w:color="{th.table_border_color}"/>'
-        f'  <w:bottom w:val="single" w:sz="6" w:space="0" w:color="{th.table_border_color}"/>'
-        f'</w:tcBorders>'
+    set_cell_properties_clean(
+        cell._tc,
+        border_color=th.table_border_color,
+        border_sz="6",
+        fill_hex="F8FAFC",
+        margins_dxa=(160, 160, 220, 220),
     )
-    tcMar = parse_xml(
-        f'<w:tcMar {NS_W}>'
-        f'  <w:top w:w="160" w:type="dxa"/>'
-        f'  <w:bottom w:w="160" w:type="dxa"/>'
-        f'  <w:left w:w="220" w:type="dxa"/>'
-        f'  <w:right w:w="220" w:type="dxa"/>'
-        f'</w:tcMar>'
-    )
-    tcPr.append(shd)
-    tcPr.append(tcBorders)
-    tcPr.append(tcMar)
 
     p0 = cell.paragraphs[0]
     p0.paragraph_format.space_before = Pt(2)
     p0.paragraph_format.space_after = Pt(4)
+    p0.paragraph_format.first_line_indent = Pt(0)
 
     # Language badge pill
     lang_tag = actual_lang.strip().upper() if actual_lang else "CODE"
     r_lang = p0.add_run(f"[{lang_tag}]")
-    r_lang.bold = True
-    r_lang.font.name = th.font_code
-    r_lang.font.size = Pt(8.0)
-    r_lang.font.color.rgb = th.hex_to_rgb(th.color_accent)
+    apply_run_font(r_lang, th.font_code, 8.0, bold=True, color_rgb=th.hex_to_rgb(th.color_accent))
 
     # Code lines
     for line in actual_code.splitlines():
@@ -684,10 +1050,9 @@ def build_code_card(
         p_code.paragraph_format.space_before = Pt(0)
         p_code.paragraph_format.space_after = Pt(1)
         p_code.paragraph_format.line_spacing = 1.05
+        p_code.paragraph_format.first_line_indent = Pt(0)
         r_c = p_code.add_run(line if line else " ")
-        r_c.font.name = th.font_code
-        r_c.font.size = Pt(9.0)
-        r_c.font.color.rgb = th.hex_to_rgb(th.color_primary)
+        apply_run_font(r_c, th.font_code, 9.0, color_rgb=th.hex_to_rgb(th.color_primary))
 
     p_spacer = doc.add_paragraph()
     p_spacer.paragraph_format.space_after = Pt(6)
@@ -732,11 +1097,11 @@ def format_table_modern_clean(
     """
     Applies the Modern Clean Studio styling to any OpenXML table:
     - cantSplit on all rows, tblHeader on row 0.
-    - Ultra-thin borders (#E2E8F0).
+    - Ultra-thin borders (#E2E8F0) with ECMA-376 valid <w:tcPr> order.
     - Roomy cell padding (6pt top/bottom, 8pt left/right).
     - Theme header fill (#0F172A) with white bold text.
     - Zebra striping on alternating data rows (#F8FAFC).
-    - Intelligent alignment per column.
+    - Preserves inline monospace/symbol runs inside data cells.
     """
     th = theme or THEME_MODERN_TECH
     rows = table.rows
@@ -751,8 +1116,10 @@ def format_table_modern_clean(
             col_vals = [r.cells[c_idx].text for r in rows[1:] if c_idx < len(r.cells)]
             col_alignments.append(detect_column_alignment(col_vals))
 
-    pad_dxa_v = str(int(th.table_pad_top_pt * 20))
-    pad_dxa_h = str(int(th.table_pad_left_pt * 20))
+    pad_v_dxa = int(th.table_pad_top_pt * 20)
+    pad_h_dxa = int(th.table_pad_left_pt * 20)
+    header_txt_rgb = th.hex_to_rgb(th.table_header_text)
+    body_txt_rgb = th.hex_to_rgb(th.color_body)
 
     for r_idx, row in enumerate(rows):
         trPr = row._tr.get_or_add_trPr()
@@ -765,58 +1132,36 @@ def format_table_modern_clean(
         row_fill = th.table_header_fill if is_header else (th.table_zebra_fill if r_idx % 2 == 1 else "FFFFFF")
 
         for c_idx, cell in enumerate(row.cells):
-            tcPr = cell._tc.get_or_add_tcPr()
-
-            # Sequence: <w:shd> MUST precede <w:vAlign>
-            shd = parse_xml(f'<w:shd {NS_W} w:fill="{row_fill}"/>')
-            tcPr.append(shd)
-
-            if tcPr.find(qn("w:vAlign")) is None:
-                tcPr.append(parse_xml(f'<w:vAlign {NS_W} w:val="center"/>'))
-
-            # Subtle clean borders
-            borders = parse_xml(
-                f'<w:tcBorders {NS_W}>'
-                f'  <w:top w:val="single" w:sz="4" w:space="0" w:color="{th.table_border_color}"/>'
-                f'  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="{th.table_border_color}"/>'
-                f'  <w:left w:val="single" w:sz="4" w:space="0" w:color="{th.table_border_color}"/>'
-                f'  <w:right w:val="single" w:sz="4" w:space="0" w:color="{th.table_border_color}"/>'
-                f'</w:tcBorders>'
+            set_cell_properties_clean(
+                cell._tc,
+                border_color=th.table_border_color,
+                border_sz="4",
+                fill_hex=row_fill,
+                margins_dxa=(pad_v_dxa, pad_v_dxa, pad_h_dxa, pad_h_dxa),
+                valign="center",
             )
-            tcPr.append(borders)
 
-            # Padding
-            tcMar = parse_xml(
-                f'<w:tcMar {NS_W}>'
-                f'  <w:top w:w="{pad_dxa_v}" w:type="dxa"/>'
-                f'  <w:bottom w:w="{pad_dxa_v}" w:type="dxa"/>'
-                f'  <w:left w:w="{pad_dxa_h}" w:type="dxa"/>'
-                f'  <w:right w:w="{pad_dxa_h}" w:type="dxa"/>'
-                f'</w:tcMar>'
-            )
-            tcPr.append(tcMar)
-
-            # Apply paragraph alignment and font colors
+            # Apply paragraph alignment and font colors without destroying inline code/symbol runs
             for p in cell.paragraphs:
                 p.paragraph_format.space_before = Pt(1.5)
                 p.paragraph_format.space_after = Pt(1.5)
                 p.paragraph_format.line_spacing = 1.15
+                p.paragraph_format.first_line_indent = Pt(0)
 
                 if is_header:
                     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
                     for r in p.runs:
-                        r.bold = True
-                        r.font.name = th.font_heading
-                        r.font.size = Pt(9.5)
-                        r.font.color.rgb = th.hex_to_rgb(th.table_header_text)
+                        apply_run_font(r, th.font_heading, 9.5, bold=True, color_rgb=header_txt_rgb)
                 else:
                     if col_alignments and c_idx < len(col_alignments):
                         p.alignment = col_alignments[c_idx]
                     for r in p.runs:
-                        r.font.name = th.font_primary
-                        r.font.size = Pt(9.0)
-                        if not r.font.color.rgb:
-                            r.font.color.rgb = th.hex_to_rgb(th.color_body)
+                        cur_name = (r.font.name or "").strip().lower()
+                        target_color = None if r.font.color.rgb else body_txt_rgb
+                        if cur_name in CODE_FONT_NAMES or cur_name in SYMBOL_FONT_NAMES:
+                            apply_run_font(r, r.font.name or th.font_code, 9.0, color_rgb=target_color)
+                        else:
+                            apply_run_font(r, th.font_primary, 9.0, color_rgb=target_color)
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Calculator, CheckCircle2, FileCode2, Printer, ShieldAlert } from 'lucide-react';
+import { Calculator, CheckCircle2, FileCode2, Grid, Printer, ShieldAlert } from 'lucide-react';
 import { SplitWorkspace } from '../../components/layout/SplitWorkspace';
 import {
   Badge,
@@ -16,7 +16,7 @@ import { useToast } from '../../context/ToastContext';
 import { apiPost, buildDownloadUrl, buildPreviewUrl } from '../../services/api';
 import type { SessionFile } from '../../types/workspace';
 
-type TemplateToolMode = 'eval' | 'validate' | 'print_setup' | 'mutate';
+type TemplateToolMode = 'eval' | 'validate' | 'print_setup' | 'atomic' | 'mutate';
 
 interface ValidateResponse {
   success: boolean;
@@ -62,6 +62,16 @@ export function ExcelTemplatePage() {
 
   // Mutate
   const [patchJson, setPatchJson] = useState(DEFAULT_PATCH_JSON);
+
+  // Atomic Set-Cell & Insert-Rows
+  const [atomicOp, setAtomicOp] = useState<'set_cell' | 'insert_rows'>('set_cell');
+  const [atomicSheet, setAtomicSheet] = useState('');
+  const [cellCoord, setCellCoord] = useState('B5');
+  const [cellValue, setCellValue] = useState('');
+  const [insertStartRow, setInsertStartRow] = useState(8);
+  const [insertCount, setInsertCount] = useState(3);
+  const [protoRow, setProtoRow] = useState('');
+  const [shiftFormulas, setShiftFormulas] = useState(true);
 
   const [running, setRunning] = useState(false);
   const [outputSession, setOutputSession] = useState<SessionFile | null>(null);
@@ -125,6 +135,55 @@ export function ExcelTemplatePage() {
         setOutputSession(sf);
         setLastTitle('Đã chuẩn hóa Page Setup vừa khít khổ giấy in');
         toast.success('Cấu hình khổ in Excel thành công', res.filename);
+      } else if (mode === 'atomic') {
+        if (atomicOp === 'set_cell') {
+          if (!cellCoord.trim()) {
+            toast.warning('Thiếu tọa độ ô (ví dụ: B5)');
+            setRunning(false);
+            return;
+          }
+          const res = await apiPost<{ filename: string; output_path?: string; download_url?: string }>(
+            '/api/xlsx/set-cell',
+            {
+              file_path: excelFile.filePath,
+              sheet_name: atomicSheet.trim() || undefined,
+              coordinate: cellCoord.trim().toUpperCase(),
+              value: cellValue,
+            }
+          );
+          const sf = addSessionFile({
+            filePath: res.output_path || res.filename,
+            filename: res.filename,
+            previewUrl: buildPreviewUrl(res.filename),
+            downloadUrl: res.download_url || buildDownloadUrl(res.filename),
+            sourceLabel: `Sửa ô ${cellCoord.trim().toUpperCase()}`,
+          });
+          setOutputSession(sf);
+          setLastTitle(`Đã cập nhật ô ${cellCoord.trim().toUpperCase()} (giữ nguyên merged/style)`);
+          toast.success('Cập nhật ô Excel hoàn tất', res.filename);
+        } else {
+          const res = await apiPost<{ filename: string; output_path?: string; download_url?: string }>(
+            '/api/xlsx/insert-rows',
+            {
+              file_path: excelFile.filePath,
+              sheet_name: atomicSheet.trim() || undefined,
+              start_row: Math.max(1, Number(insertStartRow) || 1),
+              count: Math.max(1, Number(insertCount) || 1),
+              prototype_row: protoRow.trim() ? Number(protoRow.trim()) : undefined,
+              shift_formulas: shiftFormulas,
+            }
+          );
+          const sf = addSessionFile({
+            filePath: res.output_path || res.filename,
+            filename: res.filename,
+            previewUrl: buildPreviewUrl(res.filename),
+            downloadUrl: res.download_url || buildDownloadUrl(res.filename),
+            sourceLabel: `Chèn ${insertCount} dòng`,
+          });
+          setOutputSession(sf);
+          setLastTitle(`Đã chèn ${insertCount} dòng từ hàng ${insertStartRow} & dịch công thức AST`);
+          toast.success('Chèn dòng Excel hoàn tất', res.filename);
+        }
       } else {
         let parsedSpec: unknown = {};
         try {
@@ -197,6 +256,7 @@ export function ExcelTemplatePage() {
           { id: 'eval', label: 'Tính công thức AST', icon: <Calculator className="h-3.5 w-3.5" /> },
           { id: 'validate', label: 'Kiểm định 12 cổng', icon: <CheckCircle2 className="h-3.5 w-3.5" /> },
           { id: 'print_setup', label: 'Khổ in vừa trang', icon: <Printer className="h-3.5 w-3.5" /> },
+          { id: 'atomic', label: 'Sửa ô & Chèn dòng nhanh', icon: <Grid className="h-3.5 w-3.5" /> },
           { id: 'mutate', label: 'Điền JSON nâng cao', icon: <FileCode2 className="h-3.5 w-3.5" /> },
         ]}
       />
@@ -263,6 +323,119 @@ export function ExcelTemplatePage() {
                 <option value="portrait">Giấy Dọc (Portrait)</option>
               </select>
             </div>
+          </div>
+        ) : null}
+
+        {mode === 'atomic' ? (
+          <div className="space-y-3 text-xs">
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => setAtomicOp('set_cell')}
+                className={`rounded-lg px-2.5 py-1.5 font-medium ${
+                  atomicOp === 'set_cell'
+                    ? 'bg-emerald-600 text-white'
+                    : 'border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                }`}
+              >
+                Ghi Giá trị / Công thức 1 ô
+              </button>
+              <button
+                type="button"
+                onClick={() => setAtomicOp('insert_rows')}
+                className={`rounded-lg px-2.5 py-1.5 font-medium ${
+                  atomicOp === 'insert_rows'
+                    ? 'bg-emerald-600 text-white'
+                    : 'border border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                }`}
+              >
+                Chèn dòng &amp; Tịnh tiến Công thức
+              </button>
+            </div>
+
+            <div>
+              <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                Tên Sheet (để trống = Sheet đang mở)
+              </label>
+              <input
+                type="text"
+                value={atomicSheet}
+                onChange={(e) => setAtomicSheet(e.target.value)}
+                placeholder="VD: Sheet1"
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+
+            {atomicOp === 'set_cell' ? (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">Tọa độ ô</label>
+                  <input
+                    type="text"
+                    value={cellCoord}
+                    onChange={(e) => setCellCoord(e.target.value)}
+                    placeholder="B5"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono uppercase dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                    Giá trị hoặc Công thức (=SUM...)
+                  </label>
+                  <input
+                    type="text"
+                    value={cellValue}
+                    onChange={(e) => setCellValue(e.target.value)}
+                    placeholder="VD: 15000000 hoặc =SUM(B2:B4)"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">Từ hàng số</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={insertStartRow}
+                      onChange={(e) => setInsertStartRow(Number(e.target.value))}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">Số dòng chèn</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={insertCount}
+                      onChange={(e) => setInsertCount(Number(e.target.value))}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">Dòng mẫu style</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={protoRow}
+                      onChange={(e) => setProtoRow(e.target.value)}
+                      placeholder="Mặc định = dòng trước"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={shiftFormulas}
+                    onChange={(e) => setShiftFormulas(e.target.checked)}
+                  />
+                  <span>Tự động tịnh tiến công thức &amp; re-anchor biểu đồ bên dưới (ERR_XLSX_002)</span>
+                </label>
+              </div>
+            )}
           </div>
         ) : null}
 

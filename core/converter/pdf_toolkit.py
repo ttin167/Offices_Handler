@@ -206,22 +206,100 @@ def rotate_and_clean_pdf(
     }
 
 
-def _find_system_font() -> Optional[str]:
-    """Finds a common Unicode TrueType font on Windows, Linux, or macOS."""
-    candidates = [
-        r"C:\Windows\Fonts\arial.ttf",
-        r"C:\Windows\Fonts\times.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/Library/Fonts/Arial.ttf",
-    ]
+def _find_system_font(prefer_serif: bool = False) -> Optional[str]:
+    """Finds a Unicode TrueType font (Full Vietnamese diacritics) on Windows, Linux, or macOS."""
+    if prefer_serif:
+        candidates = [
+            r"C:\Windows\Fonts\times.ttf",
+            r"C:\Windows\Fonts\georgia.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+        ]
+    else:
+        candidates = [
+            r"C:\Windows\Fonts\calibri.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            r"C:\Windows\Fonts\times.ttf",
+            "/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/Library/Fonts/Arial.ttf",
+        ]
     for c in candidates:
         if os.path.isfile(c):
             return c
     return None
+
+
+def _measure_text_width(text: str, fontsize: float, fontfile: Optional[str] = None) -> float:
+    """Measure exact advance width of text using embedded TrueType metrics when available."""
+    if fontfile:
+        try:
+            return float(fitz.Font(fontfile=fontfile).text_length(text, fontsize=fontsize))
+        except Exception:
+            pass
+    try:
+        return float(fitz.get_text_length(text, fontname="helv", fontsize=fontsize))
+    except Exception:
+        return len(text) * (fontsize * 0.5)
+
+
+def _insert_textbox_autofit(
+    page: "fitz.Page",
+    rect: "fitz.Rect",
+    text: str,
+    *,
+    fontname: str = "helv",
+    fontfile: Optional[str] = None,
+    initial_size: float = 9.0,
+    min_size: float = 5.5,
+    color: Tuple[float, float, float] = (0.12, 0.16, 0.22),
+    align: int = 1,
+    rotate: int = 0,
+) -> float:
+    """
+    Determine a non-overflowing font size on a scratch canvas first (preventing double-draw)
+    then render `insert_textbox` cleanly onto `page`. Returns the chosen font size.
+    """
+    chosen_size = initial_size
+    try:
+        scratch = fitz.open()
+        sp = scratch.new_page(width=max(100.0, page.rect.width), height=max(100.0, page.rect.height))
+        s_fn = fontname
+        if fontfile:
+            try:
+                sp.insert_font(fontname="fit_probe_font", fontfile=fontfile)
+                s_fn = "fit_probe_font"
+            except Exception:
+                s_fn = "helv"
+        sz = float(initial_size)
+        while sz >= min_size:
+            rc = sp.insert_textbox(rect, text, fontname=s_fn, fontsize=sz, align=align, rotate=rotate)
+            if rc >= 0:
+                chosen_size = sz
+                break
+            sz -= 0.5
+        else:
+            chosen_size = min_size
+        scratch.close()
+    except Exception:
+        chosen_size = initial_size
+
+    page.insert_textbox(
+        rect,
+        text,
+        fontname=fontname,
+        fontsize=chosen_size,
+        color=color,
+        align=align,
+        rotate=rotate,
+    )
+    return chosen_size
 
 
 def stamp_watermark_pdf(
@@ -235,8 +313,8 @@ def stamp_watermark_pdf(
     font_path: Optional[str] = None,
 ) -> str:
     """
-    Injects a diagonal semi-transparent watermark text onto all pages of a PDF.
-    Preserves all original vector text and image layers.
+    Injects a diagonal semi-transparent Unicode watermark text onto all pages of a PDF.
+    Preserves all original vector text and image layers and applies true rotational matrix.
     """
     src = os.path.abspath(pdf_path)
     if not os.path.isfile(src):
@@ -252,30 +330,40 @@ def stamp_watermark_pdf(
 
     for page in doc:
         fontname = "helv"
+        used_fontfile: Optional[str] = None
         if ttf_font:
             try:
                 page.insert_font(fontname="watermark_font", fontfile=ttf_font)
                 fontname = "watermark_font"
+                used_fontfile = ttf_font
             except Exception:
                 pass
 
         rect = page.rect
         center_x = rect.width / 2.0
         center_y = rect.height / 2.0
+        center_pt = fitz.Point(center_x, center_y)
 
-        # Calculate approximate text width to center baseline
-        text_w = len(watermark_text) * (font_size * 0.45)
-        pt = fitz.Point(center_x - text_w / 2.0, center_y)
+        # Auto-fit watermark width safely inside page diagonal
+        diag_limit = max(120.0, min(rect.width, rect.height) * 0.88)
+        eff_size = float(font_size)
+        text_w = _measure_text_width(watermark_text, eff_size, fontfile=used_fontfile)
+        if text_w > diag_limit and text_w > 0:
+            eff_size = max(16.0, eff_size * (diag_limit / text_w))
+            text_w = _measure_text_width(watermark_text, eff_size, fontfile=used_fontfile)
+
+        pt = fitz.Point(center_x - text_w / 2.0, center_y + eff_size * 0.3)
 
         shape = page.new_shape()
         shape.insert_text(
             pt,
             watermark_text,
             fontname=fontname,
-            fontsize=font_size,
+            fontsize=eff_size,
             color=color,
             fill_opacity=opacity,
             stroke_opacity=opacity,
+            morph=(center_pt, fitz.Matrix(angle)),
         )
         shape.commit()
 
@@ -571,7 +659,17 @@ def normalize_and_number_pdf(
                 bates_text = ""
 
             if bates_text:
-                text_w = len(bates_text) * (font_size * 0.48)
+                fontname = "helv"
+                used_ff: Optional[str] = None
+                if ttf_font:
+                    try:
+                        new_page.insert_font(fontname="bates_vn_font", fontfile=ttf_font)
+                        fontname = "bates_vn_font"
+                        used_ff = ttf_font
+                    except Exception:
+                        pass
+
+                text_w = _measure_text_width(bates_text, float(font_size), fontfile=used_ff)
 
                 if position == "bottom-right":
                     pt = fitz.Point(tw - margin - text_w, th - (margin * 0.45))
@@ -588,7 +686,7 @@ def normalize_and_number_pdf(
                 shape.insert_text(
                     pt,
                     bates_text,
-                    fontname="helv",
+                    fontname=fontname,
                     fontsize=font_size,
                     color=(0.2, 0.25, 0.3),
                 )
@@ -909,8 +1007,8 @@ def reorganize_pdf_pages(
 
     for item in pages_plan:
         if item.get("is_blank"):
-            w = float(item.get("width", 595.32))
-            h = float(item.get("height", 841.92))
+            w = float(item.get("width", 595.28))
+            h = float(item.get("height", 841.89))
             new_doc.new_page(width=w, height=h)
             continue
 
@@ -947,7 +1045,7 @@ def convert_images_to_pdf(
     """
     Assembles multiple raster images (.jpg, .jpeg, .png, .webp) into a single publication-grade PDF.
     - Handles EXIF rotation automatically via ImageOps.exif_transpose.
-    - page_size: "A4" (595.32 x 841.92 pt), "Letter", or "fit_image"
+    - page_size: "A4" (595.28 x 841.89 pt), "Letter", or "fit_image"
     - orientation: "auto" (picks landscape/portrait per image ratio), "portrait", or "landscape"
     - margin_pt: padding around the image (default 36pt = 0.5 inch).
     """
@@ -960,7 +1058,7 @@ def convert_images_to_pdf(
         os.makedirs(out_dir, exist_ok=True)
 
     doc = fitz.open()
-    A4_W, A4_H = 595.32, 841.92
+    A4_W, A4_H = 595.28, 841.89
     processed_count = 0
 
     for img_p in image_paths:
@@ -1244,17 +1342,22 @@ def sign_pdf_with_stamp(
 
                 target_text_rect = v_text_rect * page.derotation_matrix if rot != 0 else v_text_rect
                 fontname = "helv"
+                used_ff: Optional[str] = None
                 if ttf_font:
                     try:
                         page.insert_font(fontname="sig_meta_font", fontfile=ttf_font)
                         fontname = "sig_meta_font"
+                        used_ff = ttf_font
                     except Exception:
                         pass
-                page.insert_textbox(
+                _insert_textbox_autofit(
+                    page,
                     target_text_rect,
                     "\n".join(meta_lines),
                     fontname=fontname,
-                    fontsize=9.0,
+                    fontfile=used_ff,
+                    initial_size=9.0,
+                    min_size=5.5,
                     color=(0.12, 0.16, 0.22),
                     align=fitz.TEXT_ALIGN_CENTER,
                     rotate=insert_rot,
@@ -1757,15 +1860,17 @@ def crypto_sign_pdf(
 
     ttf_font = _find_system_font()
     fontname = "helv"
+    used_ff: Optional[str] = None
     if ttf_font:
         try:
             pdf_page.insert_font(fontname="crypto_sig_font", fontfile=ttf_font)
             fontname = "crypto_sig_font"
+            used_ff = ttf_font
         except Exception:
             pass
 
     seal_lines = [
-        f"✓ DIGITALLY SIGNED: {cert_subject}",
+        f"DIGITALLY SIGNED: {cert_subject}",
         f"Lý do: {reason}",
         f"Địa điểm: {location} | Ngày: {iso_date_str}",
         f"Serial: {cert_serial} | SHA-256: {doc_sha256[:16]}...",
@@ -1773,11 +1878,14 @@ def crypto_sign_pdf(
     if contact_info:
         seal_lines.append(f"Liên hệ: {contact_info}")
 
-    pdf_page.insert_textbox(
+    _insert_textbox_autofit(
+        pdf_page,
         text_rect,
         "\n".join(seal_lines),
         fontname=fontname,
-        fontsize=7.5,
+        fontfile=used_ff,
+        initial_size=7.5,
+        min_size=5.0,
         color=(0.05, 0.32, 0.18),
         align=fitz.TEXT_ALIGN_LEFT,
         rotate=insert_rot,

@@ -271,3 +271,51 @@ def test_app_delete_dispatch_and_modular_error_propagation() -> None:
         router_inst._exact_routes.pop(("POST", test_route), None)
 
 
+def test_docx_polish_route_forwards_preset_and_normalize_runs(tmp_path) -> None:
+    import os
+    from docx import Document
+    from core.docx.design_system import resolve_document_font
+    from server.routes.base import get_upload_dir
+
+    src_name = f"_test_polish_{tmp_path.name}.docx"
+    src_path = os.path.join(get_upload_dir(), src_name)
+    doc = Document()
+    p = doc.add_paragraph()
+    r = p.add_run("Arial Run Preserved")
+    r.font.name = "Arial"
+    doc.save(src_path)
+
+    r_inst = Router.get_instance()
+    mock_req = MagicMock()
+    mock_req._read_body_json = MagicMock(
+        return_value={
+            "file_path": src_name,
+            "preset": "modern_tech",
+            "normalize_existing_runs": False,
+        }
+    )
+    mock_req._send_json = MagicMock()
+
+    out_path_to_cleanup = None
+    try:
+        assert r_inst.dispatch(mock_req, "POST", "/api/docx/polish") is True
+        mock_req._send_json.assert_called_once()
+        args, _ = mock_req._send_json.call_args
+        res = args[0]
+        assert res["success"] is True
+        assert res["preset_applied"]["font_family"] == "Calibri"
+        assert res["preset_applied"]["runs_normalized"] == 0
+        out_path_to_cleanup = res.get("output_path")
+        assert out_path_to_cleanup and os.path.isfile(out_path_to_cleanup)
+        out_doc = Document(out_path_to_cleanup)
+        assert resolve_document_font(out_doc) == "Calibri"
+        assert out_doc.paragraphs[0].runs[0].font.name == "Arial"
+    finally:
+        for p_clean in (src_path, out_path_to_cleanup):
+            if p_clean and os.path.isfile(p_clean):
+                try:
+                    os.remove(p_clean)
+                except OSError:
+                    pass
+
+

@@ -44,6 +44,7 @@ def handle_docx_polish(handler: Any) -> None:
         preset = str(body.get("preset", "nd30")).strip() or "nd30"
         writing_style = str(body.get("writing_style") or "").strip() or None
         writing_style_mode = str(body.get("writing_style_mode") or "safe").strip() or "safe"
+        normalize_existing_runs = bool(body.get("normalize_existing_runs", True))
         out_name, out_path = build_output_filepath(src, f"polished_{preset}", ext=".docx")
         res = polish_docx_document(
             input_path=src,
@@ -56,6 +57,7 @@ def handle_docx_polish(handler: Any) -> None:
             admin_header=body.get("admin_header") if isinstance(body.get("admin_header"), dict) else None,
             writing_style=writing_style,
             writing_style_mode=writing_style_mode,
+            normalize_existing_runs=normalize_existing_runs,
         )
         send_json(
             handler,

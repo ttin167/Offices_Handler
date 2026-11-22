@@ -24,6 +24,7 @@ try:
         pdf_to_markdown,
         docx_to_markdown,
         markdown_to_docx,
+        markdown_to_html,
         docx_to_pdf,
         markdown_to_pdf,
     )
@@ -34,6 +35,7 @@ except (ImportError, ValueError):
             pdf_to_markdown,
             docx_to_markdown,
             markdown_to_docx,
+            markdown_to_html,
             docx_to_pdf,
             markdown_to_pdf,
         )
@@ -43,6 +45,7 @@ except (ImportError, ValueError):
             pdf_to_markdown,
             docx_to_markdown,
             markdown_to_docx,
+            markdown_to_html,
             docx_to_pdf,
             markdown_to_pdf,
         )
@@ -238,6 +241,7 @@ def convert_universal(
     theme: Optional[str] = None,
     cover_page: bool = False,
     enable_math: bool = False,
+    page_size: Optional[str] = None,
 ) -> Tuple[bool, str, float]:
     """
     Universal multi-way conversion router between PDF, DOCX, Markdown, PPTX, and Excel (.xlsx).
@@ -300,12 +304,33 @@ def convert_universal(
                 theme=theme,
                 cover_page=cover_page,
                 enable_math=enable_math,
+                page_size=page_size,
             )
             return ok, res, time.time() - start_time
 
         # Route 6: MD -> PDF
         elif src_ext == ".md" and dest_ext == ".pdf":
-            ok, res = markdown_to_pdf(source_path, target_path, style_yaml_path=style_path, progress_callback=progress_callback)
+            ok, res = markdown_to_pdf(
+                source_path,
+                target_path,
+                style_yaml_path=style_path,
+                progress_callback=progress_callback,
+                theme=theme,
+                cover_page=cover_page,
+                enable_math=enable_math,
+                page_size=page_size,
+            )
+            return ok, res, time.time() - start_time
+
+        # Route 6b: MD -> HTML5
+        elif src_ext in (".md", ".markdown") and dest_ext in (".html", ".htm"):
+            ok, res = markdown_to_html(
+                source_path,
+                target_path,
+                style_yaml_path=style_path,
+                progress_callback=progress_callback,
+                theme=theme,
+            )
             return ok, res, time.time() - start_time
 
         # Route 7: DOCX -> PPTX (Cross-Format Presentation Synthesis)

@@ -39,6 +39,7 @@ from .advanced_engine import (
     sanitize_emojis_and_symbols,
     sanitize_vietnamese_typography,
 )
+from .design_system import apply_run_font, resolve_document_font
 from .presets import apply_preset_to_document, build_administrative_header
 
 _R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -308,14 +309,15 @@ def polish_docx_document(
     admin_header: Optional[Dict[str, str]] = None,
     writing_style: Optional[str] = None,
     writing_style_mode: str = "safe",
+    normalize_existing_runs: bool = True,
 ) -> Dict[str, Any]:
     """
     Apply full Vietnamese administrative / executive Word formatting & OpenXML cleanup:
-    - Apply preset (`nd30`, `nd30_report`, `modern_report`) via `core.docx.presets`.
+    - Apply preset (`nd30`, `modern_tech`, `corporate_report`, `executive_classic`, `academic_thesis`) via `core.docx.presets`.
     - Optionally prepend Vietnamese Decree 30/2020/NĐ-CP administrative header block.
     - Clean quotes, dashes, emojis, enforce cantSplit/tblHeader/trailing <w:p>, clamp images.
     - Optionally apply deterministic prose/writing-style normalization (`writing_style`).
-    - Inject bottom-right / bottom-center dynamic `Trang X / Y` footer numbering.
+    - Inject bottom-right / top-center dynamic `Trang X / Y` footer/header numbering.
     """
     src = Path(input_path)
     if not src.is_file():
@@ -325,7 +327,11 @@ def polish_docx_document(
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     doc = Document(str(src))
-    preset_res = apply_preset_to_document(doc, preset=preset)
+    preset_res = apply_preset_to_document(
+        doc,
+        preset=preset,
+        normalize_existing_runs=normalize_existing_runs,
+    )
 
     if admin_header and any(str(v).strip() for v in admin_header.values()):
         build_administrative_header(
@@ -355,14 +361,25 @@ def polish_docx_document(
 
     captions_formatted = 0
     if normalize_captions:
-        captions_formatted = format_figure_captions(doc)
+        captions_formatted = format_figure_captions(
+            doc,
+            font_name=preset_res.get("font_family"),
+        )
 
     inv_stats = {"tables_fixed": 0, "images_clamped": 0}
     if fix_tables:
         inv_stats = _enforce_docx_table_and_image_invariants(doc)
 
     if add_page_numbers:
-        inject_dynamic_page_numbers(doc)
+        pn_pos = str(preset_res.get("page_number_position") or "bottom_right")
+        pn_font = preset_res.get("font_family")
+        inject_dynamic_page_numbers(
+            doc,
+            font_name=pn_font,
+            font_size_pt=11.0 if pn_pos == "top_center" else 9.5,
+            position=pn_pos,
+            show_total_pages=(pn_pos != "top_center"),
+        )
 
     saved_path = safe_save_docx(doc, str(dst))
     res: Dict[str, Any] = {
@@ -515,7 +532,7 @@ def merge_docx_files(
 
     _enforce_docx_table_and_image_invariants(master)
     if normalize_page_numbers:
-        inject_dynamic_page_numbers(master)
+        inject_dynamic_page_numbers(master, font_name=resolve_document_font(master))
 
     saved_path = safe_save_docx(master, str(dst))
     return {
@@ -649,10 +666,17 @@ def split_docx_by_heading(
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def _build_watermark_run_xml(text: str) -> Any:
+def _build_watermark_run_xml(text: str, font_name: str = "Calibri") -> Any:
     """Create native diagonal VML WordArt watermark <w:r> element."""
     safe_txt = (
         str(text or "BẢN NHÁP")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+    safe_font = (
+        str(font_name or "Calibri")
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
@@ -671,7 +695,7 @@ def _build_watermark_run_xml(text: str) -> Any:
         'mso-position-vertical-relative:margin" '
         'fillcolor="#CBD5E1" stroked="f">'
         '<v:fill opacity=".35"/>'
-        f'<v:textpath style="font-family:&quot;Calibri&quot;;font-size:1pt" string="{safe_txt}"/>'
+        f'<v:textpath style="font-family:&quot;{safe_font}&quot;;font-size:1pt" string="{safe_txt}"/>'
         "</v:shape>"
         "</w:pict>"
         "</w:r>"
@@ -711,6 +735,7 @@ def apply_docx_watermark_and_hf(
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     doc = Document(str(src))
+    base_font = resolve_document_font(doc, fallback="Times New Roman")
     for sec in doc.sections:
         sec.different_first_page_header_footer = False
         hdr = sec.header
@@ -721,15 +746,13 @@ def apply_docx_watermark_and_hf(
             else:
                 hp = hdr.add_paragraph()
             hp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            hp.paragraph_format.first_line_indent = Pt(0)
             hr = hp.add_run(header_text.strip())
-            hr.font.name = "Times New Roman"
-            hr.font.size = Pt(9.5)
-            hr.font.italic = True
-            hr.font.color.rgb = RGBColor(100, 116, 139)
+            apply_run_font(hr, base_font, 9.5, italic=True, color_rgb=RGBColor(100, 116, 139))
 
         if watermark_text and watermark_text.strip():
             wp = hdr.add_paragraph()
-            wp._p.append(_build_watermark_run_xml(watermark_text.strip()))
+            wp._p.append(_build_watermark_run_xml(watermark_text.strip(), font_name=base_font))
 
         ftr = sec.footer
         if footer_text and footer_text.strip():
@@ -739,13 +762,12 @@ def apply_docx_watermark_and_hf(
             else:
                 fp = ftr.add_paragraph()
             fp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            fp.paragraph_format.first_line_indent = Pt(0)
             fr = fp.add_run(footer_text.strip())
-            fr.font.name = "Times New Roman"
-            fr.font.size = Pt(9.5)
-            fr.font.color.rgb = RGBColor(100, 116, 139)
+            apply_run_font(fr, base_font, 9.5, color_rgb=RGBColor(100, 116, 139))
 
     if add_page_numbers:
-        inject_dynamic_page_numbers(doc)
+        inject_dynamic_page_numbers(doc, font_name=base_font)
 
     saved_path = safe_save_docx(doc, str(dst))
     return {

@@ -65,6 +65,12 @@ class Router:
             return func
         return decorator
 
+    def delete(self, path: str) -> Callable:
+        def decorator(func: Callable) -> Callable:
+            self.register("DELETE", path, func)
+            return func
+        return decorator
+
     def dispatch(self, handler: Any, method: str, path: str) -> bool:
         """
         Attempts to dispatch request to registered routes.
@@ -224,6 +230,7 @@ def resolve_workspace_file(path_str: Optional[str]) -> Optional[str]:
         upload_dir,
         output_dir,
         previews_dir,
+        os.path.join(output_dir, "previews"),
         legacy_uploads_dir,
         legacy_output_dir,
     )

@@ -1,0 +1,278 @@
+# -*- coding: utf-8 -*-
+"""
+server.routes.convert_routes — Universal Document Conversion, Batch Zipping, OCR & Workflow Pipeline Endpoints.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+import time
+import urllib.parse
+import zipfile
+from typing import Any, Dict, List
+
+from .base import (
+    download_url_for,
+    get_output_dir,
+    read_json_body,
+    resolve_body_file,
+    resolve_workspace_file,
+    router,
+    send_error,
+    send_json,
+)
+
+
+def _record_safe(task_type: str, source_name: str, out_name: str, out_path: str) -> None:
+    try:
+        from server.db import record_history
+        record_history(task_type, source_name, out_name, out_path)
+    except Exception:
+        pass
+
+
+@router.post("/api/convert")
+def handle_convert(handler: Any) -> None:
+    """Universal conversion across PDF, DOCX, Markdown, HTML, XLSX and PPTX."""
+    from core.converter.engine import convert_universal
+
+    body = read_json_body(handler)
+    raw_src, src = resolve_body_file(
+        body,
+        ("source_path", "input_path", "filepath", "file_path", "docx_path", "pdf_path", "filename"),
+    )
+    if not src:
+        send_json(handler, {"success": False, "error": f"Source file not found: {raw_src}"}, status=400)
+        return
+
+    dest_ext = body.get("target_ext", ".docx")
+    pages = body.get("page_range")
+    conv_theme = body.get("theme")
+    conv_page_size = body.get("page_size")
+    conv_cover = bool(body.get("cover_page", False))
+    conv_deck_scope = body.get("deck_scope")
+
+    base_name = os.path.splitext(os.path.basename(src))[0]
+    target_path = os.path.join(get_output_dir(), f"{base_name}_converted{dest_ext}")
+
+    ok, res, elap = convert_universal(
+        source_path=src,
+        target_path=target_path,
+        target_ext=dest_ext,
+        page_range=pages,
+        theme=conv_theme,
+        cover_page=conv_cover,
+        page_size=conv_page_size,
+        deck_scope=conv_deck_scope,
+    )
+
+    if not ok:
+        send_json(handler, {"success": False, "error": res, "result_path": res, "elapsed": elap}, status=500)
+        return
+
+    out_name = os.path.basename(res)
+    quoted_out = urllib.parse.quote(out_name)
+    _record_safe("convert", os.path.basename(src), out_name, res)
+    send_json(
+        handler,
+        {
+            "success": True,
+            "result_path": res,
+            "filename": out_name,
+            "output_file": out_name,
+            "download_url": f"/api/download/{quoted_out}",
+            "preview_url": f"/api/preview/{quoted_out}",
+            "elapsed": elap,
+        },
+    )
+
+
+@router.post("/api/batch/convert")
+def handle_batch_convert(handler: Any) -> None:
+    """Converts multiple uploaded workspace files to target_ext and packages outputs into a single ZIP."""
+    from core.converter.engine import convert_universal
+
+    body = read_json_body(handler)
+    raw_inputs = body.get("file_paths") or body.get("files") or body.get("inputs") or []
+    if not isinstance(raw_inputs, list) or not raw_inputs:
+        send_error(handler, "Cần danh sách 'file_paths' hoặc 'inputs' để chuyển đổi hàng loạt.", status=400)
+        return
+
+    resolved_files: List[str] = []
+    for item in raw_inputs:
+        resolved = resolve_workspace_file(str(item))
+        if resolved:
+            resolved_files.append(resolved)
+
+    if not resolved_files:
+        send_error(handler, "Không tìm thấy tệp hợp lệ nào trong danh sách đầu vào.", status=400)
+        return
+
+    dest_ext = str(body.get("target_ext") or ".docx").strip()
+    if not dest_ext.startswith("."):
+        dest_ext = f".{dest_ext}"
+
+    t0 = time.time()
+    out_dir = get_output_dir()
+    zip_name = str(body.get("output_name") or f"batch_converted_{int(time.time())}.zip")
+    if not zip_name.lower().endswith(".zip"):
+        zip_name += ".zip"
+    zip_path = os.path.join(out_dir, zip_name)
+
+    results: List[Dict[str, Any]] = []
+    succeeded_paths: List[str] = []
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        for src in resolved_files:
+            base_name = os.path.splitext(os.path.basename(src))[0]
+            target_path = os.path.join(tmp_dir, f"{base_name}_converted{dest_ext}")
+            try:
+                ok, res, elap = convert_universal(
+                    source_path=src,
+                    target_path=target_path,
+                    target_ext=dest_ext,
+                    page_range=body.get("page_range"),
+                    theme=body.get("theme"),
+                    cover_page=bool(body.get("cover_page", False)),
+                    page_size=body.get("page_size"),
+                    deck_scope=body.get("deck_scope"),
+                )
+                if ok and os.path.isfile(res):
+                    succeeded_paths.append(res)
+                    results.append({
+                        "source": os.path.basename(src),
+                        "success": True,
+                        "output_file": os.path.basename(res),
+                        "elapsed": elap,
+                    })
+                else:
+                    results.append({
+                        "source": os.path.basename(src),
+                        "success": False,
+                        "error": str(res),
+                    })
+            except Exception as exc:
+                results.append({
+                    "source": os.path.basename(src),
+                    "success": False,
+                    "error": str(exc),
+                })
+
+        if not succeeded_paths:
+            send_json(
+                handler,
+                {
+                    "success": False,
+                    "error": "Không có tệp nào được chuyển đổi thành công.",
+                    "results": results,
+                },
+                status=500,
+            )
+            return
+
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            used_names: Dict[str, int] = {}
+            for fp in succeeded_paths:
+                arcname = os.path.basename(fp)
+                if arcname in used_names:
+                    used_names[arcname] += 1
+                    stem, ext = os.path.splitext(arcname)
+                    arcname = f"{stem}_{used_names[arcname]}{ext}"
+                else:
+                    used_names[arcname] = 1
+                zf.write(fp, arcname=arcname)
+
+    _record_safe("batch_convert", f"{len(resolved_files)} files", zip_name, zip_path)
+    send_json(
+        handler,
+        {
+            "success": True,
+            "filename": zip_name,
+            "output_file": zip_name,
+            "download_url": download_url_for(zip_name),
+            "total_files": len(resolved_files),
+            "succeeded_count": len(succeeded_paths),
+            "failed_count": len(resolved_files) - len(succeeded_paths),
+            "results": results,
+            "elapsed": round(time.time() - t0, 3),
+        },
+    )
+
+
+@router.post("/api/doc/inspect-scanned")
+@router.post("/api/ocr/inspect-scanned")
+def handle_inspect_scanned_pdf(handler: Any) -> None:
+    """Checks whether a PDF contains scanned raster pages requiring OCR."""
+    from core.converter.ocr_pipeline import is_scanned_pdf
+
+    body = read_json_body(handler)
+    raw_src, src = resolve_body_file(body, ("file_path", "path", "filepath", "filename"))
+    if not src:
+        send_json(handler, {"success": False, "error": f"File not found: {raw_src}"}, status=400)
+        return
+    is_scanned, stats = is_scanned_pdf(src)
+    send_json(handler, {"success": True, "is_scanned": is_scanned, "stats": stats})
+
+
+@router.post("/api/ocr/scan")
+@router.post("/api/ocr-scan")
+def handle_ocr_scan(handler: Any) -> None:
+    """Runs Vietnamese OCR scan recovery with red-stamp filtering and deskewing."""
+    from core.converter.ocr_pipeline import VietnameseOcrPipeline
+
+    body = read_json_body(handler)
+    raw_src, src = resolve_body_file(body, ("file_path", "filepath", "input_path", "filename"))
+    if not src:
+        send_json(handler, {"success": False, "error": f"Input file not found: {raw_src}"}, status=400)
+        return
+
+    lang = body.get("lang", "vie+eng")
+    filter_stamp = bool(body.get("filter_red_stamp", True))
+    deskew_flag = bool(body.get("deskew", True))
+    out_format = str(body.get("format", "md")).lower()
+
+    base_name = os.path.splitext(os.path.basename(src))[0]
+    out_ext = ".docx" if out_format == "docx" else ".md"
+    out_name = f"{base_name}_ocr{out_ext}"
+    out_path = os.path.join(get_output_dir(), out_name)
+
+    pipeline = VietnameseOcrPipeline(lang=lang, filter_red_stamp=filter_stamp, deskew=deskew_flag)
+    res = pipeline.process_document(src, output_path=out_path)
+    res["download_url"] = download_url_for(out_name)
+    res["filename"] = out_name
+    _record_safe("ocr_scan", os.path.basename(src), out_name, out_path)
+    summary = {k: v for k, v in res.items() if k != "pages"}
+    send_json(handler, summary)
+
+
+@router.post("/api/pipeline/run")
+def handle_pipeline_run(handler: Any) -> None:
+    """Executes a declarative multi-step workflow pipeline on an input document."""
+    from core.pipeline import run_pipeline
+
+    body = read_json_body(handler)
+    raw_src, src = resolve_body_file(body, ("input_path", "file_path", "filepath", "filename"))
+    if not src:
+        send_json(handler, {"success": False, "error": f"Input file not found: {raw_src}"}, status=400)
+        return
+
+    spec = body.get("pipeline_spec") or body.get("spec")
+    if not spec:
+        send_json(handler, {"success": False, "error": "pipeline_spec is required"}, status=400)
+        return
+
+    res = run_pipeline(src, spec)
+    out_file = res.get("output_file", "")
+    out_name = os.path.basename(out_file)
+    out_dir = get_output_dir()
+    if out_file and os.path.isfile(out_file):
+        dest_in_out = os.path.join(out_dir, out_name)
+        if os.path.abspath(out_file) != os.path.abspath(dest_in_out):
+            shutil.copy2(out_file, dest_in_out)
+        _record_safe("pipeline_run", os.path.basename(src), out_name, dest_in_out)
+
+    res["filename"] = out_name
+    res["download_url"] = download_url_for(out_name)
+    send_json(handler, res)

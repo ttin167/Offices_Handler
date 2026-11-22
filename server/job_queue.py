@@ -45,7 +45,11 @@ class PersistentJobQueue:
 
     def __init__(self, db_path: Optional[str] = None, max_workers: Optional[int] = None) -> None:
         if db_path is None:
-            db_path = os.path.abspath(os.path.join(os.getcwd(), "history.db"))
+            try:
+                from server.db import get_db_path
+                db_path = get_db_path()
+            except Exception:
+                db_path = os.path.abspath(os.path.join(os.getcwd(), "history.db"))
         self.db_path = db_path
 
         if max_workers is None:
@@ -76,6 +80,10 @@ class PersistentJobQueue:
         if cls._instance is not None:
             cls._instance.close()
             cls._instance = None
+
+    def shutdown(self, wait: bool = True) -> None:
+        """Compatibility alias for JobManager.shutdown()."""
+        self.close()
 
     def close(self) -> None:
         """Shuts down executor and checkpoints WAL database cleanly."""

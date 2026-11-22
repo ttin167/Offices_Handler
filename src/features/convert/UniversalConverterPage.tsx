@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowRightLeft, FileScan, RefreshCw } from 'lucide-react';
+import { ArrowRightLeft, FileScan, Layers, RefreshCw, Trash2, UploadCloud } from 'lucide-react';
 import { SplitWorkspace } from '../../components/layout/SplitWorkspace';
 import {
   Badge,
@@ -7,13 +7,14 @@ import {
   CollapsibleSection,
   FileDropZone,
   ResultPreviewCard,
+  Tabs,
   sessionFileToSelected,
   type SelectedFileInfo,
 } from '../../components/ui';
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useSessionFiles } from '../../context/SessionFilesContext';
 import { useToast } from '../../context/ToastContext';
-import { apiPost, buildDownloadUrl, buildPreviewUrl } from '../../services/api';
+import { apiPost, buildDownloadUrl, buildPreviewUrl, runAsyncJob, uploadFiles } from '../../services/api';
 import type { SessionFile } from '../../types/workspace';
 
 interface ConvertResponse {
@@ -29,25 +30,38 @@ const TARGET_OPTIONS: Array<{ value: string; label: string }> = [
   { value: '.pdf', label: 'PDF Chuẩn in (.pdf)' },
   { value: '.md', label: 'Markdown Tách biệt (.md)' },
   { value: '.html', label: 'Web HTML5 (.html)' },
+  { value: '.pptx', label: 'Slide PowerPoint 16:9 (.pptx)' },
+  { value: '.xlsx', label: 'Bảng tính Excel (.xlsx)' },
 ];
 
 export function UniversalConverterPage() {
   const { consumeHandoffFile, navigateToTool } = useWorkspace();
-  const { addSessionFile } = useSessionFiles();
+  const { sessionFiles, addSessionFile } = useSessionFiles();
   const toast = useToast();
 
+  const [convMode, setConvMode] = useState<'single' | 'batch'>('single');
   const [sourceFile, setSourceFile] = useState<SelectedFileInfo | null>(null);
+  const [batchFiles, setBatchFiles] = useState<SelectedFileInfo[]>([]);
+  const [uploadingBatch, setUploadingBatch] = useState(false);
+
   const [targetExt, setTargetExt] = useState('.docx');
   const [pageRange, setPageRange] = useState('');
+  const [theme, setTheme] = useState('modern_tech');
+  const [pageSize, setPageSize] = useState('A4');
+  const [coverPage, setCoverPage] = useState(false);
+  const [deckScope, setDeckScope] = useState<'auto' | 'executive' | 'standard'>('auto');
   const [isScannedPdf, setIsScannedPdf] = useState(false);
 
   const [running, setRunning] = useState(false);
+  const [progressPct, setProgressPct] = useState(0);
+  const [progressMsg, setProgressMsg] = useState('');
   const [outputSession, setOutputSession] = useState<SessionFile | null>(null);
   const [elapsedSec, setElapsedSec] = useState<number | null>(null);
+  const [batchSummary, setBatchSummary] = useState<{ total?: number; ok?: number; fail?: number } | null>(null);
 
   useEffect(() => {
     const hf = consumeHandoffFile();
-    if (hf && ['pdf', 'docx', 'md', 'markdown', 'html', 'htm'].includes(hf.ext.toLowerCase())) {
+    if (hf && ['pdf', 'docx', 'md', 'markdown', 'html', 'htm', 'xlsx', 'xls', 'xlsm'].includes(hf.ext.toLowerCase())) {
       const sel = sessionFileToSelected(hf);
       setSourceFile(sel);
       suggestDefaultTarget(sel.ext);
@@ -58,6 +72,8 @@ export function UniversalConverterPage() {
     const clean = ext.toLowerCase().replace('.', '');
     if (clean === 'pdf') setTargetExt('.docx');
     else if (clean === 'docx') setTargetExt('.pdf');
+    else if (clean === 'xls') setTargetExt('.xlsx');
+    else if (clean === 'xlsx' || clean === 'xlsm') setTargetExt('.docx');
     else if (clean === 'md' || clean === 'markdown') setTargetExt('.docx');
     else setTargetExt('.docx');
   };
@@ -84,18 +100,120 @@ export function UniversalConverterPage() {
     inspectScanned(f);
   };
 
+  const handleBatchUpload = async (fileList: FileList | null) => {
+    const arr = Array.from(fileList || []);
+    if (!arr.length) return;
+    setUploadingBatch(true);
+    try {
+      const up = await uploadFiles(arr);
+      const uploaded = up.files && up.files.length
+        ? up.files
+        : up.first_file
+        ? [up.first_file]
+        : up.file_path || up.filepath
+        ? [{ file_path: String(up.file_path || up.filepath), filename: up.filename || arr[0].name, size: up.size || arr[0].size, preview_url: up.preview_url }]
+        : [];
+      const nextItems: SelectedFileInfo[] = [];
+      for (const item of uploaded) {
+        const sf = addSessionFile({
+          filePath: item.file_path,
+          filename: item.filename,
+          previewUrl: item.preview_url || buildPreviewUrl(item.filename),
+          downloadUrl: buildDownloadUrl(item.filename),
+          size: item.size,
+          sourceLabel: 'Tải lên Hàng loạt',
+        });
+        nextItems.push(sessionFileToSelected(sf));
+      }
+      setBatchFiles((prev) => {
+        const seen = new Set(prev.map((p) => p.filePath));
+        return [...prev, ...nextItems.filter((n) => !seen.has(n.filePath))];
+      });
+      toast.success(`Đã thêm ${nextItems.length} tệp vào danh sách lô`);
+    } catch (err) {
+      toast.error('Lỗi tải tệp lên hàng loạt', err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingBatch(false);
+    }
+  };
+
   const handleConvert = async () => {
+    if (convMode === 'batch') {
+      if (!batchFiles.length) {
+        toast.warning('Chưa có tệp trong danh sách lô', 'Tải lên hoặc chọn tối thiểu 1 tệp.');
+        return;
+      }
+      setRunning(true);
+      setProgressPct(5);
+      setProgressMsg('Đang khởi tạo lô chuyển đổi...');
+      setBatchSummary(null);
+      try {
+        const raw = await runAsyncJob(
+          'batch-convert',
+          {
+            file_paths: batchFiles.map((b) => b.filePath),
+            target_ext: targetExt,
+            page_range: pageRange.trim() || undefined,
+            theme: targetExt === '.docx' || targetExt === '.pdf' ? theme : undefined,
+            page_size: targetExt === '.docx' || targetExt === '.pdf' ? pageSize : undefined,
+            cover_page: targetExt === '.docx' || targetExt === '.pdf' ? coverPage : false,
+            deck_scope: targetExt === '.pptx' ? deckScope : undefined,
+          },
+          (pct, msg) => {
+            setProgressPct(pct);
+            if (msg) setProgressMsg(msg);
+          }
+        );
+        const filename = String(raw.filename || 'batch_converted.zip');
+        const sf = addSessionFile({
+          filePath: filename,
+          filename,
+          previewUrl: buildPreviewUrl(filename),
+          downloadUrl: String(raw.download_url || buildDownloadUrl(filename)),
+          sourceLabel: `Batch -> ${targetExt.toUpperCase()} (.zip)`,
+        });
+        setOutputSession(sf);
+        setElapsedSec(null);
+        setBatchSummary({
+          total: Number(raw.total_files ?? batchFiles.length),
+          ok: Number(raw.succeeded_count ?? batchFiles.length),
+          fail: Number(raw.failed_count ?? 0),
+        });
+        toast.success('Đã đóng gói chuyển đổi hàng loạt (.zip)', filename);
+      } catch (err) {
+        toast.error('Lỗi chuyển đổi hàng loạt', err instanceof Error ? err.message : String(err));
+      } finally {
+        setRunning(false);
+      }
+      return;
+    }
+
     if (!sourceFile) {
       toast.warning('Chưa chọn tệp nguồn', 'Vui lòng tải lên PDF, Word, Markdown hoặc HTML.');
       return;
     }
     setRunning(true);
+    setBatchSummary(null);
+    setProgressPct(5);
+    setProgressMsg('Đang đưa tác vụ chuyển đổi vào hàng đợi...');
     try {
-      const res = await apiPost<ConvertResponse>('/api/convert', {
-        source_path: sourceFile.filePath,
-        target_ext: targetExt,
-        page_range: pageRange.trim() || undefined,
-      });
+      const raw = await runAsyncJob(
+        'convert',
+        {
+          source_path: sourceFile.filePath,
+          target_ext: targetExt,
+          page_range: pageRange.trim() || undefined,
+          theme: targetExt === '.docx' || targetExt === '.pdf' ? theme : undefined,
+          page_size: targetExt === '.docx' || targetExt === '.pdf' ? pageSize : undefined,
+          cover_page: targetExt === '.docx' || targetExt === '.pdf' ? coverPage : false,
+          deck_scope: targetExt === '.pptx' ? deckScope : undefined,
+        },
+        (pct, msg) => {
+          setProgressPct(pct);
+          if (msg) setProgressMsg(msg);
+        }
+      );
+      const res = raw as unknown as ConvertResponse;
       const sf = addSessionFile({
         filePath: res.result_path || res.filename,
         filename: res.filename,
@@ -148,17 +266,95 @@ export function UniversalConverterPage() {
 
   const leftPanel = (
     <div className="space-y-4">
-      <FileDropZone
-        label="Tài liệu nguồn (PDF, Word DOCX, Markdown, HTML)"
-        accept=".pdf,.docx,.md,.markdown,.html,.htm"
-        selectedFile={sourceFile}
-        onFileSelected={handleSelectFile}
-        onClear={() => {
-          setSourceFile(null);
-          setIsScannedPdf(false);
-        }}
-        sourceLabel="Chuyển đổi đa năng"
+      <Tabs
+        activeId={convMode}
+        onChange={(id) => setConvMode(id as 'single' | 'batch')}
+        className="w-full"
+        options={[
+          { id: 'single', label: 'Chuyển đổi 1 tệp', icon: <ArrowRightLeft className="h-3.5 w-3.5" /> },
+          { id: 'batch', label: 'Xử lý Lô (Nhiều tệp -> .ZIP)', icon: <Layers className="h-3.5 w-3.5" /> },
+        ]}
       />
+
+      {convMode === 'single' ? (
+        <FileDropZone
+          label="Tài liệu nguồn (PDF, Word DOCX, Markdown, HTML, Excel)"
+          accept=".pdf,.docx,.md,.markdown,.html,.htm,.xlsx,.xls,.xlsm"
+          selectedFile={sourceFile}
+          onFileSelected={handleSelectFile}
+          onClear={() => {
+            setSourceFile(null);
+            setIsScannedPdf(false);
+          }}
+          sourceLabel="Chuyển đổi đa năng"
+        />
+      ) : (
+        <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+              Danh sách tệp chuyển đổi ({batchFiles.length} tệp)
+            </span>
+            <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700">
+              <UploadCloud className="h-3.5 w-3.5" />
+              <span>{uploadingBatch ? 'Đang tải...' : 'Thêm nhiều tệp'}</span>
+              <input
+                type="file"
+                multiple
+                accept=".pdf,.docx,.md,.markdown,.html,.htm,.xlsx,.xls,.xlsm"
+                className="hidden"
+                onChange={(e) => {
+                  void handleBatchUpload(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+          {sessionFiles.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-[11px] text-slate-500">Từ phiên:</span>
+              {sessionFiles.slice(0, 4).map((sf) => (
+                <button
+                  key={sf.id}
+                  type="button"
+                  onClick={() => {
+                    const sel = sessionFileToSelected(sf);
+                    setBatchFiles((prev) =>
+                      prev.some((p) => p.filePath === sel.filePath) ? prev : [...prev, sel]
+                    );
+                  }}
+                  className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  + {sf.filename}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          {batchFiles.length > 0 ? (
+            <div className="max-h-36 space-y-1 overflow-y-auto">
+              {batchFiles.map((bf) => (
+                <div
+                  key={bf.filePath}
+                  className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <span className="truncate text-slate-700 dark:text-slate-200">{bf.filename}</span>
+                  <button
+                    type="button"
+                    onClick={() => setBatchFiles((prev) => prev.filter((p) => p.filePath !== bf.filePath))}
+                    className="p-0.5 text-slate-400 hover:text-red-500"
+                    aria-label={`Bỏ ${bf.filename}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="py-2 text-center text-[11px] text-slate-400">
+              Chọn nhiều tệp nguồn để xuất đồng loạt thành một gói .ZIP.
+            </p>
+          )}
+        </div>
+      )}
 
       {isScannedPdf ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
@@ -197,30 +393,106 @@ export function UniversalConverterPage() {
         </div>
       </div>
 
-      <CollapsibleSection title="Tùy chọn nâng cao (Giới hạn khoảng trang PDF)">
-        <div>
-          <label className="mb-1 block text-[11px] text-slate-500">
-            Khoảng trang (ví dụ: 1-5 hoặc 1,3,6 — để trống để chuyển toàn bộ)
-          </label>
-          <input
-            type="text"
-            value={pageRange}
-            onChange={(e) => setPageRange(e.target.value)}
-            placeholder="VD: 1-10"
-            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-          />
+      <CollapsibleSection title="Tùy chọn nâng cao (Bố cục, Phông chữ, Khổ giấy & Trang PDF)">
+        <div className="space-y-3 text-xs">
+          {targetExt === '.docx' || targetExt === '.pdf' ? (
+            <>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Phong cách &amp; Phông chữ (Markdown)
+                  </label>
+                  <select
+                    value={theme}
+                    onChange={(e) => setTheme(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="modern_tech">Modern Tech (Calibri 11pt)</option>
+                    <option value="nghidinh30">Nghị định 30/2020 (Times New Roman 13pt)</option>
+                    <option value="executive_classic">Executive Classic (Times New Roman 11.5pt)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Khổ giấy đầu ra
+                  </label>
+                  <select
+                    value={pageSize}
+                    onChange={(e) => setPageSize(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="A4">A4 (210 × 297 mm - Chuẩn VN)</option>
+                    <option value="Letter">Letter (US)</option>
+                  </select>
+                </div>
+              </div>
+              <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={coverPage}
+                  onChange={(e) => setCoverPage(e.target.checked)}
+                />
+                <span>Tạo thêm Trang bìa Executive khi biên dịch từ Markdown</span>
+              </label>
+            </>
+          ) : targetExt === '.pptx' ? (
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                Mật độ tổng hợp Slide (PowerPoint)
+              </label>
+              <select
+                value={deckScope}
+                onChange={(e) => setDeckScope(e.target.value as 'auto' | 'executive' | 'standard')}
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              >
+                <option value="auto">Tự động cân bằng (Khuyên dùng)</option>
+                <option value="executive">Tóm tắt Lãnh đạo (15–25 slides)</option>
+                <option value="standard">Chi tiết Tiêu chuẩn</option>
+              </select>
+            </div>
+          ) : null}
+
+          <div>
+            <label className="mb-1 block text-[11px] text-slate-500">
+              Khoảng trang PDF (ví dụ: 1-5 hoặc 1,3,6 — để trống để chuyển toàn bộ)
+            </label>
+            <input
+              type="text"
+              value={pageRange}
+              onChange={(e) => setPageRange(e.target.value)}
+              placeholder="VD: 1-10"
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
         </div>
       </CollapsibleSection>
+
+      {running ? (
+        <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 text-xs dark:border-indigo-900/50 dark:bg-indigo-950/30">
+          <div className="flex items-center justify-between font-medium text-indigo-800 dark:text-indigo-200">
+            <span className="truncate">{progressMsg || 'Đang xử lý chuyển đổi...'}</span>
+            <span className="font-mono">{Math.round(progressPct)}%</span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-200 dark:bg-indigo-900">
+            <div
+              className="h-full bg-indigo-600 transition-all duration-300"
+              style={{ width: `${Math.min(100, Math.max(5, progressPct))}%` }}
+            />
+          </div>
+        </div>
+      ) : null}
 
       <Button
         variant="primary"
         loading={running}
-        disabled={!sourceFile}
+        disabled={convMode === 'single' ? !sourceFile : batchFiles.length === 0}
         icon={<ArrowRightLeft className="h-4 w-4" />}
         onClick={handleConvert}
         className="w-full bg-indigo-600 hover:bg-indigo-700"
       >
-        Chuyển đổi sang {targetExt.toUpperCase()}
+        {convMode === 'batch'
+          ? `Chuyển đổi ${batchFiles.length} tệp sang ${targetExt.toUpperCase()} (.ZIP)`
+          : `Chuyển đổi sang ${targetExt.toUpperCase()}`}
       </Button>
     </div>
   );
@@ -228,7 +500,7 @@ export function UniversalConverterPage() {
   return (
     <SplitWorkspace
       title="Chuyển Đổi Tài Liệu Đa Chiều (Lossless)"
-      subtitle="Chuyển đổi hai chiều PDF ↔ Word DOCX ↔ Markdown ↔ HTML bảo toàn bảng biểu, OpenXML styles và phát hiện PDF Scan."
+      subtitle="Chuyển đổi đa chiều PDF ↔ Word DOCX ↔ Markdown ↔ HTML ↔ PowerPoint 16:9 ↔ Excel, bảo toàn bảng biểu và phát hiện PDF Scan."
       badgeText="Universal Engine"
       accent="studio"
       leftPanel={leftPanel}
@@ -239,6 +511,14 @@ export function UniversalConverterPage() {
             outputFile={outputSession}
             summaryItems={[
               { label: 'Định dạng đích', value: targetExt.toUpperCase() },
+              ...(batchSummary
+                ? [
+                    {
+                      label: 'Kết quả lô',
+                      value: `${batchSummary.ok ?? 0}/${batchSummary.total ?? 0} thành công`,
+                    },
+                  ]
+                : []),
               ...(elapsedSec !== null ? [{ label: 'Thời gian', value: `${elapsedSec.toFixed(2)}s` }] : []),
             ]}
             extraActions={

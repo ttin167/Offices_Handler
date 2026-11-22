@@ -21,7 +21,7 @@ import docx.text.paragraph
 import docx.table
 import docx.oxml
 from docx.document import Document as DocumentType
-from docx.shared import Pt, Inches, Length, RGBColor
+from docx.shared import Pt, Inches, Length, Mm, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
@@ -824,15 +824,19 @@ def _flush_fenced_code_block(
     lang: str,
     lines: List[str],
     assets_dir: str,
-    font_family: str
+    font_family: str,
+    theme: Optional[Any] = None,
 ) -> None:
-    """Flush collected lines of a fenced code block, rendering diagrams if matched."""
+    """Flush collected lines of a fenced code block, rendering diagrams or styled code cards."""
     content = "\n".join(lines).strip()
     if not content:
         return
 
     clean_lang = (lang or "").strip().lower()
     rendered = False
+
+    from core.docx.design_system import apply_run_font, build_code_card, get_theme
+    active_theme = theme or get_theme("modern_tech")
 
     # Try unified diagram bridge first (Canvas, Mermaid, PlantUML, Draw.io)
     try:
@@ -857,21 +861,23 @@ def _flush_fenced_code_block(
             p_img = doc.add_paragraph()
             p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
             p_img.paragraph_format.space_before = Pt(8)
-            p_img.paragraph_format.space_after = Pt(6)
-            r_img = p_img.add_run()
-            r_img.add_picture(out_png, width=Inches(w_cm / 2.54))
-
+            p_img.paragraph_format.space_after = Pt(4)
+            p_img.paragraph_format.first_line_indent = Pt(0)
             title = diag_res.get("title")
+            if title:
+                p_img.paragraph_format.keep_with_next = True
+            r_img = p_img.add_run()
+            r_img.add_picture(out_png, width=Mm(w_cm * 10.0), height=Mm(h_cm * 10.0))
+
             if title:
                 cap_text = f"Sơ đồ: {title}"
                 p_cap = doc.add_paragraph()
                 p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                r_cap = p_cap.add_run(cap_text)
-                r_cap.font.name = font_family
-                r_cap.font.size = Pt(9.5)
-                r_cap.italic = True
+                p_cap.paragraph_format.first_line_indent = Pt(0)
                 p_cap.paragraph_format.space_before = Pt(2)
                 p_cap.paragraph_format.space_after = Pt(8)
+                r_cap = p_cap.add_run(cap_text)
+                apply_run_font(r_cap, font_family, 9.5, italic=True)
             rendered = True
 
     # Fallback to legacy individual handlers if bridge didn't handle it
@@ -906,15 +912,27 @@ def _flush_fenced_code_block(
                 print(f"[WARN] Failed to render chart block: {chart_err}", file=sys.stderr)
 
     if not rendered:
-        # Standard code block rendering
+        # Styled shaded monospace paragraph block (keeps code lines directly inspectable in doc.paragraphs)
+        accent_clr = active_theme.color_accent.lstrip("#")
         for line in lines:
             p_code = doc.add_paragraph()
-            r_code = p_code.add_run(line)
-            r_code.font.name = "Consolas"
-            r_code.font.size = Pt(9.5)
             p_code.paragraph_format.space_before = Pt(1)
             p_code.paragraph_format.space_after = Pt(1)
+            p_code.paragraph_format.line_spacing = 1.08
             p_code.paragraph_format.left_indent = Inches(0.2)
+            p_code.paragraph_format.first_line_indent = Pt(0)
+            pPr_c = p_code._p.get_or_add_pPr()
+            pPr_c.insert(0, parse_xml(f'<w:shd {NS_W} w:val="clear" w:color="auto" w:fill="F8FAFC"/>'))
+            pPr_c.insert(
+                0,
+                parse_xml(
+                    f'<w:pBdr {NS_W}>'
+                    f'  <w:left w:val="single" w:sz="18" w:space="6" w:color="{accent_clr}"/>'
+                    f'</w:pBdr>'
+                ),
+            )
+            r_code = p_code.add_run(line)
+            apply_run_font(r_code, active_theme.font_code, 9.5)
 
 
 # ==============================================================================
@@ -928,6 +946,7 @@ def decoupled_to_docx(
     theme: Optional[str] = None,
     cover_page: bool = False,
     enable_math: bool = True,
+    page_size: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Compiles pure Markdown data (.md) + YAML stylesheet (.style.yaml) into a high-fidelity DOCX.
@@ -946,7 +965,6 @@ def decoupled_to_docx(
         if os.path.isfile(candidate):
             style_yaml_path = candidate
         else:
-            # Check for candidate without .clean or similar
             candidate_base = re.sub(r"(_clean|_extracted|_perfect.*)$", "", stem, flags=re.IGNORECASE) + ".style.yaml"
             if os.path.isfile(candidate_base):
                 style_yaml_path = candidate_base
@@ -972,22 +990,100 @@ def decoupled_to_docx(
                 pass
             body = parts[2]
 
+    from core.docx.design_system import (
+        CODE_FONT_NAMES,
+        DocxTheme,
+        SYMBOL_FONT_NAMES,
+        apply_document_typography,
+        apply_run_font,
+        build_callout_box,
+        build_cover_page,
+        get_theme,
+        inject_native_toc,
+        set_cell_properties_clean,
+        set_element_rfonts,
+        setup_header_footer,
+    )
+    from core.docx.lists import ensure_numbering_definitions
+
+    base_theme = get_theme(theme or style_meta.get("theme", "modern_tech"))
+
     geom = style_meta.get("geometry", {})
     margins = geom.get("margin", {})
     typo = style_meta.get("typography", {})
     headings = style_meta.get("headings", {})
     tables_meta = style_meta.get("tables", {})
 
-    font_family = typo.get("font_family", "Calibri").split(",")[0].strip().replace("'", "").replace('"', "")
-    heading_hex = headings.get("color", "#C00000")
-    body_hex = typo.get("body_color", "#000000")
-    header_bg_hex = tables_meta.get("header_background", "#1E293B").lstrip("#")
-    border_hex = tables_meta.get("border_color", "#E2E8F0").lstrip("#")
+    font_family = str(typo.get("font_family", base_theme.font_primary)).split(",")[0].strip().replace("'", "").replace('"', "")
+    heading_hex = str(headings.get("color", f"#{base_theme.color_primary}")).lstrip("#")
+    body_hex = str(typo.get("body_color", f"#{base_theme.color_body}")).lstrip("#")
+    header_bg_hex = str(tables_meta.get("header_background", f"#{base_theme.table_header_fill}")).lstrip("#")
+    border_hex = str(tables_meta.get("border_color", f"#{base_theme.table_border_color}")).lstrip("#")
+
+    body_size_pt = float(_parse_length(typo.get("font_size"), default_inches=base_theme.body_size_pt / 72.0).pt)
+    line_spacing = float(typo.get("line_spacing", base_theme.line_spacing))
+    space_after_pt = float(_parse_length(typo.get("paragraph_spacing_after"), default_inches=base_theme.space_after_pt / 72.0).pt)
+    first_indent_cm = (
+        float(_parse_length(typo.get("first_line_indent"), default_inches=0.0).cm)
+        if "first_line_indent" in typo and typo.get("first_line_indent") is not None
+        else 0.0
+    )
+
+    if isinstance(margins, dict):
+        top_cm = float(_parse_length(margins.get("top"), default_inches=base_theme.margin_top_cm / 2.54).cm)
+        bot_cm = float(_parse_length(margins.get("bottom"), default_inches=base_theme.margin_bottom_cm / 2.54).cm)
+        left_cm = float(_parse_length(margins.get("left"), default_inches=base_theme.margin_left_cm / 2.54).cm)
+        right_cm = float(_parse_length(margins.get("right"), default_inches=base_theme.margin_right_cm / 2.54).cm)
+    else:
+        single_cm = float(_parse_length(margins, default_inches=base_theme.margin_top_cm / 2.54).cm)
+        top_cm = bot_cm = left_cm = right_cm = single_cm
+
+    heading_sizes_pt: Dict[int, float] = {}
+    for lvl in range(1, 7):
+        hk = f"h{lvl}_size"
+        if hk in headings and headings.get(hk) is not None:
+            heading_sizes_pt[lvl] = float(_parse_length(headings[hk], default_inches=body_size_pt / 72.0).pt)
+
+    resolved_page_size = str(page_size or geom.get("page_size", "A4")).strip() or "A4"
+
+    active_theme = DocxTheme(
+        name=base_theme.name,
+        font_primary=font_family,
+        font_heading=font_family,
+        font_code=base_theme.font_code,
+        body_size_pt=body_size_pt,
+        color_primary=heading_hex,
+        color_accent=base_theme.color_accent,
+        color_body=body_hex,
+        color_muted=base_theme.color_muted,
+        table_header_fill=header_bg_hex,
+        table_header_text=base_theme.table_header_text,
+        table_zebra_fill=base_theme.table_zebra_fill,
+        table_border_color=border_hex,
+        margin_top_cm=top_cm,
+        margin_bottom_cm=bot_cm,
+        margin_left_cm=left_cm,
+        margin_right_cm=right_cm,
+        line_spacing=line_spacing,
+        space_after_pt=space_after_pt,
+    )
 
     doc = docx.Document()
-
-    from core.docx.design_system import get_theme, build_cover_page, inject_native_toc, setup_header_footer, build_callout_box
-    active_theme = get_theme(theme or style_meta.get("theme", "modern_tech"))
+    apply_document_typography(
+        doc,
+        theme=active_theme,
+        body_size_pt=body_size_pt,
+        line_spacing=line_spacing,
+        space_after_pt=space_after_pt,
+        first_line_indent_cm=first_indent_cm,
+        configure_page=True,
+        page_size=resolved_page_size,
+        margins_cm=(top_cm, bot_cm, left_cm, right_cm),
+        heading_sizes_pt=heading_sizes_pt or None,
+        heading_color_hex=heading_hex,
+        body_color_hex=body_hex,
+    )
+    ensure_numbering_definitions(doc, font_name=font_family)
 
     if cover_page or style_meta.get("cover_page") or style_meta.get("cover", False):
         title_cover = style_meta.get("title") or os.path.splitext(os.path.basename(md_path))[0].replace("_", " ").title()
@@ -996,55 +1092,18 @@ def decoupled_to_docx(
         org_cover = style_meta.get("org", "KHỐI CÔNG NGHỆ THÔNG TIN & CHUYỂN ĐỔI SỐ")
         build_cover_page(doc, title=title_cover, subtitle=subtitle_cover, author=author_cover, org=org_cover, theme=active_theme)
 
-    # 1. Page Margins
+    # Calculate Tab Stop position at right margin (in twips)
     sec = doc.sections[0]
-    if isinstance(margins, dict):
-        sec.top_margin = _parse_length(margins.get("top"), 0.63)
-        sec.bottom_margin = _parse_length(margins.get("bottom"), 0.87)
-        sec.left_margin = _parse_length(margins.get("left"), 1.00)
-        sec.right_margin = _parse_length(margins.get("right"), 0.55)
-    else:
-        single_m = _parse_length(margins, 1.0)
-        sec.top_margin = single_m
-        sec.bottom_margin = single_m
-        sec.left_margin = single_m
-        sec.right_margin = single_m
-
-    # Calculate Tab Stop position at right margin
     try:
-        pw = sec.page_width or Inches(8.5)
-        lm = sec.left_margin or Inches(1.0)
-        rm = sec.right_margin or Inches(1.0)
+        pw = sec.page_width or Mm(210)
+        lm = sec.left_margin or Mm(25)
+        rm = sec.right_margin or Mm(20)
         printable_w = int(pw) - int(lm) - int(rm)
         tab_pos_twips = int(printable_w / 635)
     except Exception:
-        tab_pos_twips = 9360
-
-    # 2. Configure Typography Styles
-    normal_style = doc.styles["Normal"]
-    normal_font = normal_style.font
-    normal_font.name = font_family
-    normal_font.size = Pt(11)
-    normal_font.color.rgb = _hex_to_rgb(body_hex)
-    normal_style.paragraph_format.line_spacing = 1.15
-    normal_style.paragraph_format.space_before = Pt(0)
-    normal_style.paragraph_format.space_after = Pt(4)
+        tab_pos_twips = 9355
 
     h_color = _hex_to_rgb(heading_hex)
-    for lvl, size in [
-        ("Heading 1", Pt(16)),
-        ("Heading 2", Pt(13)),
-        ("Heading 3", Pt(12)),
-        ("Heading 4", Pt(11)),
-        ("Heading 5", Pt(11)),
-        ("Heading 6", Pt(10.5)),
-    ]:
-        if lvl in doc.styles:
-            h_st = doc.styles[lvl]
-            h_st.font.name = font_family
-            h_st.font.size = size
-            h_st.font.bold = True
-            h_st.font.color.rgb = h_color
 
     base_dir = os.path.dirname(os.path.abspath(md_path))
     docx_dir = os.path.dirname(os.path.abspath(docx_path))
@@ -1212,26 +1271,15 @@ def decoupled_to_docx(
                         cell.width = Inches(col_widths_twips[c_idx] / 1440.0)
 
                     tcPr = cell._tc.get_or_add_tcPr()
-
-                    # ECMA-376 Schema sequence: <w:shd> MUST precede <w:vAlign>
-                    if r_idx == 0:
-                        shading = parse_xml(f'<w:shd {NS_W} w:fill="{header_bg_hex}"/>')
-                        tcPr.append(shading)
-                    elif r_idx % 2 == 1:
-                        tcPr.append(parse_xml(f'<w:shd {NS_W} w:fill="F8FAFC"/>'))
-
-                    if tcPr.find(qn("w:vAlign")) is None:
-                        tcPr.append(parse_xml(f'<w:vAlign {NS_W} w:val="center"/>'))
-
-                    # Roomy cell padding (6pt top/bottom = 120 dxa, 8pt left/right = 160 dxa)
-                    if tcPr.find(qn("w:tcMar")) is None:
-                        tcMar = parse_xml(f'<w:tcMar {NS_W}><w:top w:w="120" w:type="dxa"/><w:bottom w:w="120" w:type="dxa"/><w:left w:w="160" w:type="dxa"/><w:right w:w="160" w:type="dxa"/></w:tcMar>')
-                        tcPr.append(tcMar)
-
-                    # Modern clean borders
-                    if tcPr.find(qn("w:tcBorders")) is None:
-                        tcBrd = parse_xml(f'<w:tcBorders {NS_W}><w:top w:val="single" w:sz="4" w:space="0" w:color="{border_hex}"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="{border_hex}"/><w:left w:val="single" w:sz="4" w:space="0" w:color="{border_hex}"/><w:right w:val="single" w:sz="4" w:space="0" w:color="{border_hex}"/></w:tcBorders>')
-                        tcPr.append(tcBrd)
+                    cell_fill = header_bg_hex if r_idx == 0 else ("F8FAFC" if r_idx % 2 == 1 else "FFFFFF")
+                    set_cell_properties_clean(
+                        cell._tc,
+                        border_color=border_hex,
+                        border_sz="4",
+                        fill_hex=cell_fill,
+                        margins_dxa=(120, 120, 160, 160),
+                        valign="center",
+                    )
 
                     cell.text = ""
                     # Handle multiple lines or list items inside table cells
@@ -1242,10 +1290,12 @@ def decoupled_to_docx(
                         cp = cell.paragraphs[0] if cell.paragraphs else cell.add_paragraph()
                         cp.paragraph_format.space_before = Pt(2.0)
                         cp.paragraph_format.space_after = Pt(2.0)
+                        cp.paragraph_format.first_line_indent = Pt(0)
                     else:
                         cell_list_tracker = ListContextTracker(doc)
                         for l_idx, c_line in enumerate(cell_lines):
                             cp = cell.paragraphs[0] if (l_idx == 0 and cell.paragraphs) else cell.add_paragraph()
+                            cp.paragraph_format.first_line_indent = Pt(0)
                             c_item = cell_list_tracker.parse_markdown_line(c_line)
                             if c_item:
                                 _render_runs(cp, c_item.text)
@@ -1263,13 +1313,23 @@ def decoupled_to_docx(
                             else:
                                 cp.alignment = WD_ALIGN_PARAGRAPH.CENTER if (c_idx == 0 or r_idx == 0) else WD_ALIGN_PARAGRAPH.LEFT
                             for cr in cp.runs:
-                                cr.font.name = font_family
-                                cr.font.size = Pt(10 if r_idx == 0 else 9.5)
+                                cur_fn = (cr.font.name or "").strip().lower()
+                                target_fn = cr.font.name if (cur_fn in CODE_FONT_NAMES or cur_fn in SYMBOL_FONT_NAMES) else font_family
                                 if r_idx == 0:
-                                    cr.bold = True
-                                    cr.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+                                    apply_run_font(
+                                        cr,
+                                        target_fn,
+                                        10.0,
+                                        bold=True,
+                                        color_rgb=RGBColor(0xFF, 0xFF, 0xFF),
+                                    )
                                 else:
-                                    cr.font.color.rgb = _hex_to_rgb(body_hex)
+                                    apply_run_font(
+                                        cr,
+                                        target_fn,
+                                        9.5,
+                                        color_rgb=_hex_to_rgb(body_hex),
+                                    )
 
         table_buffer.clear()
         col_alignments.clear()
@@ -1292,7 +1352,7 @@ def decoupled_to_docx(
                 code_block_lines = []
             else:
                 in_code_block = False
-                _flush_fenced_code_block(doc, code_block_lang, code_block_lines, assets_dir, font_family)
+                _flush_fenced_code_block(doc, code_block_lang, code_block_lines, assets_dir, font_family, theme=active_theme)
                 code_block_lang = ""
                 code_block_lines = []
             continue
@@ -1352,7 +1412,7 @@ def decoupled_to_docx(
             list_tracker.reset_all_lists()
             caption_text = img_match.group(1).strip()
             img_rel_path = img_match.group(2).strip()
-            full_img_path = os.path.join(base_dir, img_rel_path)
+            full_img_path = img_rel_path if os.path.isabs(img_rel_path) else os.path.join(base_dir, img_rel_path)
 
             try:
                 from core.diagrams.bridge import render_diagram_file_to_png, calculate_aspect_dimensions
@@ -1368,52 +1428,73 @@ def decoupled_to_docx(
                 png_path = diag_res["png_path"]
                 w_px, h_px = diag_res["dimensions_px"]
                 w_cm, h_cm = calculate_aspect_dimensions(w_px, h_px, max_w_cm=14.0, max_h_cm=18.0) if calculate_aspect_dimensions else (14.0, 10.0)
+                final_cap = caption_text or (diag_res.get("title") if diag_res.get("engine") != "image" else "")
 
                 p_img = doc.add_paragraph()
                 p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 p_img.paragraph_format.space_before = Pt(8)
                 p_img.paragraph_format.space_after = Pt(2)
-                p_img.add_run().add_picture(png_path, width=Inches(w_cm / 2.54))
+                p_img.paragraph_format.first_line_indent = Pt(0)
+                if final_cap:
+                    p_img.paragraph_format.keep_with_next = True
+                p_img.add_run().add_picture(png_path, width=Mm(w_cm * 10.0), height=Mm(h_cm * 10.0))
 
-                final_cap = caption_text or (diag_res.get("title") if diag_res.get("engine") != "image" else "")
                 if final_cap:
                     p_cap = doc.add_paragraph()
                     p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                    r_cap = p_cap.add_run(final_cap)
-                    r_cap.font.name = font_family
-                    r_cap.font.size = Pt(9.5)
-                    r_cap.italic = True
+                    p_cap.paragraph_format.first_line_indent = Pt(0)
                     p_cap.paragraph_format.space_before = Pt(2)
                     p_cap.paragraph_format.space_after = Pt(8)
+                    r_cap = p_cap.add_run(final_cap)
+                    apply_run_font(r_cap, font_family, 9.5, italic=True)
                 continue
             elif os.path.isfile(full_img_path):
-                # Direct fallback for standard image file
+                # Fallback image with aspect-ratio width & height clamping (ERR_DOCX_005)
+                try:
+                    from PIL import Image as _PILImage
+                    usable_w_cm = max(6.0, float((sec.page_width or Mm(210)).cm - (sec.left_margin or Mm(25)).cm - (sec.right_margin or Mm(20)).cm))
+                    usable_h_cm = max(6.0, float((sec.page_height or Mm(297)).cm - (sec.top_margin or Mm(20)).cm - (sec.bottom_margin or Mm(20)).cm - 2.0))
+                    with _PILImage.open(full_img_path) as _im:
+                        iw_px, ih_px = _im.size
+                    img_aspect = iw_px / max(1, ih_px)
+                    f_w_cm = min(usable_w_cm, 14.5)
+                    f_h_cm = f_w_cm / img_aspect
+                    if f_h_cm > usable_h_cm:
+                        f_h_cm = usable_h_cm
+                        f_w_cm = f_h_cm * img_aspect
+                    if f_w_cm > usable_w_cm:
+                        f_w_cm = usable_w_cm
+                        f_h_cm = f_w_cm / img_aspect
+                except Exception:
+                    f_w_cm, f_h_cm = 14.0, 9.0
+
                 p_img = doc.add_paragraph()
                 p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 p_img.paragraph_format.space_before = Pt(8)
                 p_img.paragraph_format.space_after = Pt(2)
-                p_img.add_run().add_picture(full_img_path, width=Inches(5.5))
+                p_img.paragraph_format.first_line_indent = Pt(0)
+                if caption_text:
+                    p_img.paragraph_format.keep_with_next = True
+                p_img.add_run().add_picture(full_img_path, width=Mm(f_w_cm * 10.0), height=Mm(f_h_cm * 10.0))
                 if caption_text:
                     p_cap = doc.add_paragraph()
                     p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                    r_cap = p_cap.add_run(caption_text)
-                    r_cap.font.name = font_family
-                    r_cap.font.size = Pt(9.5)
-                    r_cap.italic = True
+                    p_cap.paragraph_format.first_line_indent = Pt(0)
                     p_cap.paragraph_format.space_before = Pt(2)
                     p_cap.paragraph_format.space_after = Pt(8)
+                    r_cap = p_cap.add_run(caption_text)
+                    apply_run_font(r_cap, font_family, 9.5, italic=True)
                 continue
 
         # Table & Figure Captions
-        if s_line.startswith("*Table ") or s_line.startswith("*Figure "):
+        if s_line.startswith("*Table ") or s_line.startswith("*Figure ") or s_line.startswith("*Bảng ") or s_line.startswith("*Hình "):
             list_tracker.reset_all_lists()
             caption_text = s_line.strip("*")
             p_cap = doc.add_paragraph()
             p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_cap.paragraph_format.first_line_indent = Pt(0)
             r_cap = p_cap.add_run(caption_text)
-            r_cap.font.name = font_family
-            r_cap.font.size = Pt(10)
-            r_cap.italic = True
+            apply_run_font(r_cap, font_family, 10.0, italic=True)
             p_cap.paragraph_format.space_before = Pt(3)
             p_cap.paragraph_format.space_after = Pt(8)
             continue
@@ -1438,8 +1519,21 @@ def decoupled_to_docx(
             continue
 
         # Horizontal Rule (Divider)
-        if s_line == "---":
+        if s_line in ("---", "***"):
             list_tracker.reset_all_lists()
+            p_hr = doc.add_paragraph()
+            p_hr.paragraph_format.space_before = Pt(4)
+            p_hr.paragraph_format.space_after = Pt(6)
+            p_hr.paragraph_format.first_line_indent = Pt(0)
+            pPr_hr = p_hr._p.get_or_add_pPr()
+            pPr_hr.insert(
+                0,
+                parse_xml(
+                    f'<w:pBdr {NS_W}>'
+                    f'  <w:bottom w:val="single" w:sz="6" w:space="1" w:color="{border_hex}"/>'
+                    f'</w:pBdr>'
+                ),
+            )
             continue
 
         # Headings
@@ -1448,7 +1542,10 @@ def decoupled_to_docx(
             h = doc.add_heading(s_line[2:].strip(), level=1)
             h.paragraph_format.space_before = Pt(14)
             h.paragraph_format.space_after = Pt(6)
+            h.paragraph_format.first_line_indent = Pt(0)
             h.paragraph_format.keep_with_next = True
+            for r in h.runs:
+                set_element_rfonts(r._r.get_or_add_rPr(), font_family)
             h_info = heading_by_line_idx.get(idx)
             if h_info:
                 _attach_bookmark_to_heading(h, h_info["bm_id"], h_info["bm_name"])
@@ -1457,7 +1554,10 @@ def decoupled_to_docx(
             h = doc.add_heading(s_line[3:].strip(), level=2)
             h.paragraph_format.space_before = Pt(12)
             h.paragraph_format.space_after = Pt(4)
+            h.paragraph_format.first_line_indent = Pt(0)
             h.paragraph_format.keep_with_next = True
+            for r in h.runs:
+                set_element_rfonts(r._r.get_or_add_rPr(), font_family)
             h_info = heading_by_line_idx.get(idx)
             if h_info:
                 _attach_bookmark_to_heading(h, h_info["bm_id"], h_info["bm_name"])
@@ -1466,7 +1566,10 @@ def decoupled_to_docx(
             h = doc.add_heading(s_line[4:].strip(), level=3)
             h.paragraph_format.space_before = Pt(8)
             h.paragraph_format.space_after = Pt(3)
+            h.paragraph_format.first_line_indent = Pt(0)
             h.paragraph_format.keep_with_next = True
+            for r in h.runs:
+                set_element_rfonts(r._r.get_or_add_rPr(), font_family)
             h_info = heading_by_line_idx.get(idx)
             if h_info:
                 _attach_bookmark_to_heading(h, h_info["bm_id"], h_info["bm_name"])
@@ -1475,7 +1578,10 @@ def decoupled_to_docx(
             h = doc.add_heading(s_line[5:].strip(), level=4)
             h.paragraph_format.space_before = Pt(6)
             h.paragraph_format.space_after = Pt(2)
+            h.paragraph_format.first_line_indent = Pt(0)
             h.paragraph_format.keep_with_next = True
+            for r in h.runs:
+                set_element_rfonts(r._r.get_or_add_rPr(), font_family)
             h_info = heading_by_line_idx.get(idx)
             if h_info:
                 _attach_bookmark_to_heading(h, h_info["bm_id"], h_info["bm_name"])
@@ -1488,11 +1594,10 @@ def decoupled_to_docx(
                 h = doc.add_heading(h_text, level=4)
             h.paragraph_format.space_before = Pt(5)
             h.paragraph_format.space_after = Pt(2)
+            h.paragraph_format.first_line_indent = Pt(0)
             h.paragraph_format.keep_with_next = True
             for r in h.runs:
-                r.bold = True
-                r.font.name = font_family
-                r.font.color.rgb = h_color
+                apply_run_font(r, font_family, bold=True, color_rgb=h_color)
             h_info = heading_by_line_idx.get(idx)
             if h_info:
                 _attach_bookmark_to_heading(h, h_info["bm_id"], h_info["bm_name"])
@@ -1505,11 +1610,10 @@ def decoupled_to_docx(
                 h = doc.add_heading(h_text, level=4)
             h.paragraph_format.space_before = Pt(4)
             h.paragraph_format.space_after = Pt(2)
+            h.paragraph_format.first_line_indent = Pt(0)
             h.paragraph_format.keep_with_next = True
             for r in h.runs:
-                r.bold = True
-                r.font.name = font_family
-                r.font.color.rgb = h_color
+                apply_run_font(r, font_family, bold=True, color_rgb=h_color)
             h_info = heading_by_line_idx.get(idx)
             if h_info:
                 _attach_bookmark_to_heading(h, h_info["bm_id"], h_info["bm_name"])
@@ -1518,10 +1622,11 @@ def decoupled_to_docx(
             list_item = list_tracker.parse_markdown_line(line)
             if list_item:
                 p = doc.add_paragraph()
+                p.paragraph_format.first_line_indent = Pt(0)
                 _render_runs(p, list_item.text)
                 num_id = list_tracker.get_num_id_for_item(list_item)
                 apply_list_formatting(p, list_item.item_type, list_item.level, num_id, list_item.is_checked)
-                if len(s_line) > 75:
+                if str(typo.get("align", "")).lower() == "justify" or len(s_line) > 100:
                     p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
                 continue
 
@@ -1529,11 +1634,12 @@ def decoupled_to_docx(
             list_tracker.reset_all_lists()
             p = doc.add_paragraph()
             _render_runs(p, s_line)
-            p.paragraph_format.line_spacing = 1.15
+            p.paragraph_format.line_spacing = line_spacing
             p.paragraph_format.space_before = Pt(0)
-            p.paragraph_format.space_after = Pt(4)
+            p.paragraph_format.space_after = Pt(space_after_pt)
             if s_line.startswith("$$") and s_line.endswith("$$"):
                 p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                p.paragraph_format.first_line_indent = Pt(0)
                 p.paragraph_format.space_before = Pt(6)
                 p.paragraph_format.space_after = Pt(6)
 
@@ -1541,14 +1647,17 @@ def decoupled_to_docx(
             if "NGƯỜI LẬP KẾ HOẠCH" in s_line:
                 in_signature_block = True
                 p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                p.paragraph_format.first_line_indent = Pt(0)
                 p.paragraph_format.space_before = Pt(14)
             elif in_signature_block:
                 p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                p.paragraph_format.first_line_indent = Pt(0)
                 if "(Đã ký)" in s_line:
                     p.paragraph_format.space_after = Pt(18)  # Leave room for signature
             elif s_line.startswith("**Kính gửi:") or s_line.startswith("**Ứng viên:") or s_line.startswith("**Vị trí") or s_line.startswith("**Tài liệu") or s_line.startswith("**Thời điểm") or s_line.startswith("**Email:"):
                 p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            elif len(s_line) > 60:
+                p.paragraph_format.first_line_indent = Pt(0)
+            elif str(typo.get("align", "")).lower() == "justify" or (len(s_line) > 100 and not s_line.startswith("**")):
                 p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
             else:
                 p.alignment = WD_ALIGN_PARAGRAPH.LEFT
@@ -1560,7 +1669,13 @@ def decoupled_to_docx(
         flush_callout()
 
     if in_code_block and code_block_lines:
-        _flush_fenced_code_block(doc, code_block_lang, code_block_lines, assets_dir, font_family)
+        _flush_fenced_code_block(doc, code_block_lang, code_block_lines, assets_dir, font_family, theme=active_theme)
+
+    try:
+        doc_title_hdr = str(style_meta.get("title") or docx_stem.replace("_", " ").strip())
+        setup_header_footer(doc, header_title=doc_title_hdr, theme=active_theme)
+    except Exception:
+        pass
 
     try:
         from core.docx.post_processor import safe_save_docx
@@ -1568,11 +1683,6 @@ def decoupled_to_docx(
     except Exception:
         doc.save(docx_path)
 
-    try:
-        from core.docx.post_processor import inject_page_number_footer
-        inject_page_number_footer(docx_path)
-    except Exception:
-        pass
     if progress_callback:
         progress_callback(100.0, f"Đã tạo file Word: {os.path.basename(docx_path)}")
 
@@ -1585,13 +1695,16 @@ def _apply_tab_stop_to_paragraph(
     page_num_text: str,
     font_name: str = "Calibri",
     font_size_pt: float = 11.0,
-    tab_pos_twips: int = 9360,
+    tab_pos_twips: int = 9355,
     bookmark_anchor: Optional[str] = None,
     color_rgb: Optional[RGBColor] = None,
 ) -> None:
     """Format paragraph with right-aligned Tab Stop with dot leader and optional interactive hyperlink."""
     p.text = ""
+    p.paragraph_format.first_line_indent = Pt(0)
     pPr = p._p.get_or_add_pPr()
+    for old_tabs in pPr.findall(qn("w:tabs")):
+        pPr.remove(old_tabs)
     pPr.append(parse_xml(
         f'<w:tabs {NS_W}>'
         f'<w:tab w:val="right" w:leader="dot" w:pos="{tab_pos_twips}"/>'
@@ -1601,11 +1714,12 @@ def _apply_tab_stop_to_paragraph(
 
     size_val = int(font_size_pt * 2)
     hex_color = f"{color_rgb[0]:02X}{color_rgb[1]:02X}{color_rgb[2]:02X}" if color_rgb else "1E293B"
+    safe_font = xml_escape(font_name or "Calibri")
 
     rPr_xml = (
         f'<w:rPr {NS_W}>'
-        f'<w:rFonts {NS_W} w:ascii="{font_name}" w:hAnsi="{font_name}"/>'
-        f'<w:sz {NS_W} w:val="{size_val}"/>'
+        f'<w:rFonts {NS_W} w:ascii="{safe_font}" w:hAnsi="{safe_font}" w:eastAsia="{safe_font}" w:cs="{safe_font}"/>'
+        f'<w:sz {NS_W} w:val="{size_val}"/><w:szCs {NS_W} w:val="{size_val}"/>'
         f'<w:color {NS_W} w:val="{hex_color}"/>'
         f'<w:u {NS_W} w:val="none"/>'
         f'</w:rPr>'
@@ -1642,38 +1756,28 @@ def _add_symbol_fallback_runs(
     size_pt: Optional[float] = None,
 ) -> None:
     """
-    Appends text runs with fallback to Segoe UI Symbol / Segoe UI Emoji (Windows)
-    or DejaVu Sans / Noto Color Emoji (Linux) for arrows and emojis.
+    Appends text runs with 4-channel OpenXML font binding and fallback to
+    Segoe UI Symbol / Segoe UI Emoji (Windows) or DejaVu Sans / Noto Color Emoji (Linux).
     """
     if not text:
         return
+    from core.docx.design_system import apply_run_font
+
     is_win = sys.platform == "win32"
     tokens = SYMBOL_FALLBACK_REGEX.split(text)
     for tok in tokens:
         if not tok:
             continue
         r = p.add_run(tok)
-        r.bold = bold
-        r.italic = italic
-        if size_pt:
-            r.font.size = Pt(size_pt)
-        if color_rgb:
-            r.font.color.rgb = color_rgb
 
         if SYMBOL_FALLBACK_REGEX.match(tok):
             if tok in "↔→←↑↓↻⇄⇒⇌":
                 target_font = "Segoe UI Symbol" if is_win else "DejaVu Sans"
             else:
                 target_font = "Segoe UI Emoji" if is_win else "Noto Color Emoji"
-            r.font.name = target_font
-            try:
-                rPr = r._r.get_or_add_rPr()
-                rFonts = parse_xml(f'<w:rFonts {NS_W} w:ascii="{target_font}" w:hAnsi="{target_font}" w:cs="{target_font}"/>')
-                rPr.append(rFonts)
-            except Exception:
-                pass
-        elif base_font:
-            r.font.name = base_font
+            apply_run_font(r, target_font, size_pt=size_pt, bold=bold, italic=italic, color_rgb=color_rgb)
+        else:
+            apply_run_font(r, base_font or "", size_pt=size_pt, bold=bold, italic=italic, color_rgb=color_rgb)
 
 
 def _render_text_runs(
@@ -1739,6 +1843,7 @@ def _add_formatted_runs(
         add_math_to_paragraph(p, cleaned_text, font_name=font_name or "Calibri")
         return
 
+    safe_hl_font = xml_escape(font_name or "Calibri")
     link_pattern = re.compile(r"(\[.*?\]\(.*?\))")
     link_match_pattern = re.compile(r"^\[(.*?)\]\((.*?)\)$")
 
@@ -1757,7 +1862,7 @@ def _add_formatted_runs(
                     hl = parse_xml(f'<w:hyperlink {NS_W} w:anchor="{bm_name}"/>')
                     r = parse_xml(
                         f'<w:r {NS_W}><w:rPr>'
-                        f'<w:rFonts {NS_W} w:ascii="{font_name or "Calibri"}" w:hAnsi="{font_name or "Calibri"}"/>'
+                        f'<w:rFonts {NS_W} w:ascii="{safe_hl_font}" w:hAnsi="{safe_hl_font}" w:eastAsia="{safe_hl_font}" w:cs="{safe_hl_font}"/>'
                         f'<w:color {NS_W} w:val="{link_color_hex}"/>'
                         f'<w:u {NS_W} w:val="none"/>'
                         f'</w:rPr><w:t>{xml_escape(label)}</w:t></w:r>'
@@ -1773,7 +1878,7 @@ def _add_formatted_runs(
                     hl = parse_xml(f'<w:hyperlink {NS_W_R} r:id="{r_id}"/>')
                     r = parse_xml(
                         f'<w:r {NS_W}><w:rPr>'
-                        f'<w:rFonts {NS_W} w:ascii="{font_name or "Calibri"}" w:hAnsi="{font_name or "Calibri"}"/>'
+                        f'<w:rFonts {NS_W} w:ascii="{safe_hl_font}" w:hAnsi="{safe_hl_font}" w:eastAsia="{safe_hl_font}" w:cs="{safe_hl_font}"/>'
                         f'<w:color {NS_W} w:val="{link_color_hex}"/>'
                         f'<w:u {NS_W} w:val="none"/>'
                         f'</w:rPr><w:t>{xml_escape(label)}</w:t></w:r>'
@@ -1809,6 +1914,7 @@ def markdown_to_docx(
     theme: Optional[str] = None,
     cover_page: bool = False,
     enable_math: bool = True,
+    page_size: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Wraps decoupled_to_docx: auto-discovers [name].style.yaml."""
     return decoupled_to_docx(
@@ -1819,6 +1925,7 @@ def markdown_to_docx(
         theme=theme,
         cover_page=cover_page,
         enable_math=enable_math,
+        page_size=page_size,
     )
 
 
@@ -1885,73 +1992,123 @@ def _find_edge_path() -> Optional[str]:
     return None
 
 
-def _md_to_html_printable(md_text: str, base_dir: str) -> str:
-    """Converts GFM markdown to self-contained HTML for PDF printing."""
+def _md_to_html_printable(
+    md_text: str,
+    base_dir: str,
+    style_meta: Optional[Dict[str, Any]] = None,
+    theme: Optional[str] = None,
+) -> str:
+    """Converts GFM markdown to self-contained HTML for PDF printing matching DocxTheme & Style YAML."""
     import html as html_lib
+    from pathlib import Path
+    from core.docx.design_system import CALLOUT_SPECS, get_theme
+
+    meta = style_meta or {}
+    base_theme = get_theme(theme or meta.get("theme", "modern_tech"))
+    geom = meta.get("geometry", {})
+    margins = geom.get("margin", {})
+    typo = meta.get("typography", {})
+    headings_m = meta.get("headings", {})
+    tables_m = meta.get("tables", {})
+
+    raw_font = str(typo.get("font_family", base_theme.font_primary)).split(",")[0].strip().replace("'", "").replace('"', "")
+    if "times" in raw_font.lower() or "serif" in raw_font.lower():
+        css_font = f"'{raw_font}', 'Times New Roman', Times, serif"
+    else:
+        css_font = f"'{raw_font}', 'Carlito', 'Segoe UI', Arial, sans-serif"
+
+    page_sz_css = "Letter portrait" if str(geom.get("page_size", "A4")).strip().lower() == "letter" else "A4 portrait"
+    m_top = margins.get("top", f"{base_theme.margin_top_cm * 10:.0f}mm") if isinstance(margins, dict) else "20mm"
+    m_right = margins.get("right", f"{base_theme.margin_right_cm * 10:.0f}mm") if isinstance(margins, dict) else "20mm"
+    m_bot = margins.get("bottom", f"{base_theme.margin_bottom_cm * 10:.0f}mm") if isinstance(margins, dict) else "20mm"
+    m_left = margins.get("left", f"{base_theme.margin_left_cm * 10:.0f}mm") if isinstance(margins, dict) else "25mm"
+
+    h_clr = "#" + str(headings_m.get("color", base_theme.color_primary)).lstrip("#")
+    accent_clr = "#" + str(base_theme.color_accent).lstrip("#")
+    body_clr = "#" + str(typo.get("body_color", base_theme.color_body)).lstrip("#")
+    th_bg = "#" + str(tables_m.get("header_background", base_theme.table_header_fill)).lstrip("#")
+    th_fg = "#" + str(base_theme.table_header_text).lstrip("#")
+    brd_clr = "#" + str(tables_m.get("border_color", base_theme.table_border_color)).lstrip("#")
+    zebra_bg = "#" + str(base_theme.table_zebra_fill).lstrip("#")
+    body_sz = typo.get("font_size", f"{base_theme.body_size_pt:g}pt")
+    line_h = float(typo.get("line_spacing", 1.35))
+
+    def _render_inline_html(raw: str) -> str:
+        esc = html_lib.escape(raw)
+        esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
+        esc = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", esc)
+        esc = re.sub(r"\*([^*\n]+)\*", r"<em>\1</em>", esc)
+        esc = re.sub(
+            r"\[([^\]]+)\]\(([^)]+)\)",
+            lambda m: f'<a href="{html_lib.escape(m.group(2), quote=True)}">{m.group(1)}</a>',
+            esc,
+        )
+        return esc
+
     html_lines = [
         "<!DOCTYPE html>",
         "<html lang=\"vi\">",
         "<head>",
         "  <meta charset=\"utf-8\">",
-        "  <title>Document</title>",
+        f"  <title>{html_lib.escape(str(meta.get('title', 'Document')))}</title>",
         "  <style>",
         "    @page {",
-        "      size: A4 portrait;",
-        "      margin: 20mm 15mm 20mm 20mm;",
+        f"      size: {page_sz_css};",
+        f"      margin: {m_top} {m_right} {m_bot} {m_left};",
         "    }",
         "    @media print {",
         "      body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }",
         "    }",
         "    body {",
-        "      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;",
-        "      font-size: 11pt;",
-        "      line-height: 1.6;",
-        "      color: #0f172a;",
+        f"      font-family: {css_font};",
+        f"      font-size: {body_sz};",
+        f"      line-height: {line_h};",
+        f"      color: {body_clr};",
         "      margin: 0;",
         "      padding: 0;",
         "    }",
         "    h1 {",
-        "      font-size: 20pt;",
+        "      font-size: 18pt;",
         "      font-weight: 700;",
-        "      color: #0051e2;",
-        "      border-bottom: 2px solid #0051e2;",
-        "      padding-bottom: 6px;",
-        "      margin-top: 24px;",
-        "      margin-bottom: 12px;",
-        "      page-break-after: avoid;",
-        "    }",
-        "    h2 {",
-        "      font-size: 15pt;",
-        "      font-weight: 600;",
-        "      color: #1e3a8a;",
-        "      border-bottom: 1px solid #cbd5e1;",
-        "      padding-bottom: 4px;",
+        f"      color: {h_clr};",
+        f"      border-bottom: 2px solid {accent_clr};",
+        "      padding-bottom: 5px;",
         "      margin-top: 20px;",
         "      margin-bottom: 10px;",
         "      page-break-after: avoid;",
         "    }",
-        "    h3 {",
-        "      font-size: 12.5pt;",
+        "    h2 {",
+        "      font-size: 14pt;",
         "      font-weight: 600;",
-        "      color: #334155;",
+        f"      color: {h_clr};",
+        f"      border-bottom: 1px solid {brd_clr};",
+        "      padding-bottom: 3px;",
         "      margin-top: 16px;",
         "      margin-bottom: 8px;",
         "      page-break-after: avoid;",
         "    }",
-        "    h4, h5, h6 {",
-        "      font-size: 11.5pt;",
+        "    h3 {",
+        "      font-size: 12pt;",
         "      font-weight: 600;",
-        "      color: #475569;",
+        f"      color: {h_clr};",
         "      margin-top: 14px;",
         "      margin-bottom: 6px;",
         "      page-break-after: avoid;",
         "    }",
+        "    h4, h5, h6 {",
+        "      font-size: 11pt;",
+        "      font-weight: 600;",
+        f"      color: {h_clr};",
+        "      margin-top: 12px;",
+        "      margin-bottom: 4px;",
+        "      page-break-after: avoid;",
+        "    }",
         "    p {",
-        "      margin: 8px 0;",
-        "      text-align: justify;",
+        "      margin: 6px 0;",
+        "      text-align: left;",
         "    }",
         "    ul, ol {",
-        "      margin: 8px 0 8px 24px;",
+        "      margin: 6px 0 6px 22px;",
         "      padding-left: 0;",
         "    }",
         "    li {",
@@ -1960,65 +2117,75 @@ def _md_to_html_printable(md_text: str, base_dir: str) -> str:
         "    table {",
         "      width: 100%;",
         "      border-collapse: collapse;",
-        "      margin: 16px 0;",
-        "      page-break-inside: avoid;",
-        "      font-size: 10pt;",
+        "      margin: 14px 0;",
+        "      font-size: 9.5pt;",
         "    }",
+        "    thead { display: table-header-group; }",
+        "    tr { page-break-inside: avoid; break-inside: avoid; }",
         "    th, td {",
-        "      border: 1px solid #cbd5e1;",
-        "      padding: 8px 10px;",
+        f"      border: 1px solid {brd_clr};",
+        "      padding: 6px 8px;",
         "      text-align: left;",
-        "      vertical-align: top;",
+        "      vertical-align: middle;",
         "    }",
         "    th {",
-        "      background-color: #f1f5f9;",
-        "      color: #0f172a;",
+        f"      background-color: {th_bg};",
+        f"      color: {th_fg};",
         "      font-weight: 600;",
         "    }",
         "    tr:nth-child(even) td {",
-        "      background-color: #f8fafc;",
+        f"      background-color: {zebra_bg};",
         "    }",
         "    code {",
         "      font-family: Consolas, 'Courier New', monospace;",
-        "      font-size: 9.5pt;",
+        "      font-size: 9pt;",
         "      background: #f1f5f9;",
-        "      padding: 2px 4px;",
+        "      padding: 1px 4px;",
         "      border-radius: 3px;",
-        "      color: #0f172a;",
+        f"      color: {h_clr};",
         "    }",
         "    pre {",
-        "      background: #0f172a;",
-        "      color: #f8fafc;",
-        "      padding: 12px 16px;",
-        "      border-radius: 6px;",
+        "      background: #f8fafc;",
+        f"      color: {h_clr};",
+        f"      border: 1px solid {brd_clr};",
+        f"      border-left: 4px solid {accent_clr};",
+        "      padding: 10px 14px;",
+        "      border-radius: 4px;",
         "      overflow-x: auto;",
         "      font-size: 9pt;",
         "      page-break-inside: avoid;",
-        "      margin: 14px 0;",
+        "      margin: 12px 0;",
         "    }",
         "    pre code {",
         "      background: transparent;",
-        "      color: #f8fafc;",
+        "      color: inherit;",
         "      padding: 0;",
         "      border-radius: 0;",
         "    }",
-        "    blockquote {",
-        "      border-left: 4px solid #0051e2;",
-        "      margin: 12px 0;",
-        "      padding: 6px 14px;",
-        "      background: #f8fafc;",
-        "      color: #475569;",
+        "    blockquote, .callout {",
+        f"      border-left: 4px solid {accent_clr};",
+        "      margin: 10px 0;",
+        "      padding: 8px 14px;",
+        f"      background: {zebra_bg};",
+        f"      color: {body_clr};",
+        "      page-break-inside: avoid;",
+        "    }",
+        "    .callout-title {",
+        "      font-weight: 700;",
+        "      font-size: 9.5pt;",
+        "      margin-bottom: 4px;",
         "    }",
         "    hr {",
         "      border: 0;",
-        "      border-top: 1px solid #cbd5e1;",
-        "      margin: 20px 0;",
+        f"      border-top: 1px solid {brd_clr};",
+        "      margin: 16px 0;",
         "    }",
         "    img {",
         "      max-width: 100%;",
+        "      max-height: 210mm;",
         "      height: auto;",
         "      display: block;",
-        "      margin: 16px auto;",
+        "      margin: 12px auto;",
         "      page-break-inside: avoid;",
         "      border-radius: 4px;",
         "    }",
@@ -2033,6 +2200,35 @@ def _md_to_html_printable(md_text: str, base_dir: str) -> str:
     in_table = False
     in_ul = False
     in_ol = False
+    callout_buf: list[str] = []
+
+    def flush_html_callout() -> list[str]:
+        nonlocal callout_buf
+        if not callout_buf:
+            return []
+        first_l = callout_buf[0]
+        m_ct = re.match(r"^\[!(NOTE|TIP|WARNING|IMPORTANT|CAUTION|INFO)\]\s*(.*)$", first_l, re.IGNORECASE)
+        if m_ct:
+            c_key = m_ct.group(1).upper()
+            spec = CALLOUT_SPECS.get(c_key, CALLOUT_SPECS["NOTE"])
+            rest = m_ct.group(2).strip()
+            body_lines = ([rest] if rest else []) + callout_buf[1:]
+            res = [
+                f'<div class="callout" style="border-left-color:#{spec["border"]};background:#{spec["fill"]};">',
+                f'  <div class="callout-title" style="color:#{spec["border"]};">{html_lib.escape(spec["label"])}</div>',
+            ]
+            for bl in body_lines:
+                if bl.strip():
+                    res.append(f"  <p>{_render_inline_html(bl)}</p>")
+            res.append("</div>")
+        else:
+            res = ["<blockquote>"]
+            for bl in callout_buf:
+                if bl.strip():
+                    res.append(f"  <p>{_render_inline_html(bl)}</p>")
+            res.append("</blockquote>")
+        callout_buf.clear()
+        return res
 
     def close_lists() -> list[str]:
         nonlocal in_ul, in_ol
@@ -2051,6 +2247,7 @@ def _md_to_html_printable(md_text: str, base_dir: str) -> str:
         line = lines[i]
 
         if line.startswith("```"):
+            html_lines.extend(flush_html_callout())
             html_lines.extend(close_lists())
             if in_table:
                 html_lines.append("</tbody></table>")
@@ -2076,12 +2273,12 @@ def _md_to_html_printable(md_text: str, base_dir: str) -> str:
 
                 if diag_res and diag_res.get("png_path") and os.path.isfile(diag_res["png_path"]):
                     diag_png = diag_res["png_path"]
-                    img_uri = f"file:///{diag_png.replace(os.sep, '/')}"
+                    img_uri = Path(os.path.abspath(diag_png)).as_uri()
                     cap_text = diag_res.get("title") or ""
-                    html_lines.append('<div class="diagram-figure" style="text-align: center; margin: 16px auto;">')
+                    html_lines.append('<div class="diagram-figure" style="text-align: center; margin: 14px auto;">')
                     html_lines.append(f'  <img src="{img_uri}" alt="{html_lib.escape(cap_text)}" style="max-width: 100%; height: auto; display: block; margin: 0 auto; border-radius: 4px;" />')
                     if cap_text:
-                        html_lines.append(f'  <p style="font-size: 9.5pt; font-style: italic; color: #64748b; margin-top: 6px;">{html_lib.escape(cap_text)}</p>')
+                        html_lines.append(f'  <p style="font-size: 9.5pt; font-style: italic; color: #64748b; margin-top: 6px; text-align: center;">{html_lib.escape(cap_text)}</p>')
                     html_lines.append('</div>')
                 else:
                     html_lines.append("<pre><code>")
@@ -2105,6 +2302,17 @@ def _md_to_html_printable(md_text: str, base_dir: str) -> str:
             continue
 
         stripped = line.strip()
+        if stripped.startswith(">"):
+            html_lines.extend(close_lists())
+            if in_table:
+                html_lines.append("</tbody></table>")
+                in_table = False
+            callout_buf.append(re.sub(r"^>\s?", "", stripped).strip())
+            i += 1
+            continue
+        elif callout_buf:
+            html_lines.extend(flush_html_callout())
+
         is_html_table_row = (
             stripped.startswith("|")
             and len(stripped) > 1
@@ -2120,16 +2328,13 @@ def _md_to_html_printable(md_text: str, base_dir: str) -> str:
                 in_table = True
                 html_lines.append("<table>")
                 cells = [c.strip() for c in norm_s[1:-1].split("|")]
-                th_html = "".join(f"<th>{html_lib.escape(c)}</th>" for c in cells)
+                th_html = "".join(f"<th>{_render_inline_html(c)}</th>" for c in cells)
                 html_lines.append(f"<thead><tr>{th_html}</tr></thead><tbody>")
                 if i + 1 < len(lines) and "---" in lines[i+1]:
                     i += 1
             else:
                 cells = [c.strip() for c in norm_s[1:-1].split("|")]
-                td_html = "".join(
-                    f"<td>{re.sub(r'`([^`]+)`', r'<code>\1</code>', re.sub(r'\*\*([^*]+)\*\*', r'<strong>\1</strong>', html_lib.escape(c)))}</td>"
-                    for c in cells
-                )
+                td_html = "".join(f"<td>{_render_inline_html(c)}</td>" for c in cells)
                 html_lines.append(f"<tr>{td_html}</tr>")
             i += 1
             continue
@@ -2164,10 +2369,7 @@ def _md_to_html_printable(md_text: str, base_dir: str) -> str:
             if not in_ul:
                 html_lines.append("<ul>")
                 in_ul = True
-            content = stripped[2:]
-            content = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", content)
-            content = re.sub(r"`([^`]+)`", r"<code>\1</code>", content)
-            html_lines.append(f"<li>{content}</li>")
+            html_lines.append(f"<li>{_render_inline_html(stripped[2:])}</li>")
         elif re.match(r"^\d+\.\s+", stripped):
             if in_ul:
                 html_lines.append("</ul>")
@@ -2176,14 +2378,7 @@ def _md_to_html_printable(md_text: str, base_dir: str) -> str:
                 html_lines.append("<ol>")
                 in_ol = True
             content = re.sub(r"^\d+\.\s+", "", stripped)
-            content = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", content)
-            content = re.sub(r"`([^`]+)`", r"<code>\1</code>", content)
-            html_lines.append(f"<li>{content}</li>")
-        elif stripped.startswith("> "):
-            html_lines.extend(close_lists())
-            content = stripped[2:]
-            content = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", content)
-            html_lines.append(f"<blockquote>{content}</blockquote>")
+            html_lines.append(f"<li>{_render_inline_html(content)}</li>")
         elif stripped in ("---", "***"):
             html_lines.extend(close_lists())
             html_lines.append("<hr>")
@@ -2210,23 +2405,19 @@ def _md_to_html_printable(md_text: str, base_dir: str) -> str:
                 if alt in ("Image", "Sơ đồ Mermaid", "Sơ đồ PlantUML", "Sơ đồ Draw.io"):
                     alt = ""
 
-                img_uri = f"file:///{resolved_img.replace(os.sep, '/')}"
-                html_lines.append('<div class="diagram-figure" style="text-align: center; margin: 16px auto;">')
+                img_uri = Path(os.path.abspath(resolved_img)).as_uri()
+                html_lines.append('<div class="diagram-figure" style="text-align: center; margin: 14px auto;">')
                 html_lines.append(f'  <img src="{img_uri}" alt="{html_lib.escape(alt or "")}" style="max-width: 100%; height: auto; display: block; margin: 0 auto; border-radius: 4px;" />')
                 if alt:
-                    html_lines.append(f'  <p style="font-size: 9.5pt; font-style: italic; color: #64748b; margin-top: 6px;">{html_lib.escape(alt)}</p>')
+                    html_lines.append(f'  <p style="font-size: 9.5pt; font-style: italic; color: #64748b; margin-top: 6px; text-align: center;">{html_lib.escape(alt)}</p>')
                 html_lines.append('</div>')
-
         else:
             html_lines.extend(close_lists())
-            text = stripped
-            text = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", text)
-            text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
-            text = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", text)
-            html_lines.append(f"<p>{text}</p>")
+            html_lines.append(f"<p>{_render_inline_html(stripped)}</p>")
 
         i += 1
 
+    html_lines.extend(flush_html_callout())
     html_lines.extend(close_lists())
     if in_table:
         html_lines.append("</tbody></table>")
@@ -2244,6 +2435,7 @@ def _docx_to_pdf_via_edge(
 ) -> Tuple[bool, str]:
     import subprocess
     import shutil
+    from pathlib import Path
 
     edge_exe = _find_edge_path()
     if not edge_exe:
@@ -2269,10 +2461,20 @@ def _docx_to_pdf_via_edge(
         with open(temp_md, "r", encoding="utf-8") as f:
             md_text = f.read()
 
+        parsed_yaml: Dict[str, Any] = {}
+        if os.path.isfile(temp_yaml):
+            try:
+                with open(temp_yaml, "r", encoding="utf-8") as fy:
+                    loaded = yaml.safe_load(fy)
+                    if isinstance(loaded, dict):
+                        parsed_yaml = loaded
+            except Exception:
+                pass
+
         if progress_callback:
             progress_callback(50.0, "Đang định dạng trang in A4...")
 
-        html_content = _md_to_html_printable(md_text, base_dir=temp_dir)
+        html_content = _md_to_html_printable(md_text, base_dir=temp_dir, style_meta=parsed_yaml)
         with open(temp_html, "w", encoding="utf-8") as f:
             f.write(html_content)
 
@@ -2285,7 +2487,7 @@ def _docx_to_pdf_via_edge(
             "--disable-gpu",
             "--no-pdf-header-footer",
             f"--print-to-pdf={abs_pdf}",
-            temp_html
+            Path(temp_html).as_uri(),
         ]
 
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
@@ -2295,19 +2497,34 @@ def _docx_to_pdf_via_edge(
         if not os.path.isfile(abs_pdf) or os.path.getsize(abs_pdf) == 0:
             return False, "Tệp PDF xuất ra bị rỗng hoặc không tồn tại."
 
-        # Stamp vector page numbering at bottom-right (Trang 01/18)
+        # Stamp Unicode vector page numbering at bottom-right only if not already present
         try:
             import fitz
+            from core.converter.pdf_toolkit import _find_system_font, _measure_text_width
+
+            ttf_font = _find_system_font()
             pdf_doc = fitz.open(abs_pdf)
             total_p = len(pdf_doc)
             for p_idx in range(total_p):
                 page = pdf_doc[p_idx]
                 pw, ph = page.rect.width, page.rect.height
+                bottom_strip = page.get_text("text", clip=fitz.Rect(0, ph * 0.90, pw, ph)).strip()
+                if re.search(r"Trang\s+\d+\s*/\s*\d+", bottom_strip, re.IGNORECASE):
+                    continue
+                fontname = "helv"
+                used_ff: Optional[str] = None
+                if ttf_font:
+                    try:
+                        page.insert_font(fontname="edge_pg_font", fontfile=ttf_font)
+                        fontname = "edge_pg_font"
+                        used_ff = ttf_font
+                    except Exception:
+                        pass
                 label = f"Trang {p_idx + 1:02d}/{total_p:02d}"
-                text_w = len(label) * (9.0 * 0.48)
+                text_w = _measure_text_width(label, 9.0, fontfile=used_ff)
                 pt = fitz.Point(pw - 36.0 - text_w, ph - 18.0)
                 shape = page.new_shape()
-                shape.insert_text(pt, label, fontname="helv", fontsize=9, color=(0.25, 0.3, 0.38))
+                shape.insert_text(pt, label, fontname=fontname, fontsize=9, color=(0.25, 0.3, 0.38))
                 shape.commit()
             tmp_stamped = abs_pdf + ".stamped.pdf"
             pdf_doc.save(tmp_stamped, garbage=3, deflate=True)
@@ -2348,25 +2565,39 @@ def docx_to_pdf(
                 progress_callback(50.0, "Đang xuất bản PDF qua Microsoft Word COM...")
 
             def _word_com_convert() -> str:
+                import gc
                 import pythoncom
                 pythoncom.CoInitialize()
                 import win32com.client as win32
                 word = win32.DispatchEx("Word.Application")
                 word.Visible = False
                 word.DisplayAlerts = 0
+                try:
+                    from core.converter.com_watchdog import ComProcessWatchdog
+                    ComProcessWatchdog.register_pid_from_hwnd(getattr(word, "Hwnd", None))
+                except Exception:
+                    pass
 
                 abs_docx = os.path.abspath(docx_path)
                 abs_pdf = os.path.abspath(pdf_path)
+                doc = None
 
                 try:
                     doc = word.Documents.Open(abs_docx, ReadOnly=True)
                     doc.SaveAs2(abs_pdf, FileFormat=17)
-                    doc.Close(SaveChanges=False)
                 finally:
+                    if doc is not None:
+                        try:
+                            doc.Close(SaveChanges=False)
+                        except Exception:
+                            pass
+                        doc = None
                     try:
                         word.Quit()
                     except Exception:
                         pass
+                    word = None
+                    gc.collect()
                     try:
                         pythoncom.CoUninitialize()
                     except Exception:
@@ -2435,7 +2666,11 @@ def markdown_to_pdf(
     md_path: str,
     pdf_path: Optional[str] = None,
     style_yaml_path: Optional[str] = None,
-    progress_callback: Optional[Callable[[float, str], None]] = None
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+    theme: Optional[str] = None,
+    cover_page: bool = False,
+    enable_math: bool = True,
+    page_size: Optional[str] = None,
 ) -> Tuple[bool, str]:
     if not pdf_path:
         pdf_path = os.path.splitext(md_path)[0] + ".pdf"
@@ -2445,7 +2680,16 @@ def markdown_to_pdf(
     if progress_callback:
         progress_callback(10.0, "Bước 1/2: Biên dịch Markdown + Style.yaml sang DOCX...")
 
-    ok_docx, res_docx = markdown_to_docx(md_path, temp_docx, style_yaml_path=style_yaml_path, progress_callback=progress_callback)
+    ok_docx, res_docx = markdown_to_docx(
+        md_path,
+        temp_docx,
+        style_yaml_path=style_yaml_path,
+        progress_callback=progress_callback,
+        theme=theme,
+        cover_page=cover_page,
+        enable_math=enable_math,
+        page_size=page_size,
+    )
     if not ok_docx:
         return False, res_docx
 
@@ -2461,3 +2705,50 @@ def markdown_to_pdf(
             pass
 
     return ok_pdf, res_pdf
+
+
+def markdown_to_html(
+    md_path: str,
+    html_path: Optional[str] = None,
+    style_yaml_path: Optional[str] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+    theme: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Compile a Markdown file into standalone HTML5 matching DocxTheme & Style YAML."""
+    if not os.path.isfile(md_path):
+        return False, f"File Markdown không tồn tại: {md_path}"
+
+    dest = html_path or (os.path.splitext(md_path)[0] + ".html")
+    out_dir = os.path.dirname(os.path.abspath(dest))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    if progress_callback:
+        progress_callback(20.0, "Đang biên dịch Markdown sang HTML5 chuẩn in...")
+
+    with open(md_path, "r", encoding="utf-8") as f:
+        md_text = f.read()
+
+    style_meta: Dict[str, Any] = {}
+    yaml_candidate = style_yaml_path or (os.path.splitext(md_path)[0] + ".style.yaml")
+    if yaml_candidate and os.path.isfile(yaml_candidate):
+        try:
+            with open(yaml_candidate, "r", encoding="utf-8") as fy:
+                loaded = yaml.safe_load(fy)
+                if isinstance(loaded, dict):
+                    style_meta = loaded
+        except Exception:
+            pass
+
+    html_content = _md_to_html_printable(
+        md_text,
+        base_dir=os.path.dirname(os.path.abspath(md_path)),
+        style_meta=style_meta,
+        theme=theme,
+    )
+    with open(dest, "w", encoding="utf-8") as out_f:
+        out_f.write(html_content)
+
+    if progress_callback:
+        progress_callback(100.0, f"Hoàn tất xuất HTML5: {os.path.basename(dest)}")
+    return True, dest

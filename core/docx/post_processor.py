@@ -793,27 +793,31 @@ def normalize_list_spacing_and_split_headings(doc: DocumentType) -> int:
 
 def standardize_page_margins(
     doc: DocumentType,
-    target_top_in: float = 0.40,
-    target_bottom_in: float = 0.45,
-    target_left_in: float = 0.85,
-    target_right_in: float = 0.55
+    target_top_in: float = 0.75,
+    target_bottom_in: float = 0.75,
+    target_left_in: float = 0.98,
+    target_right_in: float = 0.75,
 ) -> None:
     """
-    Standardize section margins to 0.35 - 0.55 inch range to match original PDF viewport.
-    Eliminates squashed (0.06") margins and preserves proper printable boundaries.
+    Standardize section margins to comfortable A4 printable boundaries (~19-25mm)
+    unless already within safe bounds (0.40in - 1.4in).
     Ensures Cover Page has no header/footer (different_first_page_header_footer=True).
     """
     for i, sec in enumerate(doc.sections):
-        sec.top_margin = Inches(target_top_in)
-        sec.bottom_margin = Inches(target_bottom_in)
-        l_in = sec.left_margin.inches if sec.left_margin else 0.85
-        if l_in < 0.3 or l_in > 1.2:
+        t_in = sec.top_margin.inches if sec.top_margin else target_top_in
+        if t_in < 0.35 or t_in > 1.5:
+            sec.top_margin = Inches(target_top_in)
+        b_in = sec.bottom_margin.inches if sec.bottom_margin else target_bottom_in
+        if b_in < 0.35 or b_in > 1.5:
+            sec.bottom_margin = Inches(target_bottom_in)
+        l_in = sec.left_margin.inches if sec.left_margin else target_left_in
+        if l_in < 0.35 or l_in > 1.5:
             sec.left_margin = Inches(target_left_in)
-        r_in = sec.right_margin.inches if sec.right_margin else 0.55
-        if r_in < 0.3 or r_in > 1.0:
+        r_in = sec.right_margin.inches if sec.right_margin else target_right_in
+        if r_in < 0.35 or r_in > 1.4:
             sec.right_margin = Inches(target_right_in)
-        sec.header_distance = Inches(0.25)
-        sec.footer_distance = Inches(0.25)
+        sec.header_distance = Inches(0.45)
+        sec.footer_distance = Inches(0.45)
 
     if doc.sections:
         doc.sections[0].different_first_page_header_footer = True
@@ -1254,16 +1258,16 @@ _FOOTER_XML = (
     ' xmlns:wpi="http://schemas.microsoft.com/office/word/2010/wordprocessingInk"'
     ' xmlns:wne="http://schemas.microsoft.com/office/word/2006/wordml"'
     ' xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"'
-    ' mc:Ignorable="w14 wp14">'  
+    ' mc:Ignorable="w14 wp14">'
     '<w:p>'
     '<w:pPr>'
     '<w:jc w:val="center"/>'
-    '<w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>'
+    '<w:rPr>{rfonts_xml}<w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>'
     '</w:pPr>'
     '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
     '<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>'
     '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
-    '<w:r><w:t>1</w:t></w:r>'
+    '<w:r><w:rPr>{rfonts_xml}<w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t>1</w:t></w:r>'
     '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
     '</w:p>'
     '</w:ftr>'
@@ -1321,11 +1325,11 @@ def verify_content_parity(docx_path: str, pdf_path: str) -> List[str]:
         return []
 
 
-def inject_page_number_footer(docx_path: str) -> bool:
+def inject_page_number_footer(docx_path: str, font_name: Optional[str] = None) -> bool:
     """
     ZIP-level injection of a native Word footer containing a centered PAGE field.
     Steps:
-    1. Add word/footer1.xml with the footer XML.
+    1. Add word/footer1.xml with the footer XML bound to active document font (4 OpenXML channels).
     2. Add relationship rId_footer1 in word/_rels/document.xml.rels.
     3. Add Override for /word/footer1.xml in [Content_Types].xml.
     4. Patch the last <w:sectPr> (the body sectPr) to reference the footer.
@@ -1336,6 +1340,25 @@ def inject_page_number_footer(docx_path: str) -> bool:
     FOOTER_PART = "word/footer1.xml"
 
     try:
+        eff_font = font_name
+        if not eff_font:
+            try:
+                from core.docx.design_system import resolve_document_font
+                eff_font = resolve_document_font(docx.Document(docx_path), fallback="Calibri")
+            except Exception:
+                eff_font = "Calibri"
+        safe_font = (
+            str(eff_font)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
+        rfonts_xml = (
+            f'<w:rFonts w:ascii="{safe_font}" w:hAnsi="{safe_font}" '
+            f'w:eastAsia="{safe_font}" w:cs="{safe_font}"/>'
+        )
+
         with zipfile.ZipFile(docx_path, 'r') as z_in:
             names = z_in.namelist()
             files = {name: z_in.read(name) for name in names}
@@ -1347,7 +1370,7 @@ def inject_page_number_footer(docx_path: str) -> bool:
             return False
 
         # 1. Add footer XML
-        files[FOOTER_PART] = _FOOTER_XML.encode('utf-8')
+        files[FOOTER_PART] = _FOOTER_XML.format(rfonts_xml=rfonts_xml).encode('utf-8')
 
         # 2. Patch document.xml.rels
         rels_xml = files['word/_rels/document.xml.rels'].decode('utf-8')
@@ -1534,29 +1557,50 @@ def post_process_docx(docx_path: str, pdf_path: Optional[str] = None) -> Tuple[b
             # Inline merged bullet without newline (e.g. 'seller. •Features:')
             m_bullet = INLINE_BULLET_REGEX.search(p_text)
             if m_bullet:
+                try:
+                    from core.docx.design_system import apply_run_font, resolve_document_font
+                    doc_font = resolve_document_font(doc, fallback="Calibri")
+                except Exception:
+                    doc_font = "Calibri"
+                    apply_run_font = None
                 first_part = m_bullet.group(1).strip()
                 bullet_part = m_bullet.group(2).strip()
                 p.text = ""
                 r1 = p.add_run(first_part)
-                r1.font.name = "Calibri"
-                r1.font.size = Pt(11)
+                if apply_run_font is not None:
+                    apply_run_font(r1, doc_font, 11.0)
+                else:
+                    r1.font.name = doc_font
+                    r1.font.size = Pt(11)
 
                 new_p = docx.oxml.OxmlElement('w:p')
                 p._p.addnext(new_p)
                 p2 = docx.text.paragraph.Paragraph(new_p, doc)
                 r2 = p2.add_run(bullet_part)
-                r2.font.name = "Calibri"
-                r2.font.size = Pt(11)
-                r2.bold = True
+                if apply_run_font is not None:
+                    apply_run_font(r2, doc_font, 11.0, bold=True)
+                else:
+                    r2.font.name = doc_font
+                    r2.font.size = Pt(11)
+                    r2.bold = True
 
                 i += 1
                 continue
 
             # Numbered headings (e.g. '3. Existing Systems', '3.1 Fiverr')
             if re.match(r"^(\d+\.|\d+\.\d+|[IVXLCDM]+\.)\s+[A-Z]", p_text):
+                try:
+                    from core.docx.design_system import apply_run_font, resolve_document_font
+                    doc_font = resolve_document_font(doc, fallback="Calibri")
+                except Exception:
+                    doc_font = "Calibri"
+                    apply_run_font = None
                 for run in p.runs:
-                    run.bold = True
-                    run.font.name = "Calibri"
+                    if apply_run_font is not None:
+                        apply_run_font(run, doc_font, bold=True)
+                    else:
+                        run.bold = True
+                        run.font.name = doc_font
 
             i += 1
 

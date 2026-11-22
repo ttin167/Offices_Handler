@@ -299,25 +299,44 @@ def parse_inline_math(expr: str) -> List[MathRunToken]:
     return merged
 
 
+def _infer_paragraph_font(paragraph: Any, fallback: str = "Calibri") -> str:
+    """Resolve active paragraph or document font name instead of hardcoding Arial."""
+    try:
+        st = getattr(paragraph, "style", None)
+        if st is not None and st.font and st.font.name:
+            return st.font.name
+        part = getattr(paragraph, "part", None)
+        doc = getattr(part, "document", None) if part is not None else None
+        if doc is not None:
+            from core.docx.design_system import resolve_document_font
+            return resolve_document_font(doc, fallback=fallback)
+    except Exception:
+        pass
+    return fallback
+
+
 def add_math_token_run(
     paragraph: Any,
     token: MathRunToken,
     base_font_size_pt: float = 11.0,
-    font_name: str = "Arial",
+    font_name: Optional[str] = None,
     color_rgb: Optional[RGBColor] = None,
     inherited_bold: bool = False
 ) -> Any:
     """Appends an individual MathRunToken as a styled OpenXML run to a paragraph."""
+    from core.docx.design_system import apply_run_font
+
+    eff_font = font_name or _infer_paragraph_font(paragraph)
     run = paragraph.add_run(token.text)
-    run.font.name = font_name
-    run.italic = token.is_italic
-    run.bold = token.is_bold or inherited_bold
-
     effective_pt = base_font_size_pt * token.scale_size
-    run.font.size = Pt(effective_pt)
-
-    if color_rgb:
-        run.font.color.rgb = color_rgb
+    apply_run_font(
+        run,
+        eff_font,
+        effective_pt,
+        bold=(token.is_bold or inherited_bold),
+        italic=token.is_italic,
+        color_rgb=color_rgb,
+    )
 
     # Apply vertical alignment for subscript / superscript
     if token.is_subscript or token.is_superscript:
@@ -388,7 +407,7 @@ SYMBOL_FALLBACK_REGEX = re.compile(
 def _add_run_with_font_fallback(
     paragraph: Any,
     text: str,
-    base_font: str = "Arial",
+    base_font: Optional[str] = None,
     size_pt: float = 11.0,
     color_rgb: Optional[RGBColor] = None,
     bold: bool = False,
@@ -400,39 +419,31 @@ def _add_run_with_font_fallback(
     """
     if not text:
         return
+    from core.docx.design_system import apply_run_font
+
+    eff_base = base_font or _infer_paragraph_font(paragraph)
     is_win = sys.platform == "win32"
     tokens = SYMBOL_FALLBACK_REGEX.split(text)
     for tok in tokens:
         if not tok:
             continue
         run = paragraph.add_run(tok)
-        run.bold = bold
-        run.italic = italic
-        run.font.size = Pt(size_pt)
-        if color_rgb:
-            run.font.color.rgb = color_rgb
 
         if SYMBOL_FALLBACK_REGEX.match(tok):
             if tok in "↔→←↑↓↻⇄⇒⇌":
                 target_font = "Segoe UI Symbol" if is_win else "DejaVu Sans"
             else:
                 target_font = "Segoe UI Emoji" if is_win else "Noto Color Emoji"
-            run.font.name = target_font
-            try:
-                rPr = run._r.get_or_add_rPr()
-                rFonts = parse_xml(f'<w:rFonts xmlns:w="{W_NS}" w:ascii="{target_font}" w:hAnsi="{target_font}" w:cs="{target_font}"/>')
-                rPr.append(rFonts)
-            except Exception:
-                pass
+            apply_run_font(run, target_font, size_pt, bold=bold, italic=italic, color_rgb=color_rgb)
         else:
-            run.font.name = base_font
+            apply_run_font(run, eff_base, size_pt, bold=bold, italic=italic, color_rgb=color_rgb)
 
 
 def add_math_to_paragraph(
     paragraph: Any,
     text: str,
     base_font_size_pt: float = 11.0,
-    font_name: str = "Arial",
+    font_name: Optional[str] = None,
     color_rgb: Optional[RGBColor] = None,
     bold: bool = False
 ) -> None:
@@ -443,6 +454,8 @@ def add_math_to_paragraph(
     """
     if not text:
         return
+
+    eff_font = font_name or _infer_paragraph_font(paragraph)
 
     # Split on $$block math$$ or $inline math$
     parts = re.split(r"(\$\$.*?\$\$|\$.*?\$)", text)
@@ -458,7 +471,7 @@ def add_math_to_paragraph(
                 _add_run_with_font_fallback(
                     paragraph,
                     part,
-                    base_font=font_name,
+                    base_font=eff_font,
                     size_pt=base_font_size_pt,
                     color_rgb=color_rgb,
                     bold=bold,
@@ -476,7 +489,7 @@ def add_math_to_paragraph(
                         paragraph,
                         tok,
                         base_font_size_pt=base_font_size_pt,
-                        font_name=font_name,
+                        font_name=eff_font,
                         color_rgb=color_rgb,
                         inherited_bold=bold
                     )
@@ -489,7 +502,7 @@ def add_math_to_paragraph(
                 _add_run_with_font_fallback(
                     paragraph,
                     part,
-                    base_font=font_name,
+                    base_font=eff_font,
                     size_pt=base_font_size_pt,
                     color_rgb=color_rgb,
                     bold=bold,
@@ -502,7 +515,7 @@ def add_math_to_paragraph(
                     paragraph,
                     tok,
                     base_font_size_pt=base_font_size_pt,
-                    font_name=font_name,
+                    font_name=eff_font,
                     color_rgb=color_rgb,
                     inherited_bold=bold
                 )
@@ -533,7 +546,7 @@ def add_math_to_paragraph(
                     _add_run_with_font_fallback(
                         paragraph,
                         s_tok[2:-2],
-                        base_font=font_name,
+                        base_font=eff_font,
                         size_pt=base_font_size_pt,
                         color_rgb=color_rgb,
                         bold=True,
@@ -543,7 +556,7 @@ def add_math_to_paragraph(
                     _add_run_with_font_fallback(
                         paragraph,
                         s_tok[1:-1],
-                        base_font=font_name,
+                        base_font=eff_font,
                         size_pt=base_font_size_pt,
                         color_rgb=color_rgb,
                         bold=bold,
@@ -553,7 +566,7 @@ def add_math_to_paragraph(
                     _add_run_with_font_fallback(
                         paragraph,
                         s_tok,
-                        base_font=font_name,
+                        base_font=eff_font,
                         size_pt=base_font_size_pt,
                         color_rgb=color_rgb,
                         bold=bold,

@@ -85,3 +85,24 @@ def test_desktop_app_supports_xls_xlsx_routing_and_quick_actions(tmp_path, monke
     tk_app.ent_src_var.set(pdf_path)
     tk_app._run_quick_print()
     assert any("gửi lệnh in" in t.lower() for t, _ in infos)
+
+    # 6. Word Preset Selector ('modern_tech' -> Calibri) & DnD Path Parsing with Spaces
+    from core.docx.design_system import resolve_document_font
+
+    tk_app.ent_word_preset_var.set("modern_tech")
+    tk_app.ent_src_var.set(docx_path)
+    tk_app._run_quick_word_polish()
+    assert os.path.isfile(tk_app.last_output_path)
+    polished_modern = Document(tk_app.last_output_path)
+    assert resolve_document_font(polished_modern) == "Calibri"
+
+    dropped = tk_app._parse_dropped_paths(
+        '{D:\\New folder (4)\\báo cáo 2026.docx} {D:\\Temp\\file_2.pdf}',
+        tcl_splitlist=tk_app.root.tk.splitlist,
+    )
+    assert len(dropped) == 2
+    assert dropped[0].endswith("báo cáo 2026.docx")
+    assert dropped[1].endswith("file_2.pdf")
+
+    from ui.desktop_app import _enable_windows_dpi_awareness
+    assert isinstance(_enable_windows_dpi_awareness(), bool)

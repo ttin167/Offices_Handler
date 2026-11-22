@@ -16,8 +16,10 @@ import {
   RefreshCw,
   ScanText,
   ShieldAlert,
+  Sigma,
   Sparkles,
   Stamp,
+  Workflow,
   Wrench,
 } from 'lucide-react';
 import { DOMAIN_GROUPS, TOOL_CATALOG } from '../../config/navigation';
@@ -31,6 +33,7 @@ const TOOL_ICONS: Record<ToolId, React.ReactNode> = {
   'word-mail-merge': <Mail className="h-4 w-4" />,
   'word-quick-patch': <FileText className="h-4 w-4" />,
   'word-diff': <FileDiff className="h-4 w-4" />,
+  'word-math': <Sigma className="h-4 w-4" />,
   'pdf-pro': <Stamp className="h-4 w-4" />,
   'excel-power': <FileSpreadsheet className="h-4 w-4" />,
   'excel-reporting': <Briefcase className="h-4 w-4" />,
@@ -38,6 +41,7 @@ const TOOL_ICONS: Record<ToolId, React.ReactNode> = {
   'excel-formulas': <BookOpen className="h-4 w-4" />,
   'excel-template': <Calculator className="h-4 w-4" />,
   'convert-universal': <RefreshCw className="h-4 w-4" />,
+  'workflow-pipeline': <Workflow className="h-4 w-4" />,
   'ocr-vietnamese': <ScanText className="h-4 w-4" />,
   'qa-security': <ShieldAlert className="h-4 w-4" />,
   'presentation-studio': <Presentation className="h-4 w-4" />,

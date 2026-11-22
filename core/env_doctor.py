@@ -84,8 +84,6 @@ class EnvironmentDoctor:
             issues.append("Java Runtime (JRE >= 8) not found in PATH.")
         if not jar_path:
             issues.append("plantuml.jar not found in tools/plantuml.jar.")
-        if not has_dot:
-            issues.append("Graphviz 'dot' executable not detected. Non-sequence PlantUML diagrams require Graphviz.")
 
         return {
             "status": status,
@@ -98,6 +96,7 @@ class EnvironmentDoctor:
             "has_dot": has_dot,
             "dot_cmd": dot_cmd,
             "dot_version": dot_version,
+            "smetana_fallback": not has_dot,
             "issues": issues,
         }
 
@@ -240,7 +239,7 @@ class EnvironmentDoctor:
         }
 
     def check_ocr_tesseract(self) -> Dict[str, Any]:
-        """Check Tesseract OCR executable and Vietnamese language models."""
+        """Check Tesseract OCR executable, RapidOCR, and Windows WinRT OCR fallback languages."""
         candidates = [
             r"C:\Program Files\Tesseract-OCR\tesseract.exe",
             r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
@@ -265,12 +264,50 @@ class EnvironmentDoctor:
                 pass
 
         has_vie = "vie" in languages
-        status = "healthy" if (tess_path and has_vie) else "optional"
+
+        # Check RapidOCR optional fallback
+        has_rapidocr = False
+        try:
+            __import__("rapidocr_onnxruntime")
+            has_rapidocr = True
+        except ImportError:
+            pass
+
+        # Check Windows WinRT OcrEngine language packs (zero-binary built-in fallback)
+        winrt_languages: List[str] = []
+        if sys.platform == "win32":
+            try:
+                ps_cmd = (
+                    "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+                    "[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null; "
+                    "([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag }) -join ','"
+                )
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", ps_cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    errors="replace",
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    winrt_languages = [t.strip() for t in proc.stdout.strip().split(",") if t.strip()]
+            except Exception:
+                pass
+
+        has_winrt_vie = any(t.lower().startswith("vi") for t in winrt_languages)
+        has_any_vietnamese_ocr = has_vie or has_winrt_vie
+
+        status = "healthy" if (tess_path and has_vie) or has_winrt_vie else "optional"
         issues = []
         if not tess_path:
             issues.append("Tesseract OCR is not installed (OCR features optional).")
         elif not has_vie:
             issues.append("Tesseract installed, but Vietnamese traineddata ('vie') not found in tessdata.")
+        if not has_any_vietnamese_ocr:
+            issues.append(
+                f"No Vietnamese OCR engine active (RapidOCR={'installed' if has_rapidocr else 'missing'}, "
+                f"WinRT languages={winrt_languages or ['none']}). Install Tesseract 'vie' or Windows Vietnamese OCR pack."
+            )
 
         return {
             "status": status,
@@ -278,6 +315,14 @@ class EnvironmentDoctor:
             "path": tess_path,
             "languages": languages,
             "has_vietnamese": has_vie,
+            "has_rapidocr": has_rapidocr,
+            "winrt_languages": winrt_languages,
+            "has_winrt_vietnamese": has_winrt_vie,
+            "fallback_backends": {
+                "rapidocr_onnxruntime": has_rapidocr,
+                "windows_winrt": bool(winrt_languages),
+                "windows_winrt_languages": winrt_languages,
+            },
             "issues": issues,
         }
 
@@ -439,6 +484,7 @@ def format_doctor_report(report: Dict[str, Any]) -> str:
     lines.append(f"[{'OK' if jp_ok else 'WARN'}] Java Runtime & PlantUML:")
     lines.append(f"     + Java          : {jp['java_version'] or 'Not found'}")
     lines.append(f"     + plantuml.jar  : {jp['jar_path'] or 'Not found'} ({jp['jar_size_mb']} MB)")
+    lines.append(f"     + Layout Engine : {'Graphviz dot' if jp.get('has_dot') else 'Pure-Java Smetana fallback'}")
 
     # 3. Chromium Engine
     cr = comp["chromium_runner"]
@@ -456,11 +502,14 @@ def format_doctor_report(report: Dict[str, Any]) -> str:
     lines.append(f"     + PowerPoint COM: {'Available' if of.get('powerpoint_com_available') else 'Unavailable'} ({of.get('powerpoint_version', 'N/A')})")
     lines.append(f"     + LibreOffice   : {of['libreoffice_path'] or 'Not found'}")
 
-    # 5. Tesseract OCR
+    # 5. OCR Engines
     ocr = comp["ocr_tesseract"]
-    lines.append(f"[{'OK' if ocr['found'] else 'INFO'}] Tesseract OCR (Optional):")
-    lines.append(f"     + Executable    : {ocr['path'] or 'Not installed'}")
-    lines.append(f"     + Vietnamese    : {'Supported (vie.traineddata)' if ocr['has_vietnamese'] else 'Missing'}")
+    fb = ocr.get("fallback_backends") or {}
+    lines.append(f"[{'OK' if ocr['found'] or ocr.get('has_winrt_vietnamese') else 'INFO'}] OCR & Vietnamese Scan (Optional):")
+    lines.append(f"     + Tesseract     : {ocr['path'] or 'Not installed'}")
+    lines.append(f"     + Tess Vietnamese: {'Supported (vie.traineddata)' if ocr['has_vietnamese'] else 'Missing'}")
+    lines.append(f"     + RapidOCR      : {'Installed' if fb.get('rapidocr_onnxruntime') else 'Not installed'}")
+    lines.append(f"     + WinRT OCR     : {', '.join(fb.get('windows_winrt_languages') or []) or 'Unavailable'}")
 
     # Recommendations
     if report["recommendations"]:

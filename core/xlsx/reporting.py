@@ -314,6 +314,7 @@ def excel_to_brief(
     title: Optional[str] = None,
     include_kpi_summary: bool = True,
     max_rows_per_sheet: int = 500,
+    theme: str = "modern_tech",
 ) -> Dict[str, Any]:
     """
     Converts an Excel workbook (.xlsx) into an executive brief report in Word (.docx),
@@ -407,19 +408,57 @@ def excel_to_brief(
             ],
         }
 
-    # 2. Word (.docx) Generation with OpenXML Table Invariants
+    # 2. Word (.docx) Generation with Full Design System & OpenXML Table Invariants
     import docx
-    from docx.shared import Pt, RGBColor
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+    from docx.shared import Cm, Inches, Mm, Pt, RGBColor
+    from core.docx.design_system import (
+        apply_document_typography,
+        apply_run_font,
+        format_table_modern_clean,
+        get_theme,
+        setup_header_footer,
+    )
+    from core.docx.post_processor import calculate_heuristic_column_widths, safe_save_docx
 
     docx_target = dest if fmt == "docx" else f"{os.path.splitext(dest)[0]}_temp_brief.docx"
+    th = get_theme(theme or "modern_tech")
     doc = docx.Document()
-    doc.add_heading(report_title, level=0)
+    apply_document_typography(doc, theme=th, configure_page=True, page_size="A4")
+
+    h_title = doc.add_heading(report_title, level=0)
+    for r in h_title.runs:
+        apply_run_font(r, th.font_heading, 20.0, bold=True, color_rgb=th.hex_to_rgb(th.color_primary))
 
     meta_p = doc.add_paragraph()
+    meta_p.paragraph_format.space_after = Pt(10)
     meta_run = meta_p.add_run(
         f"Tệp nguồn: {os.path.basename(src)} | Số lượng Sheet: {len(sheets_summary)}"
     )
-    meta_run.italic = True
+    apply_run_font(meta_run, th.font_primary, 10.0, italic=True, color_rgb=th.hex_to_rgb(th.color_muted))
+
+    try:
+        sec0 = doc.sections[0]
+        avail_twips = max(4000, int((int(sec0.page_width or Mm(210)) - int(sec0.left_margin or Cm(2.5)) - int(sec0.right_margin or Cm(2.0))) / 635))
+    except Exception:
+        avail_twips = 9355
+
+    def _apply_brief_table(tbl: Any, matrix: List[List[str]]) -> None:
+        tbl.autofit = False
+        format_table_modern_clean(tbl, theme=th)
+        widths = calculate_heuristic_column_widths(matrix, total_width_twips=avail_twips)
+        if widths:
+            tblGrid = tbl._tbl.tblGrid
+            if tblGrid is not None:
+                for cg in list(tblGrid):
+                    tblGrid.remove(cg)
+                for w_tw in widths:
+                    tblGrid.append(parse_xml(f'<w:gridCol {nsdecls("w")} w:w="{w_tw}"/>'))
+            for row in tbl.rows:
+                for c_idx, cell in enumerate(row.cells):
+                    if c_idx < len(widths):
+                        cell.width = Inches(widths[c_idx] / 1440.0)
 
     for idx, sdata in enumerate(sheets_summary, start=1):
         doc.add_heading(f"{idx}. Trang tính: {sdata['sheet_name']}", level=1)
@@ -428,13 +467,11 @@ def excel_to_brief(
             doc.add_heading("Chỉ Số Thống Kê (KPI Summary)", level=2)
             kpi_headers = ["Cột Dữ Liệu", "Số Lượng", "Tổng Cộng (SUM)", "Trung Bình (AVG)", "MIN", "MAX"]
             kpi_tbl = doc.add_table(rows=1 + len(sdata["kpis"]), cols=len(kpi_headers))
-            kpi_tbl.style = "Table Grid"
+            kpi_matrix: List[List[str]] = [kpi_headers]
             for c_i, h_text in enumerate(kpi_headers):
                 p = kpi_tbl.rows[0].cells[c_i].paragraphs[0]
                 r = p.add_run(h_text)
-                r.bold = True
-                r.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
-                r.font.size = Pt(9.5)
+                apply_run_font(r, th.font_heading, 9.5, bold=True, color_rgb=th.hex_to_rgb(th.table_header_text))
             for r_i, k in enumerate(sdata["kpis"], start=1):
                 vals = [
                     str(k["column"]),
@@ -444,11 +481,12 @@ def excel_to_brief(
                     _format_cell_display(k["min"]),
                     _format_cell_display(k["max"]),
                 ]
+                kpi_matrix.append(vals)
                 for c_i, val_str in enumerate(vals):
                     p = kpi_tbl.rows[r_i].cells[c_i].paragraphs[0]
                     r = p.add_run(val_str)
-                    r.font.size = Pt(9.5)
-            _apply_docx_table_invariants(kpi_tbl)
+                    apply_run_font(r, th.font_primary, 9.0, color_rgb=th.hex_to_rgb(th.color_body))
+            _apply_brief_table(kpi_tbl, kpi_matrix)
             doc.add_paragraph()
 
         headers = sdata["headers"]
@@ -456,30 +494,27 @@ def excel_to_brief(
         if headers:
             doc.add_heading("Bảng Dữ Liệu Chi Tiết", level=2)
             tbl = doc.add_table(rows=1 + len(drows), cols=len(headers))
-            tbl.style = "Table Grid"
+            data_matrix: List[List[str]] = [headers]
             for c_i, h_text in enumerate(headers):
                 p = tbl.rows[0].cells[c_i].paragraphs[0]
                 r = p.add_run(h_text)
-                r.bold = True
-                r.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
-                r.font.size = Pt(9.5)
+                apply_run_font(r, th.font_heading, 9.5, bold=True, color_rgb=th.hex_to_rgb(th.table_header_text))
             for r_i, drow in enumerate(drows, start=1):
-                for c_i in range(len(headers)):
-                    val_str = drow[c_i] if c_i < len(drow) else ""
+                row_vals = [drow[c_i] if c_i < len(drow) else "" for c_i in range(len(headers))]
+                data_matrix.append(row_vals)
+                for c_i, val_str in enumerate(row_vals):
                     p = tbl.rows[r_i].cells[c_i].paragraphs[0]
                     r = p.add_run(val_str)
-                    r.font.size = Pt(9.5)
-            _apply_docx_table_invariants(tbl)
+                    apply_run_font(r, th.font_primary, 9.0, color_rgb=th.hex_to_rgb(th.color_body))
+            _apply_brief_table(tbl, data_matrix)
             doc.add_paragraph()
 
     try:
-        from core.docx.design_system import setup_header_footer
-        setup_header_footer(doc, header_title=report_title)
+        setup_header_footer(doc, header_title=report_title, theme=th)
     except Exception:
         pass
 
     try:
-        from core.docx.post_processor import safe_save_docx
         docx_target = safe_save_docx(doc, docx_target)
     except Exception:
         doc.save(docx_target)
@@ -496,56 +531,114 @@ def excel_to_brief(
             ],
         }
 
-    # 3. PDF Generation
+    # 3. High-Fidelity PDF Generation (Tier 1: DOCX -> PDF; Tier 2: Styled Vector PyMuPDF Table Fallback)
     try:
-        import pymupdf as fitz
-        from core.converter.pdf_toolkit import _find_system_font
+        pdf_ready = False
+        try:
+            from core.converter.markdown import docx_to_pdf
+            ok_conv, _ = docx_to_pdf(docx_target, dest)
+            if ok_conv and os.path.isfile(dest) and os.path.getsize(dest) > 0:
+                pdf_ready = True
+        except Exception:
+            pdf_ready = False
 
-        pdf_doc = fitz.open()
-        ttf_font = _find_system_font()
-        for sdata in sheets_summary:
-            page = pdf_doc.new_page(width=595, height=842)
-            fontname = "helv"
-            if ttf_font:
-                try:
-                    page.insert_font(fontname="vn_font", fontfile=ttf_font)
-                    fontname = "vn_font"
-                except Exception:
-                    pass
-            y_cursor = 42.0
-            page.insert_text((40, y_cursor), report_title, fontname=fontname, fontsize=13)
-            y_cursor += 22.0
-            page.insert_text((40, y_cursor), f"Sheet: {sdata['sheet_name']}", fontname=fontname, fontsize=11)
-            y_cursor += 18.0
+        if not pdf_ready:
+            import pymupdf as fitz
+            from core.converter.pdf_toolkit import _find_system_font
 
-            for k in sdata["kpis"]:
-                line = (
-                    f"KPI [{k['column']}]: SUM={_format_cell_display(k['sum'])} | "
-                    f"AVG={_format_cell_display(k['average'])} | COUNT={k['count']}"
-                )
-                page.insert_text((40, y_cursor), line, fontname=fontname, fontsize=9)
-                y_cursor += 14.0
+            pdf_doc = fitz.open()
+            prefer_serif_pdf = ("times" in th.font_primary.lower()) or th.name == "nghidinh30"
+            ttf_font = _find_system_font(prefer_serif=prefer_serif_pdf)
+            A4_W, A4_H = 595.28, 841.89
+            margin_x = 40.0
+            usable_w = A4_W - 2 * margin_x
 
-            y_cursor += 8.0
-            headers_line = " | ".join(sdata["headers"])
-            page.insert_text((40, y_cursor), headers_line, fontname=fontname, fontsize=9.5)
-            y_cursor += 14.0
-            for drow in sdata["display_rows"]:
-                if y_cursor > 790:
-                    page = pdf_doc.new_page(width=595, height=842)
-                    if ttf_font:
-                        try:
-                            page.insert_font(fontname="vn_font", fontfile=ttf_font)
-                        except Exception:
-                            pass
-                    y_cursor = 42.0
-                page.insert_text((40, y_cursor), " | ".join(drow), fontname=fontname, fontsize=9)
-                y_cursor += 13.0
+            def _new_styled_page() -> Tuple[Any, str]:
+                pg = pdf_doc.new_page(width=A4_W, height=A4_H)
+                fn = "helv"
+                if ttf_font:
+                    try:
+                        pg.insert_font(fontname="vn_font", fontfile=ttf_font)
+                        fn = "vn_font"
+                    except Exception:
+                        pass
+                return pg, fn
 
-        if len(pdf_doc) == 0:
-            pdf_doc.new_page(width=595, height=842)
-        pdf_doc.save(dest, garbage=3, deflate=True)
-        pdf_doc.close()
+            def _draw_wrapped_table(pg: Any, fn: str, y_cur: float, t_headers: List[str], t_rows: List[List[str]]) -> Tuple[Any, str, float]:
+                ncols = max(1, len(t_headers))
+                col_w = usable_w / ncols
+                row_pad = 4.0
+                fs = 8.5
+
+                def _draw_row(cur_pg: Any, cur_fn: str, y_top: float, row_cells: List[str], is_hdr: bool, row_idx: int) -> float:
+                    lines_per_col = [max(1, int(len(str(c)) / max(8, int(col_w / 4.8))) + 1) for c in row_cells]
+                    rh = max(18.0, max(lines_per_col) * (fs * 1.35) + row_pad * 2)
+                    rect = fitz.Rect(margin_x, y_top, margin_x + usable_w, y_top + rh)
+                    fill_clr = (0.059, 0.090, 0.165) if is_hdr else ((0.973, 0.980, 0.988) if row_idx % 2 == 1 else (1.0, 1.0, 1.0))
+                    cur_pg.draw_rect(rect, color=(0.886, 0.910, 0.941), fill=fill_clr, width=0.6)
+                    txt_clr = (1.0, 1.0, 1.0) if is_hdr else (0.20, 0.25, 0.33)
+                    for ci, cell_val in enumerate(row_cells):
+                        cx0 = margin_x + ci * col_w
+                        if ci > 0:
+                            cur_pg.draw_line((cx0, y_top), (cx0, y_top + rh), color=(0.886, 0.910, 0.941), width=0.5)
+                        tbox = fitz.Rect(cx0 + 4.0, y_top + row_pad, cx0 + col_w - 4.0, y_top + rh - row_pad)
+                        cur_pg.insert_textbox(tbox, str(cell_val), fontname=cur_fn, fontsize=fs, color=txt_clr, align=fitz.TEXT_ALIGN_LEFT)
+                    return y_top + rh
+
+                y_cur = _draw_row(pg, fn, y_cur, t_headers, True, 0)
+                for r_i, r_vals in enumerate(t_rows, start=1):
+                    padded_r = (r_vals + [""] * ncols)[:ncols]
+                    est_lines = max(1, max(int(len(str(c)) / max(8, int(col_w / 4.8))) + 1 for c in padded_r))
+                    est_h = max(18.0, est_lines * (fs * 1.35) + row_pad * 2)
+                    if y_cur + est_h > A4_H - 42.0:
+                        pg, fn = _new_styled_page()
+                        y_cur = 42.0
+                        y_cur = _draw_row(pg, fn, y_cur, t_headers, True, 0)
+                    y_cur = _draw_row(pg, fn, y_cur, padded_r, False, r_i)
+                return pg, fn, y_cur + 10.0
+
+            for sdata in sheets_summary:
+                page, fontname = _new_styled_page()
+                y_cursor = 42.0
+                page.insert_text((margin_x, y_cursor), report_title, fontname=fontname, fontsize=14, color=(0.059, 0.090, 0.165))
+                y_cursor += 22.0
+                page.insert_text((margin_x, y_cursor), f"Sheet: {sdata['sheet_name']}", fontname=fontname, fontsize=11, color=(0.145, 0.388, 0.922))
+                y_cursor += 16.0
+
+                if include_kpi_summary and sdata["kpis"]:
+                    kpi_hdrs = ["Cột Dữ Liệu", "Số Lượng", "SUM", "AVG", "MIN", "MAX"]
+                    kpi_rows = [
+                        [
+                            str(k["column"]),
+                            str(k["count"]),
+                            _format_cell_display(k["sum"]),
+                            _format_cell_display(k["average"]),
+                            _format_cell_display(k["min"]),
+                            _format_cell_display(k["max"]),
+                        ]
+                        for k in sdata["kpis"]
+                    ]
+                    page, fontname, y_cursor = _draw_wrapped_table(page, fontname, y_cursor, kpi_hdrs, kpi_rows)
+
+                if sdata["headers"]:
+                    page, fontname, y_cursor = _draw_wrapped_table(page, fontname, y_cursor, sdata["headers"], sdata["display_rows"])
+
+            if len(pdf_doc) == 0:
+                pdf_doc.new_page(width=A4_W, height=A4_H)
+            total_pgs = len(pdf_doc)
+            for p_idx in range(total_pgs):
+                pg = pdf_doc[p_idx]
+                fn_footer = "helv"
+                if ttf_font:
+                    try:
+                        pg.insert_font(fontname="vn_font", fontfile=ttf_font)
+                        fn_footer = "vn_font"
+                    except Exception:
+                        pass
+                lbl = f"Trang {p_idx + 1:02d}/{total_pgs:02d}"
+                pg.insert_text((A4_W - margin_x - 72.0, A4_H - 20.0), lbl, fontname=fn_footer, fontsize=8.5, color=(0.39, 0.45, 0.55))
+            pdf_doc.save(dest, garbage=3, deflate=True)
+            pdf_doc.close()
     finally:
         if os.path.isfile(docx_target) and docx_target != dest:
             try:

@@ -71,6 +71,15 @@ export const TOOL_CATALOG: ToolNavItem[] = [
     supportedExts: ['docx'],
   },
   {
+    id: 'word-math',
+    label: 'Biên tập Công thức Toán',
+    shortDesc: 'Bảng ký hiệu Toán/Vật lý, xem trước token LaTeX OMML trực tiếp và xuất ra Word (.docx)',
+    domain: 'word',
+    accent: 'word',
+    keywords: ['math', 'latex', 'toan hoc', 'omml', 'cong thuc', 'word'],
+    supportedExts: ['docx'],
+  },
+  {
     id: 'pdf-pro',
     label: 'PDF Pro 17 Công cụ',
     shortDesc: 'Ghép/tách trang, sắp xếp trang, ký tay, ký số PAdES, dấu giáp lai, mật khẩu AES-256, PDF/A-2b',
@@ -150,6 +159,15 @@ export const TOOL_CATALOG: ToolNavItem[] = [
     accent: 'studio',
     keywords: ['qa', 'audit', 'security', 'bao mat', 'cdr', 'macro', 'pii', 'cccd'],
     supportedExts: ['docx', 'xlsx', 'xlsm', 'docm', 'pdf', 'pptx', 'csv', 'zip'],
+  },
+  {
+    id: 'workflow-pipeline',
+    label: 'Chuỗi Tác vụ Tự động (Pipeline)',
+    shortDesc: 'Ghép nhiều bước nối tiếp: Convert, Chuẩn hóa NĐ30, Deep CDR, Đóng dấu, PDF/A-2b',
+    domain: 'convert',
+    accent: 'studio',
+    keywords: ['pipeline', 'workflow', 'tu dong', 'chuoi tac vu', 'cdr', 'pdfa'],
+    supportedExts: ['docx', 'pdf', 'xlsx', 'md', 'html'],
   },
   {
     id: 'presentation-studio',

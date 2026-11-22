@@ -11,6 +11,8 @@ from .writer import (
     patch_docx_template,
     inject_content_into_docx,
     inject_diagram_into_docx,
+    insert_paragraph_at_anchor,
+    insert_table_at_anchor,
 )
 from .presets import (
     apply_preset_to_document,
@@ -48,6 +50,9 @@ from .post_processor import post_process_docx, calculate_heuristic_column_widths
 from .design_system import (
     DocxTheme,
     get_theme,
+    apply_document_typography,
+    apply_run_font,
+    resolve_document_font,
     build_cover_page,
     inject_native_toc,
     setup_header_footer,
@@ -82,6 +87,11 @@ __all__ = [
     "patch_docx_template",
     "inject_content_into_docx",
     "inject_diagram_into_docx",
+    "insert_paragraph_at_anchor",
+    "insert_table_at_anchor",
+    "apply_document_typography",
+    "apply_run_font",
+    "resolve_document_font",
     "inject_dynamic_page_numbers",
     "format_figure_captions",
     "rebuild_table_of_contents",

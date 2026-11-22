@@ -13,7 +13,7 @@ import {
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useSessionFiles } from '../../context/SessionFilesContext';
 import { useToast } from '../../context/ToastContext';
-import { apiPost, buildDownloadUrl, buildPreviewUrl } from '../../services/api';
+import { apiPost, buildDownloadUrl, buildPreviewUrl, runAsyncJob } from '../../services/api';
 import type { SessionFile } from '../../types/workspace';
 
 function normalizeKey(str: string): string {
@@ -56,6 +56,8 @@ export function MailMergePage() {
   const [zipName, setZipName] = useState('KetQua_MailMerge.zip');
 
   const [running, setRunning] = useState(false);
+  const [progressPct, setProgressPct] = useState(0);
+  const [progressMsg, setProgressMsg] = useState('');
   const [outputSession, setOutputSession] = useState<SessionFile | null>(null);
   const [mergeStats, setMergeStats] = useState<{ generated?: number } | null>(null);
 
@@ -140,24 +142,34 @@ export function MailMergePage() {
       return;
     }
     setRunning(true);
+    setProgressPct(5);
+    setProgressMsg('Đang xếp hàng tác vụ trộn thư...');
     try {
       const cleanMap: Record<string, string> = {};
       Object.entries(mapping).forEach(([k, v]) => {
         if (v) cleanMap[k] = v;
       });
-      const res = await apiPost<{
+      const raw = await runAsyncJob(
+        'mail-merge',
+        {
+          template: tplFile.filePath,
+          data: dataFile.filePath,
+          pattern: filenamePattern.trim() || undefined,
+          zip: zipName.trim() || 'KetQua_MailMerge.zip',
+          field_mapping: Object.keys(cleanMap).length ? cleanMap : undefined,
+        },
+        (pct, msg) => {
+          setProgressPct(pct);
+          if (msg) setProgressMsg(msg);
+        }
+      );
+      const res = raw as {
         zip_path?: string;
         download_url?: string;
         generated_count?: number;
         total?: number;
         files?: string[];
-      }>('/api/mail-merge', {
-        template: tplFile.filePath,
-        data: dataFile.filePath,
-        pattern: filenamePattern.trim() || undefined,
-        zip: zipName.trim() || 'KetQua_MailMerge.zip',
-        field_mapping: Object.keys(cleanMap).length ? cleanMap : undefined,
-      });
+      };
 
       const targetPath = res.zip_path || res.files?.[0] || zipName;
       const fname = targetPath.split(/[\\/]/).pop() || zipName;
@@ -322,6 +334,21 @@ export function MailMergePage() {
               </div>
             </div>
           </CollapsibleSection>
+
+          {running ? (
+            <div className="space-y-1.5 rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs dark:border-blue-900/50 dark:bg-blue-950/30">
+              <div className="flex items-center justify-between font-medium text-blue-800 dark:text-blue-200">
+                <span className="truncate">{progressMsg || 'Đang trộn thư...'}</span>
+                <span className="font-mono">{Math.round(progressPct)}%</span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-blue-200 dark:bg-blue-900">
+                <div
+                  className="h-full bg-blue-600 transition-all duration-300"
+                  style={{ width: `${Math.min(100, Math.max(5, progressPct))}%` }}
+                />
+              </div>
+            </div>
+          ) : null}
 
           <Button
             accent="word"

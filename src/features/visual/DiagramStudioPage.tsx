@@ -1,11 +1,14 @@
 import { useState } from 'react';
-import { Code2, Download, Network, Play } from 'lucide-react';
+import { Code2, Download, FileInput, Network, Play, UploadCloud } from 'lucide-react';
 import { SplitWorkspace } from '../../components/layout/SplitWorkspace';
 import {
   Badge,
   Button,
   CollapsibleSection,
+  FileDropZone,
   Tabs,
+  sessionFileToSelected,
+  type SelectedFileInfo,
 } from '../../components/ui';
 import { useSessionFiles } from '../../context/SessionFilesContext';
 import { useToast } from '../../context/ToastContext';
@@ -16,6 +19,7 @@ import {
 } from '../../config/diagramPresets';
 import { apiPost, buildDownloadUrl, buildPreviewUrl } from '../../services/api';
 import type { SessionFile } from '../../types/workspace';
+import { CanvasDiagramEditor } from './CanvasDiagramEditor';
 
 interface RenderDiagramResponse {
   success: boolean;
@@ -37,21 +41,94 @@ interface CodeToDiagramResponse {
 }
 
 export function DiagramStudioPage() {
-  const { addSessionFile } = useSessionFiles();
+  const { sessionFiles, addSessionFile } = useSessionFiles();
   const toast = useToast();
 
   const [tab, setTab] = useState<'diagram' | 'from_code'>('diagram');
   const [engine, setEngine] = useState<DiagramEngineType>('mermaid');
   const [code, setCode] = useState<string>(DIAGRAM_PRESETS_LIST[0].code);
   const [scale, setScale] = useState(3);
+  const [canvasViewMode, setCanvasViewMode] = useState<'visual' | 'json'>('visual');
 
   // Code-to-diagram
   const [sourceCode, setSourceCode] = useState<string>(CODE_TO_DIAGRAM_SAMPLE);
   const [codeDiagType, setCodeDiagType] = useState('auto');
   const [codeOutputs, setCodeOutputs] = useState<CodeToDiagramResponse | null>(null);
 
+  // Inject to DOCX / PPTX
+  const [injectDocFile, setInjectDocFile] = useState<SelectedFileInfo | null>(null);
+  const [injectHeading, setInjectHeading] = useState('');
+  const [injectCaption, setInjectCaption] = useState('Hình minh họa Kiến trúc Hệ thống');
+  const [injectSlideIndex, setInjectSlideIndex] = useState('');
+  const [injecting, setInjecting] = useState(false);
+
   const [running, setRunning] = useState(false);
   const [outputSession, setOutputSession] = useState<SessionFile | null>(null);
+
+  const handleLoadDiagramFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const content = await file.text();
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.py') || lower.endsWith('.sql') || lower.endsWith('.prisma')) {
+        setSourceCode(content);
+        setTab('from_code');
+        toast.info(`Đã nạp mã nguồn ${file.name} vào AST Code-to-Diagram`);
+        return;
+      }
+      if (lower.endsWith('.puml')) setEngine('plantuml');
+      else if (lower.endsWith('.drawio') || lower.endsWith('.xml')) setEngine('drawio');
+      else if (lower.endsWith('.json')) setEngine('canvas');
+      else setEngine('mermaid');
+      setCode(content);
+      setTab('diagram');
+      toast.info(`Đã nạp tệp sơ đồ ${file.name}`);
+    } catch (err) {
+      toast.error('Không đọc được tệp sơ đồ', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleInjectIntoDoc = async () => {
+    if (!injectDocFile) {
+      toast.warning('Chưa chọn tệp Word (.docx) hoặc PowerPoint (.pptx) đích');
+      return;
+    }
+    setInjecting(true);
+    try {
+      const res = await apiPost<{
+        success: boolean;
+        filename: string;
+        output_path?: string;
+        download_url?: string;
+        target_type?: string;
+      }>('/api/diagrams/inject', {
+        doc_path: injectDocFile.filePath,
+        image_path: outputSession?.filePath,
+        engine,
+        code,
+        scale,
+        heading: injectHeading.trim() || undefined,
+        title: injectHeading.trim() || 'Sơ đồ Kỹ thuật',
+        caption: injectCaption.trim() || undefined,
+        slide_index: injectSlideIndex.trim() ? Number(injectSlideIndex.trim()) : undefined,
+      });
+      const sf = addSessionFile({
+        filePath: res.output_path || res.filename,
+        filename: res.filename,
+        previewUrl: buildPreviewUrl(res.filename),
+        downloadUrl: res.download_url || buildDownloadUrl(res.filename),
+        sourceLabel: `Chèn Sơ đồ (${(res.target_type || 'DOC').toUpperCase()})`,
+      });
+      setOutputSession(sf);
+      toast.success('Đã chèn sơ đồ sắc nét vào tài liệu', res.filename);
+    } catch (err) {
+      toast.error('Lỗi chèn sơ đồ vào tài liệu', err instanceof Error ? err.message : String(err));
+    } finally {
+      setInjecting(false);
+    }
+  };
 
   const handleSelectPreset = (presetId: string) => {
     const found = DIAGRAM_PRESETS_LIST.find((p) => p.id === presetId);
@@ -132,6 +209,22 @@ export function DiagramStudioPage() {
 
   const leftPanel = (
     <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-900/50">
+        <span className="text-[11px] text-slate-600 dark:text-slate-300">
+          Nạp từ tệp cục bộ (.mmd, .puml, .drawio, .json, .py, .sql, .prisma)
+        </span>
+        <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 dark:border-indigo-800 dark:bg-slate-800 dark:text-indigo-300">
+          <UploadCloud className="h-3.5 w-3.5" />
+          <span>Mở tệp sơ đồ / code</span>
+          <input
+            type="file"
+            accept=".mmd,.puml,.drawio,.xml,.json,.py,.sql,.prisma,.txt"
+            className="hidden"
+            onChange={handleLoadDiagramFile}
+          />
+        </label>
+      </div>
+
       <Tabs
         activeId={tab}
         onChange={(id) => setTab(id as 'diagram' | 'from_code')}
@@ -189,17 +282,57 @@ export function DiagramStudioPage() {
             </div>
           </div>
 
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-              Mã mô tả sơ đồ ({engine.toUpperCase()})
-            </label>
-            <textarea
-              rows={10}
-              value={code}
-              onChange={(e) => setCode(e.target.value)}
-              className="w-full rounded-lg border border-slate-200 bg-white p-2.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
-            />
-          </div>
+          {engine === 'canvas' ? (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Biên tập Canvas Spec (Đồng bộ 2 chiều)
+                </span>
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setCanvasViewMode('visual')}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      canvasViewMode === 'visual' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                    }`}
+                  >
+                    Kéo-thả SVG
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCanvasViewMode('json')}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      canvasViewMode === 'json' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                    }`}
+                  >
+                    Mã JSON
+                  </button>
+                </div>
+              </div>
+              {canvasViewMode === 'visual' ? (
+                <CanvasDiagramEditor jsonCode={code} onChangeJson={setCode} />
+              ) : (
+                <textarea
+                  rows={10}
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 bg-white p-2.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                />
+              )}
+            </div>
+          ) : (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Mã mô tả sơ đồ ({engine.toUpperCase()})
+              </label>
+              <textarea
+                rows={10}
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white p-2.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+          )}
 
           <Button
             variant="primary"
@@ -252,10 +385,77 @@ export function DiagramStudioPage() {
             onClick={handleGenerateFromCode}
             className="w-full bg-indigo-600 hover:bg-indigo-700"
           >
-            Phân tích AST & Vẽ Sơ đồ đa định dạng
+            Phân tích AST &amp; Vẽ Sơ đồ đa định dạng
           </Button>
         </div>
       )}
+
+      <CollapsibleSection title="Chèn Sơ đồ trực tiếp vào Word (.docx) / PowerPoint (.pptx)">
+        <div className="space-y-2.5 text-xs">
+          <FileDropZone
+            label="Chọn tài liệu Word hoặc PowerPoint đích"
+            accept=".docx,.pptx"
+            selectedFile={injectDocFile}
+            onFileSelected={setInjectDocFile}
+            onClear={() => setInjectDocFile(null)}
+            sourceLabel="Chèn Sơ đồ"
+          />
+          {sessionFiles.some((sf) => sf.ext === 'docx' || sf.ext === 'pptx') && !injectDocFile ? (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-[11px] text-slate-500">Chọn nhanh:</span>
+              {sessionFiles
+                .filter((sf) => sf.ext === 'docx' || sf.ext === 'pptx')
+                .slice(0, 3)
+                .map((sf) => (
+                  <button
+                    key={sf.id}
+                    type="button"
+                    onClick={() => setInjectDocFile(sessionFileToSelected(sf))}
+                    className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800"
+                  >
+                    {sf.filename}
+                  </button>
+                ))}
+            </div>
+          ) : null}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <input
+              type="text"
+              value={injectHeading}
+              onChange={(e) => setInjectHeading(e.target.value)}
+              placeholder="Tên Heading (Word) / Tiêu đề Slide"
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+            <input
+              type="text"
+              value={injectCaption}
+              onChange={(e) => setInjectCaption(e.target.value)}
+              placeholder="Chú thích hình ảnh (Caption)"
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+          {injectDocFile?.ext.toLowerCase() === 'pptx' ? (
+            <input
+              type="number"
+              min={1}
+              value={injectSlideIndex}
+              onChange={(e) => setInjectSlideIndex(e.target.value)}
+              placeholder="Số thứ tự Slide cần chèn (để trống = tạo Slide mới)"
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+          ) : null}
+          <Button
+            variant="outline"
+            loading={injecting}
+            disabled={!injectDocFile}
+            icon={<FileInput className="h-3.5 w-3.5" />}
+            onClick={handleInjectIntoDoc}
+            className="w-full"
+          >
+            Chèn Sơ đồ (keepNext / 16:9) vào Tài liệu
+          </Button>
+        </div>
+      </CollapsibleSection>
     </div>
   );
 

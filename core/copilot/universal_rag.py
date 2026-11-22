@@ -17,11 +17,13 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional
 
 DEFAULT_RAG_DB_PATH = os.path.abspath("./.universal_rag_fts.db")
+_RAG_SCHEMA_LOCK = threading.Lock()
 
 
 @dataclass
@@ -51,7 +53,6 @@ class UniversalRAGEngine:
     def _get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA busy_timeout = 5000;")
         return conn
 
@@ -59,36 +60,38 @@ class UniversalRAGEngine:
         parent_dir = os.path.dirname(self.db_path)
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
-        conn = self._get_connection()
-        try:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                CREATE VIRTUAL TABLE IF NOT EXISTS universal_rag_fts USING fts5(
-                    doc_id,
-                    filename,
-                    file_type,
-                    section_title,
-                    chunk_index UNINDEXED,
-                    content,
-                    tokenize = 'unicode61 remove_diacritics 2'
-                );
-                """
-            )
-            cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS universal_rag_docs (
-                    doc_id TEXT PRIMARY KEY,
-                    filename TEXT,
-                    file_type TEXT,
-                    chunk_count INTEGER,
-                    indexed_at REAL
-                );
-                """
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        with _RAG_SCHEMA_LOCK:
+            conn = self._get_connection()
+            try:
+                conn.execute("PRAGMA journal_mode = WAL;")
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS universal_rag_fts USING fts5(
+                        doc_id,
+                        filename,
+                        file_type,
+                        section_title,
+                        chunk_index UNINDEXED,
+                        content,
+                        tokenize = 'unicode61 remove_diacritics 2'
+                    );
+                    """
+                )
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS universal_rag_docs (
+                        doc_id TEXT PRIMARY KEY,
+                        filename TEXT,
+                        file_type TEXT,
+                        chunk_count INTEGER,
+                        indexed_at REAL
+                    );
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
     def close(self) -> None:
         """Flushes WAL checkpoint and releases file handles cleanly on Windows."""
@@ -496,6 +499,50 @@ class UniversalRAGEngine:
                 "total_chunks": int(row["total_chunks"] if row else 0),
                 "recent_documents": docs,
             }
+        finally:
+            conn.close()
+
+    def list_documents(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Lists all documents currently indexed in the FTS5 RAG vault."""
+        conn = self._get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT doc_id, filename, file_type, chunk_count, indexed_at FROM universal_rag_docs ORDER BY indexed_at DESC LIMIT ?;",
+                (int(limit),),
+            )
+            return [dict(r) for r in cursor.fetchall()]
+        finally:
+            conn.close()
+
+    def delete_document(self, doc_id: str) -> Dict[str, Any]:
+        """Removes a document and all of its chunks from FTS5 RAG storage."""
+        clean_id = (doc_id or "").strip()
+        if not clean_id:
+            return {"success": False, "error": "doc_id không được để trống", "removed": False}
+        conn = self._get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM universal_rag_fts WHERE doc_id = ?;", (clean_id,))
+            cursor.execute("DELETE FROM universal_rag_docs WHERE doc_id = ?;", (clean_id,))
+            removed = cursor.rowcount > 0
+            conn.commit()
+            return {"success": True, "doc_id": clean_id, "removed": removed}
+        finally:
+            conn.close()
+
+    def clear_all(self) -> Dict[str, Any]:
+        """Clears every indexed document and chunk from the FTS5 RAG vault."""
+        conn = self._get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) AS cnt FROM universal_rag_docs;")
+            row = cursor.fetchone()
+            removed_docs = int(row["cnt"] if row else 0)
+            cursor.execute("DELETE FROM universal_rag_fts;")
+            cursor.execute("DELETE FROM universal_rag_docs;")
+            conn.commit()
+            return {"success": True, "removed_documents": removed_docs}
         finally:
             conn.close()
 

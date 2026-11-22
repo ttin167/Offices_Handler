@@ -384,3 +384,93 @@ def handle_xlsx_tracker_sync_daily(handler: Any) -> None:
     except Exception as exc:
         send_error(handler, f"Lỗi đồng bộ báo cáo ngày: {exc}", status=500)
 
+
+@router.post("/api/xlsx/set-cell")
+def handle_xlsx_set_cell(handler: Any) -> None:
+    """Atomic Excel cell/formula write preserving styles and merged cells."""
+    try:
+        from core.xlsx.writer import UniversalExcelEngine
+
+        body = read_json_body(handler)
+        src = _resolve_required_input(body)
+        if not src:
+            send_error(handler, "Thiếu hoặc không tìm thấy tệp Excel nguồn hợp lệ.", status=400)
+            return
+
+        coord_raw = body.get("coordinate") or body.get("cell")
+        if not coord_raw:
+            send_error(handler, "Thiếu tọa độ ô ('coordinate' hoặc 'cell', ví dụ: B5).", status=400)
+            return
+
+        coordinate = str(coord_raw).strip().upper()
+        value = body.get("value")
+        formula = body.get("formula")
+        if formula is None and isinstance(value, str) and value.strip().startswith("="):
+            formula = value.strip()
+            value = None
+
+        sheet_name = body.get("sheet_name") or None
+        out_name, out_path = build_output_filepath(src, "cell_edited", ext=".xlsx")
+
+        engine = UniversalExcelEngine(src)
+        ws = engine.get_sheet(sheet_name) if sheet_name else (engine.wb.active or engine.wb.worksheets[0])
+        engine.safe_set_cell(ws, coordinate, value=value, formula=formula)
+        saved_path = engine.save(out_path)
+        send_json(handler, {
+            "success": True,
+            "sheet": getattr(ws, "title", "Sheet"),
+            "coordinate": coordinate,
+            "filename": out_name,
+            "output_path": saved_path,
+            "download_url": download_url_for(out_name),
+        })
+    except Exception as exc:
+        send_error(handler, f"Lỗi cập nhật ô Excel: {exc}", status=500)
+
+
+@router.post("/api/xlsx/insert-rows")
+def handle_xlsx_insert_rows(handler: Any) -> None:
+    """Atomic Excel row insertion with prototype cloning and AST formula shifting."""
+    try:
+        from core.xlsx.writer import UniversalExcelEngine
+
+        body = read_json_body(handler)
+        src = _resolve_required_input(body)
+        if not src:
+            send_error(handler, "Thiếu hoặc không tìm thấy tệp Excel nguồn hợp lệ.", status=400)
+            return
+
+        start_row = int(body.get("start_row") or 0)
+        count = int(body.get("count") or 1)
+        if start_row < 1 or count < 1:
+            send_error(handler, "'start_row' và 'count' phải >= 1.", status=400)
+            return
+
+        proto_raw = body.get("prototype_row")
+        proto_row = int(proto_raw) if proto_raw not in (None, "", 0, "0") else None
+        shift_formulas = bool(body.get("shift_formulas", True))
+
+        engine = UniversalExcelEngine(src)
+        sheet_name = body.get("sheet_name") or getattr(engine.wb.active, "title", engine.wb.sheetnames[0])
+        created_rows = engine.expand_table_rows(
+            sheet_name=sheet_name,
+            start_row=start_row,
+            count=count,
+            prototype_row=proto_row,
+            shift_formulas=shift_formulas,
+        )
+        out_name, out_path = build_output_filepath(src, "rows_inserted", ext=".xlsx")
+        saved_path = engine.save(out_path)
+        send_json(handler, {
+            "success": True,
+            "sheet": sheet_name,
+            "start_row": start_row,
+            "count": count,
+            "created_rows": created_rows,
+            "filename": out_name,
+            "output_path": saved_path,
+            "download_url": download_url_for(out_name),
+        })
+    except Exception as exc:
+        send_error(handler, f"Lỗi chèn dòng Excel: {exc}", status=500)
+

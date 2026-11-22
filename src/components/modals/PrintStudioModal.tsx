@@ -42,6 +42,9 @@ export function PrintStudioModal() {
   const [scaling, setScaling] = useState('fit');
   const [nUp, setNUp] = useState(1);
   const [grayscale, setGrayscale] = useState(false);
+  const [booklet, setBooklet] = useState(false);
+  const [creepCompensation, setCreepCompensation] = useState(true);
+  const [paperThicknessPt, setPaperThicknessPt] = useState(0.28);
   const [watermark, setWatermark] = useState('');
   const [printing, setPrinting] = useState(false);
 
@@ -116,6 +119,9 @@ export function PrintStudioModal() {
         n_up: nUp,
         grayscale,
         vector_grayscale: true,
+        booklet,
+        creep_compensation: booklet ? creepCompensation : false,
+        paper_thickness_pt: booklet ? paperThicknessPt : undefined,
         watermark: watermark.trim() || undefined,
       });
       toast.success('Đã gửi lệnh in tới máy in hệ thống', `${selectedFile.filename} (${copies} bản)`);
@@ -199,6 +205,7 @@ export function PrintStudioModal() {
                 className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
               >
                 <option value="a4">A4 (Tiêu chuẩn VN)</option>
+                <option value="a3">A3 (Bản vẽ / Bảng rộng)</option>
                 <option value="letter">Letter</option>
               </select>
             </div>
@@ -270,10 +277,42 @@ export function PrintStudioModal() {
               />
             </div>
           </div>
-          <label className="mt-2 flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
-            <input type="checkbox" checked={grayscale} onChange={(e) => setGrayscale(e.target.checked)} />
-            <span>Ép chế độ In Đen Trắng (/DeviceGray) chống nhòe chữ nhỏ</span>
-          </label>
+          <div className="mt-2.5 space-y-2 border-t border-slate-200 pt-2.5 dark:border-slate-800">
+            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+              <input type="checkbox" checked={grayscale} onChange={(e) => setGrayscale(e.target.checked)} />
+              <span>Ép chế độ In Đen Trắng (/DeviceGray) chống nhòe chữ nhỏ</span>
+            </label>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                <input type="checkbox" checked={booklet} onChange={(e) => setBooklet(e.target.checked)} />
+                <span>In đóng quyển (Booklet)</span>
+              </label>
+              {booklet ? (
+                <>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={creepCompensation}
+                      onChange={(e) => setCreepCompensation(e.target.checked)}
+                    />
+                    <span>Bù trượt lề gáy (Creep)</span>
+                  </label>
+                  <div className="flex items-center gap-1.5 text-xs">
+                    <span className="text-[11px] text-slate-500">Độ dày giấy (pt):</span>
+                    <input
+                      type="number"
+                      step={0.02}
+                      min={0.1}
+                      max={1.5}
+                      value={paperThicknessPt}
+                      onChange={(e) => setPaperThicknessPt(Math.max(0.1, Number(e.target.value) || 0.28))}
+                      className="w-20 rounded border border-slate-200 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                </>
+              ) : null}
+            </div>
+          </div>
         </CollapsibleSection>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2">

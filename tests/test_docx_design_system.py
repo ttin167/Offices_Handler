@@ -47,7 +47,7 @@ class TestDocxThemes:
     def test_theme_registry_retrieval(self):
         th_default = get_theme()
         assert th_default.name == "modern_tech"
-        assert th_default.font_primary == "Segoe UI"
+        assert th_default.font_primary == "Calibri"
         assert th_default.color_primary == "0F172A"
 
         th_exec = get_theme("executive_classic")

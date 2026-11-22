@@ -6,7 +6,11 @@ server.routes.copilot_routes — REST API Endpoints for Universal RAG & Hybrid A
 from __future__ import annotations
 
 import os
+import urllib.parse
 from typing import Any
+
+import core.copilot.copilot_provider as _copilot_provider_mod
+import core.copilot.universal_rag as _universal_rag_mod
 
 from .base import router, send_json, send_error, read_json_body, resolve_body_file
 
@@ -20,12 +24,9 @@ def _is_cloud_ai_allowed() -> bool:
 def handle_copilot_status(handler: Any) -> None:
     """Returns Hybrid LLM connector status and Universal RAG index statistics."""
     try:
-        from core.copilot.copilot_provider import CopilotOrchestrator
-        from core.copilot.universal_rag import UniversalRAGEngine
-
         cloud_allowed = _is_cloud_ai_allowed()
-        orch = CopilotOrchestrator()
-        rag = UniversalRAGEngine()
+        orch = _copilot_provider_mod.CopilotOrchestrator()
+        rag = _universal_rag_mod.UniversalRAGEngine()
         status_payload = orch.status()
         status_payload["local_only_enforced"] = not cloud_allowed
         if not cloud_allowed:
@@ -56,9 +57,7 @@ def handle_copilot_index(handler: Any) -> None:
     raw_text = body.get("content") or body.get("text")
 
     try:
-        from core.copilot.universal_rag import UniversalRAGEngine
-
-        rag = UniversalRAGEngine()
+        rag = _universal_rag_mod.UniversalRAGEngine()
         if raw_path:
             if not resolved:
                 send_error(handler, f"Không tìm thấy tệp để lập chỉ mục RAG: {raw_path}", status=404)
@@ -92,9 +91,7 @@ def handle_copilot_search(handler: Any) -> None:
     file_type = body.get("file_type")
 
     try:
-        from core.copilot.universal_rag import UniversalRAGEngine
-
-        rag = UniversalRAGEngine()
+        rag = _universal_rag_mod.UniversalRAGEngine()
         chunks = rag.search(query=query, top_k=top_k, file_type=file_type)
         send_json(
             handler,
@@ -124,10 +121,7 @@ def handle_copilot_chat(handler: Any) -> None:
     _, active_resolved = resolve_body_file(body, ("active_file", "filepath", "file_path", "filename"))
 
     try:
-        from core.copilot.copilot_provider import CopilotOrchestrator
-        from core.copilot.universal_rag import UniversalRAGEngine
-
-        rag = UniversalRAGEngine()
+        rag = _universal_rag_mod.UniversalRAGEngine()
         if active_resolved:
             try:
                 rag.index_file(active_resolved)
@@ -135,9 +129,44 @@ def handle_copilot_chat(handler: Any) -> None:
                 pass
 
         chunks = rag.search(query=prompt, top_k=top_k)
-        orch = CopilotOrchestrator()
+        orch = _copilot_provider_mod.CopilotOrchestrator()
         resp = orch.chat(prompt=prompt, context_chunks=chunks, mode=mode)
         send_json(handler, resp.to_dict())
     except Exception as exc:
         send_error(handler, f"Lỗi xử lý AI Copilot Chat: {exc}", status=500)
+
+
+@router.get("/api/copilot/documents")
+def handle_copilot_documents_list(handler: Any) -> None:
+    """Lists all indexed documents currently stored in the local FTS5 RAG vault."""
+    try:
+        rag = _universal_rag_mod.UniversalRAGEngine()
+        docs = rag.list_documents()
+        send_json(handler, {"success": True, "total": len(docs), "documents": docs})
+    except Exception as exc:
+        send_error(handler, f"Lỗi tải danh sách tài liệu RAG: {exc}", status=500)
+
+
+@router.delete("/api/copilot/documents/<doc_id>")
+def handle_copilot_document_delete(handler: Any, doc_id: str) -> None:
+    """Deletes a specific indexed document and all its FTS5 chunks by doc_id."""
+    try:
+        decoded_id = urllib.parse.unquote(doc_id)
+        res = _universal_rag_mod.UniversalRAGEngine().delete_document(decoded_id)
+        if not res.get("removed"):
+            send_error(handler, f"Không tìm thấy tài liệu RAG: {decoded_id}", status=404)
+            return
+        send_json(handler, res)
+    except Exception as exc:
+        send_error(handler, f"Lỗi xóa tài liệu RAG: {exc}", status=500)
+
+
+@router.post("/api/copilot/clear")
+def handle_copilot_clear_all(handler: Any) -> None:
+    """Clears all indexed documents and chunks from the local FTS5 RAG vault."""
+    try:
+        res = _universal_rag_mod.UniversalRAGEngine().clear_all()
+        send_json(handler, res)
+    except Exception as exc:
+        send_error(handler, f"Lỗi dọn sạch kho RAG: {exc}", status=500)
 

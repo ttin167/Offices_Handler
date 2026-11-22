@@ -51,8 +51,8 @@ html.dark .shimmer-bar {
   background-size: 200% 100%;
 }
 
-/* A4 Word Document Paper Preview */
+/* A4 Word Document Paper Preview (dynamic typography injected from DOCX metadata) */
 .docx-paper-sheet {
-  @apply mx-auto max-w-[794px] bg-white text-slate-900 shadow-card border border-slate-200 rounded-md px-10 py-10 dark:bg-slate-900 dark:text-slate-100 dark:border-slate-800;
-  font-family: 'Times New Roman', Georgia, serif;
+  @apply mx-auto w-full max-w-[794px] bg-white text-slate-900 shadow-card border border-slate-200 rounded-md px-8 py-8 dark:bg-slate-900 dark:text-slate-100 dark:border-slate-800;
+  font-family: 'Calibri', 'Segoe UI', system-ui, sans-serif;
 }

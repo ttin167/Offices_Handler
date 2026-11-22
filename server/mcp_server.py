@@ -1858,98 +1858,39 @@ def execute_docx_replace_text(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def execute_docx_insert_paragraph(args: Dict[str, Any]) -> Dict[str, Any]:
-    from docx import Document
-    from docx.shared import Pt, RGBColor
+    from core.docx.writer import insert_paragraph_at_anchor
 
     doc_path = os.path.abspath(args["doc_path"])
     text = str(args["text"])
-    after_heading = args.get("after_heading")
-    style = args.get("style", "Normal")
-    bold = bool(args.get("bold", False))
-    italic = bool(args.get("italic", False))
-    font_size = args.get("font_size")
-    color = args.get("color")
-    out_path = os.path.abspath(args["output_path"]) if args.get("output_path") else doc_path
-
-    if not os.path.isfile(doc_path):
-        raise FileNotFoundError(f"Word document not found: {doc_path}")
-
-    doc = Document(doc_path)
-    target_idx = None
-    if after_heading:
-        h_clean = after_heading.strip().lower()
-        for idx, p in enumerate(doc.paragraphs):
-            if p.text and h_clean in p.text.strip().lower():
-                target_idx = idx
-                break
-
-    if target_idx is not None and target_idx < len(doc.paragraphs) - 1:
-        ref_p = doc.paragraphs[target_idx]
-        new_p = doc.add_paragraph()
-        ref_p._p.addnext(new_p._p)
-    else:
-        new_p = doc.add_paragraph()
-
-    run = new_p.add_run(text)
-    if style in doc.styles:
-        new_p.style = doc.styles[style]
-    run.font.bold = bold
-    run.font.italic = italic
-    if font_size:
-        run.font.size = Pt(float(font_size))
-    if color:
-        c_clean = str(color).lstrip("#").strip()
-        if len(c_clean) == 6:
-            run.font.color.rgb = RGBColor.from_string(c_clean)
-
-    doc.save(out_path)
+    out_path = insert_paragraph_at_anchor(
+        doc_path=doc_path,
+        text=text,
+        after_heading=args.get("after_heading"),
+        style=args.get("style", "Normal"),
+        bold=bool(args.get("bold", False)),
+        italic=bool(args.get("italic", False)),
+        font_size=args.get("font_size"),
+        color=args.get("color"),
+        font_name=args.get("font_name"),
+        output_path=os.path.abspath(args["output_path"]) if args.get("output_path") else doc_path,
+    )
     return {"success": True, "output_path": out_path, "text": text}
 
 
 def execute_docx_insert_table(args: Dict[str, Any]) -> Dict[str, Any]:
-    from docx import Document
-    from docx.enum.table import WD_TABLE_ALIGNMENT
-    from docx.oxml import parse_xml
+    from core.docx.writer import insert_table_at_anchor
 
     doc_path = os.path.abspath(args["doc_path"])
     headers = args["headers"]
     rows = args["rows"]
-    after_heading = args.get("after_heading")
-    out_path = os.path.abspath(args["output_path"]) if args.get("output_path") else doc_path
-
-    if not os.path.isfile(doc_path):
-        raise FileNotFoundError(f"Word document not found: {doc_path}")
-    if not isinstance(headers, list) or not isinstance(rows, list):
-        raise ValueError("'headers' and 'rows' must be lists")
-
-    doc = Document(doc_path)
-    table = doc.add_table(rows=len(rows) + 1, cols=len(headers))
-    table.alignment = WD_TABLE_ALIGNMENT.CENTER
-
-    for r_idx, row in enumerate(table.rows):
-        trPr = row._tr.get_or_add_trPr()
-        trPr.append(parse_xml(r'<w:cantSplit xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'))
-        if r_idx == 0:
-            trPr.append(parse_xml(r'<w:tblHeader xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'))
-            for c_idx, h in enumerate(headers):
-                cell = row.cells[c_idx]
-                cell.paragraphs[0].text = str(h)
-                if cell.paragraphs[0].runs:
-                    cell.paragraphs[0].runs[0].font.bold = True
-        else:
-            data_row = rows[r_idx - 1]
-            for c_idx, val in enumerate(data_row):
-                if c_idx < len(row.cells):
-                    row.cells[c_idx].paragraphs[0].text = str(val)
-
-    if after_heading:
-        h_clean = after_heading.strip().lower()
-        for p in doc.paragraphs:
-            if p.text and h_clean in p.text.strip().lower():
-                p._p.addnext(table._tbl)
-                break
-
-    doc.save(out_path)
+    out_path = insert_table_at_anchor(
+        doc_path=doc_path,
+        headers=headers,
+        rows=rows,
+        after_heading=args.get("after_heading"),
+        theme=args.get("theme"),
+        output_path=os.path.abspath(args["output_path"]) if args.get("output_path") else doc_path,
+    )
     return {"success": True, "output_path": out_path, "total_rows": len(rows) + 1, "cols": len(headers)}
 
 

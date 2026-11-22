@@ -5,7 +5,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Release: v5.0.0](https://img.shields.io/badge/Release-v5.0.0_Production-success.svg)](CHANGELOG.md)
-[![Tests: 425 Passed](https://img.shields.io/badge/Tests-425%2F425_Passed-brightgreen.svg)](tests/)
+[![Tests: 438 Passed](https://img.shields.io/badge/Tests-438%2F438_Passed-brightgreen.svg)](tests/)
 [![MCP Tools: 44](https://img.shields.io/badge/MCP_Tools-44_Available-blue.svg)](server/mcp_server.py)
 [![Antigravity Skills: 6](https://img.shields.io/badge/Antigravity_Skills-6_Specialized-indigo.svg)](.agents/skills/)
 [![Antigravity IDE Ready](https://img.shields.io/badge/Antigravity_AI-Compatible-orange.svg)](AGENTS.md)
@@ -77,7 +77,7 @@ The workspace provides 6 specialized Antigravity Skills in `.agents/skills/` des
 - **PDF Pro Studio Suite & ISO PDF/A (17 Tools)**: Complete Stirling-PDF alternative — Merge, Split ZIP, Compress, Watermark, Images $\leftrightarrow$ PDF, 300 DPI Export, Visual Organizer, true byte/pixel redaction (`ERR_PDF_001`), AES-256 permission encryption, $N$-cut overlapping page-spanning stamp (`ERR_PDF_002`), Flatten & Scrub, Table Extract to Excel, rotation-compensated digital signing, AcroForms Inspect/Fill, PKCS#7/PAdES Crypto Sign, and ISO 19005-2 PDF/A archival with embedded sRGB IEC61966-2.1 ICC `/DestOutputProfile` & font audit.
 - **Legacy `.xls` & Big-Data Streaming (`ERR_XLSX_014`)**: Automatic 3-tier `.xls -> .xlsx` conversion (isolated Excel COM → LibreOffice → `xlrd`), plus `read_only`/`write_only` streaming wired into `core.xlsx.reader` & `core.xlsx.power_tools`.
 - **Vietnamese OCR & Scan Recovery (`ocr-scan`)**: Dual-pass HSV red-stamp filtering (`ERR_CONV_005`), deskew correction, and multi-backend fallback (`Tesseract` → `RapidOCR` → Windows built-in WinRT `OcrEngine` → PDF digital text layer).
-- **Local-First Security & Web Studio API**: Hard-bound by default to `127.0.0.1:8000` with strict loopback CORS firewall, asynchronous SSE job queue (`server/job_manager.py`), REST endpoints for all tools, offline-locked AI Copilot default, and instant session purge (`/api/session/purge`).
+- **Local-First Security & Web Studio API**: Hard-bound by default to `127.0.0.1:8000` with strict loopback CORS firewall, persistent SQLite WAL SSE job queue (`server/job_queue.py`), REST endpoints across 10 modular route modules (`server/routes/`), offline-locked AI Copilot default, and instant session purge (`/api/session/purge`).
 
 ### Why does this tool exist?
 
@@ -383,11 +383,11 @@ antigravity-doc-handler/
 │   ├── qa/                                      # Unified QA Audit Wrapper
 │   └── env_doctor.py                            # 12-Component Environment Health Doctor
 ├── server/                                      # Layer 2: Protocol & Service Layer
-│   ├── app.py                                   # Web Studio REST API Server (:8000) & Security Guards
-│   ├── routes/                                  # Modular Routers (xlsx_routes.py, docx_routes.py)
+│   ├── app.py                                   # Web Studio HTTP Orchestrator (:8000) & Security Guards
+│   ├── routes/                                  # 10 Modular Routers (convert, pdf, visual, qa, xlsx, docx, copilot, print, system, doc)
 │   ├── mcp_server.py                            # Model Context Protocol Server (44 Tools, JSON-RPC 2.0)
-│   ├── job_manager.py                           # Asynchronous SSE Background Task Queue
-│   └── db.py                                    # Zero-Config SQLite History Storage
+│   ├── job_queue.py                             # Persistent SQLite WAL + SSE Background Task Queue
+│   └── db.py                                    # Unified Zero-Config SQLite Database (.web_outputs/studio_history.db)
 ├── cli/                                         # Layer 2: Command-Line Interface Layer
 │   ├── ai_tools.py                              # Unified CLI Dispatcher
 │   ├── office_power_commands.py                 # Pure Office Power CLI Subcommands (XLSX/DOCX/Tracker/Copilot)

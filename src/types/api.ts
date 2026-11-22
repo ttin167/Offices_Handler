@@ -113,13 +113,27 @@ export interface HistoryItem {
 
 export interface DocxRun {
   text?: string;
-  bold?: boolean;
-  italic?: boolean;
-  underline?: boolean;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  underline?: boolean | null;
+  strike?: boolean | null;
+  font_name?: string | null;
   color?: string | null;
   font_color?: string | null;
-  font_size_pt?: number;
+  font_size_pt?: number | null;
   font_size?: number | null;
+}
+
+export interface DocxSection {
+  section_index?: number;
+  page_width_cm?: number | null;
+  page_height_cm?: number | null;
+  margin_top_cm?: number | null;
+  margin_bottom_cm?: number | null;
+  margin_left_cm?: number | null;
+  margin_right_cm?: number | null;
+  header_text?: string;
+  footer_text?: string;
 }
 
 export interface DocxTableCell {
@@ -148,9 +162,13 @@ export interface DocxBodyElement {
   alt_text?: string;
   width_cm?: number | null;
   height_cm?: number | null;
+  data_uri?: string;
 }
 
 export interface DocxSnapshot {
+  default_font?: string;
+  default_size_pt?: number;
+  sections?: DocxSection[];
   body?: DocxBodyElement[];
   stats?: Record<string, unknown>;
 }
@@ -213,6 +231,25 @@ export interface CopilotActionCard {
   badge?: string;
 }
 
+export interface RagDocumentItem {
+  doc_id: string;
+  filename: string;
+  file_type?: string;
+  chunk_count?: number;
+  indexed_at?: number;
+}
+
+export interface RagSearchChunk {
+  doc_id: string;
+  filename: string;
+  file_type?: string;
+  section_title?: string;
+  chunk_index?: number;
+  content: string;
+  snippet?: string;
+  score?: number;
+}
+
 export interface CopilotStatusResponse extends ApiResponseBase {
   copilot: {
     default_mode: string;
@@ -233,6 +270,7 @@ export interface CopilotStatusResponse extends ApiResponseBase {
     total_documents?: number;
     total_chunks?: number;
     db_path?: string;
+    recent_documents?: RagDocumentItem[];
   };
 }
 

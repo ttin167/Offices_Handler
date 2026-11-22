@@ -85,6 +85,39 @@ class PrintOptimizer:
         return list(dict.fromkeys(pages))
 
     @classmethod
+    def _page_content_exceeds_margin(cls, page: fitz.Page, margin_pt: float) -> bool:
+        """Return True if any extracted text, drawing, or image bbox enters the outer margin guard band."""
+        if margin_pt <= 0:
+            return False
+        w, h = page.rect.width, page.rect.height
+        x_min_ok = margin_pt - 0.5
+        y_min_ok = margin_pt - 0.5
+        x_max_ok = w - margin_pt + 0.5
+        y_max_ok = h - margin_pt + 0.5
+        try:
+            for blk in page.get_text("blocks"):
+                if str(blk[4] or "").strip():
+                    bx0, by0, bx1, by1 = float(blk[0]), float(blk[1]), float(blk[2]), float(blk[3])
+                    if bx0 < x_min_ok or by0 < y_min_ok or bx1 > x_max_ok or by1 > y_max_ok:
+                        return True
+            for drw in page.get_drawings():
+                r = drw.get("rect")
+                if r and not r.is_empty:
+                    if r.x0 < x_min_ok or r.y0 < y_min_ok or r.x1 > x_max_ok or r.y1 > y_max_ok:
+                        return True
+            for img in page.get_images(full=True):
+                try:
+                    ir = page.get_image_bbox(img)
+                    if ir and not ir.is_empty:
+                        if ir.x0 < x_min_ok or ir.y0 < y_min_ok or ir.x1 > x_max_ok or ir.y1 > y_max_ok:
+                            return True
+                except Exception:
+                    pass
+        except Exception:
+            return True
+        return False
+
+    @classmethod
     def _apply_page_scaling(
         cls,
         doc: fitz.Document,
@@ -94,7 +127,8 @@ class PrintOptimizer:
     ) -> fitz.Document:
         """
         Scales or re-centers pages onto target paper size (A4, Letter, A3).
-        'fit': Scales content while preserving aspect ratio inside printable area (ERR_PRINT_001).
+        'fit': Keeps 100% original scale when page size already matches target and content safely sits
+               inside printable margins; otherwise scales proportionally inside margin_guard_mm.
         'actual': Keeps 100% original dimensions, centering on target sheet.
         """
         target_size_key = (page_size or "a4").strip().lower()
@@ -115,11 +149,14 @@ class PrintOptimizer:
                 sheet_h = max(target_dim)
 
             new_page = out_doc.new_page(width=sheet_w, height=sheet_h)
+            size_matches = abs(orig_w - sheet_w) <= 2.5 and abs(orig_h - sheet_h) <= 2.5
 
             if scaling == "actual":
                 off_x = max(0.0, (sheet_w - orig_w) / 2.0)
                 off_y = max(0.0, (sheet_h - orig_h) / 2.0)
                 dest_rect = fitz.Rect(off_x, off_y, off_x + orig_w, off_y + orig_h)
+            elif size_matches and not cls._page_content_exceeds_margin(page, margin_pt):
+                dest_rect = fitz.Rect(0.0, 0.0, sheet_w, sheet_h)
             else:
                 avail_w = max(10.0, sheet_w - (2 * margin_pt))
                 avail_h = max(10.0, sheet_h - (2 * margin_pt))
@@ -355,23 +392,56 @@ class PrintOptimizer:
 
     @classmethod
     def _apply_watermark(cls, doc: fitz.Document, text: str) -> fitz.Document:
-        """Renders semi-transparent diagonal watermark across each page."""
+        """Renders semi-transparent Unicode diagonal watermark across each page."""
+        ttf_font: Optional[str] = None
+        try:
+            from core.converter.pdf_toolkit import _find_system_font
+            ttf_font = _find_system_font()
+        except Exception:
+            ttf_font = None
+
         for page in doc:
             rect = page.rect
             cx, cy = rect.width / 2.0, rect.height / 2.0
+            center_pt = fitz.Point(cx, cy)
 
-            # Draw watermark text rotated at 45 degrees
-            font_size = max(24, int(min(rect.width, rect.height) / 10.0))
-            pt = fitz.Point(cx - (len(text) * font_size * 0.28), cy)
-            page.insert_text(
-                point=pt,
-                text=text,
+            fontname = "helv"
+            used_ff: Optional[str] = None
+            if ttf_font:
+                try:
+                    page.insert_font(fontname="print_wm_font", fontfile=ttf_font)
+                    fontname = "print_wm_font"
+                    used_ff = ttf_font
+                except Exception:
+                    pass
+
+            font_size = max(24.0, float(min(rect.width, rect.height) / 10.0))
+            if used_ff:
+                try:
+                    text_w = float(fitz.Font(fontfile=used_ff).text_length(text, fontsize=font_size))
+                except Exception:
+                    text_w = len(text) * (font_size * 0.5)
+            else:
+                text_w = float(fitz.get_text_length(text, fontname="helv", fontsize=font_size))
+
+            diag_limit = max(120.0, min(rect.width, rect.height) * 0.88)
+            if text_w > diag_limit and text_w > 0:
+                font_size = max(14.0, font_size * (diag_limit / text_w))
+                text_w = diag_limit
+
+            pt = fitz.Point(cx - text_w / 2.0, cy + font_size * 0.3)
+            shape = page.new_shape()
+            shape.insert_text(
+                pt,
+                text,
                 fontsize=font_size,
-                fontname="helv",
-                color=(0.75, 0.75, 0.75),  # Soft gray
-                morph=(pt, fitz.Matrix(45)),
-                overlay=True
+                fontname=fontname,
+                color=(0.45, 0.50, 0.58),
+                fill_opacity=0.22,
+                stroke_opacity=0.22,
+                morph=(center_pt, fitz.Matrix(45)),
             )
+            shape.commit(overlay=True)
         return doc
 
     @classmethod

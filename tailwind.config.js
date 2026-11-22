@@ -5,8 +5,8 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['Inter', 'Segoe UI', 'system-ui', '-apple-system', 'sans-serif'],
-        mono: ['JetBrains Mono', 'Cascadia Code', 'Consolas', 'monospace'],
+        sans: ['Segoe UI', 'Calibri', 'Noto Sans', 'system-ui', '-apple-system', 'sans-serif'],
+        mono: ['Cascadia Code', 'Consolas', 'DejaVu Sans Mono', 'monospace'],
       },
       colors: {
         paper: {

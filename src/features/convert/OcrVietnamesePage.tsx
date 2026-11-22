@@ -13,7 +13,7 @@ import {
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useSessionFiles } from '../../context/SessionFilesContext';
 import { useToast } from '../../context/ToastContext';
-import { apiPost, buildDownloadUrl, buildPreviewUrl } from '../../services/api';
+import { buildDownloadUrl, buildPreviewUrl, runAsyncJob } from '../../services/api';
 import type { SessionFile } from '../../types/workspace';
 
 interface OcrResponse {
@@ -38,6 +38,8 @@ export function OcrVietnamesePage() {
   const [deskew, setDeskew] = useState(true);
 
   const [running, setRunning] = useState(false);
+  const [progressPct, setProgressPct] = useState(0);
+  const [progressMsg, setProgressMsg] = useState('');
   const [outputSession, setOutputSession] = useState<SessionFile | null>(null);
   const [stats, setStats] = useState<{ pages?: number; chars?: number; elapsed?: number }>({});
 
@@ -54,14 +56,24 @@ export function OcrVietnamesePage() {
       return;
     }
     setRunning(true);
+    setProgressPct(5);
+    setProgressMsg('Đang đưa tác vụ OCR vào hàng đợi nền...');
     try {
-      const res = await apiPost<OcrResponse>('/api/ocr/scan', {
-        file_path: scanFile.filePath,
-        lang,
-        format: outFormat,
-        filter_red_stamp: filterRedStamp,
-        deskew,
-      });
+      const raw = await runAsyncJob(
+        'ocr-scan',
+        {
+          file_path: scanFile.filePath,
+          lang,
+          format: outFormat,
+          filter_red_stamp: filterRedStamp,
+          deskew,
+        },
+        (pct, msg) => {
+          setProgressPct(pct);
+          if (msg) setProgressMsg(msg);
+        }
+      );
+      const res = raw as unknown as OcrResponse;
       const sf = addSessionFile({
         filePath: res.output_path || res.filename,
         filename: res.filename,
@@ -157,6 +169,21 @@ export function OcrVietnamesePage() {
           </label>
         </div>
       </CollapsibleSection>
+
+      {running ? (
+        <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 text-xs dark:border-indigo-900/50 dark:bg-indigo-950/30">
+          <div className="flex items-center justify-between font-medium text-indigo-800 dark:text-indigo-200">
+            <span className="truncate">{progressMsg || 'Đang nhận dạng OCR...'}</span>
+            <span className="font-mono">{Math.round(progressPct)}%</span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-200 dark:bg-indigo-900">
+            <div
+              className="h-full bg-indigo-600 transition-all duration-300"
+              style={{ width: `${Math.min(100, Math.max(5, progressPct))}%` }}
+            />
+          </div>
+        </div>
+      ) : null}
 
       <Button
         variant="primary"

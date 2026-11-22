@@ -151,6 +151,8 @@ export function PdfProHubPage() {
   const [giapLaiDiameter, setGiapLaiDiameter] = useState(120);
   const [giapLaiOverlapPct, setGiapLaiOverlapPct] = useState(8);
   const [watermarkText, setWatermarkText] = useState('TÀI LIỆU NỘI BỘ');
+  const [watermarkAngle, setWatermarkAngle] = useState(45);
+  const [watermarkOpacity, setWatermarkOpacity] = useState(0.25);
 
   // Forms
   const [formFields, setFormFields] = useState<AcroFieldInfo[]>([]);
@@ -837,6 +839,32 @@ export function PdfProHubPage() {
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
               />
             </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">Góc xoay</label>
+                <select
+                  value={watermarkAngle}
+                  onChange={(e) => setWatermarkAngle(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value={45}>Chéo lên (45°)</option>
+                  <option value={-45}>Chéo xuống (-45°)</option>
+                  <option value={0}>Ngang giữa trang (0°)</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">Độ mờ chữ</label>
+                <select
+                  value={watermarkOpacity}
+                  onChange={(e) => setWatermarkOpacity(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value={0.15}>Nhẹ (15%)</option>
+                  <option value={0.25}>Tiêu chuẩn (25%)</option>
+                  <option value={0.4}>Đậm rõ (40%)</option>
+                </select>
+              </div>
+            </div>
             <Button
               variant="primary"
               loading={running}
@@ -844,7 +872,11 @@ export function PdfProHubPage() {
               onClick={() =>
                 runPdfTool(
                   'watermark',
-                  { watermark_text: watermarkText.trim() || 'CONFIDENTIAL' },
+                  {
+                    watermark_text: watermarkText.trim() || 'CONFIDENTIAL',
+                    angle: watermarkAngle,
+                    opacity: watermarkOpacity,
+                  },
                   'Đóng Watermark PDF',
                 )
               }

@@ -12,7 +12,7 @@ import {
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useSessionFiles } from '../../context/SessionFilesContext';
 import { useToast } from '../../context/ToastContext';
-import { apiPost, buildDownloadUrl, buildPreviewUrl } from '../../services/api';
+import { apiGet, apiPost, buildDownloadUrl, buildPreviewUrl } from '../../services/api';
 import type { SessionFile } from '../../types/workspace';
 
 interface PolishResponse {
@@ -52,11 +52,17 @@ export function WordPolishPage() {
   const [sanitizeTypography, setSanitizeTypography] = useState(true);
   const [fixTables, setFixTables] = useState(true);
   const [normalizeCaptions, setNormalizeCaptions] = useState(false);
+  const [normalizeExistingRuns, setNormalizeExistingRuns] = useState(true);
 
   const [sampleText, setSampleText] = useState('');
   const [sampleStyle, setSampleStyle] = useState('hanh_chinh');
   const [sampleResult, setSampleResult] = useState<QuickStyleResponse | null>(null);
   const [sampleLoading, setSampleLoading] = useState(false);
+  const [useAiRewrite, setUseAiRewrite] = useState(false);
+  const [phraseTemplates, setPhraseTemplates] = useState<
+    Record<string, Record<string, { title?: string; opening?: string; basis?: string; transition?: string; closing?: string }>>
+  >({});
+  const [selectedDocType, setSelectedDocType] = useState('');
 
   const [includeAdminHeader, setIncludeAdminHeader] = useState(false);
   const [agencyParent, setAgencyParent] = useState('UBND TỈNH / CƠ QUAN CHỦ QUẢN');
@@ -75,6 +81,27 @@ export function WordPolishPage() {
     }
   }, [consumeHandoffFile]);
 
+  useEffect(() => {
+    let active = true;
+    apiGet<{
+      success?: boolean;
+      phrase_templates?: Record<
+        string,
+        Record<string, { title?: string; opening?: string; basis?: string; transition?: string; closing?: string }>
+      >;
+    }>('/api/docx/writing-styles')
+      .then((res) => {
+        if (!active || !res.phrase_templates) return;
+        setPhraseTemplates(res.phrase_templates);
+      })
+      .catch(() => {
+        // Non-fatal offline fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleRun = async () => {
     if (!inputFile) {
       toast.warning('Chưa chọn tệp Word', 'Vui lòng tải lên tệp .docx để chuẩn hóa.');
@@ -89,6 +116,7 @@ export function WordPolishPage() {
         sanitize_typography: sanitizeTypography,
         fix_tables: fixTables,
         normalize_captions: normalizeCaptions,
+        normalize_existing_runs: normalizeExistingRuns,
       };
       if (writingStyle) {
         payload.writing_style = writingStyle;
@@ -136,6 +164,7 @@ export function WordPolishPage() {
         text: sampleText,
         style_id: sampleStyle,
         mode: writingStyleMode,
+        ...(action === 'refine' ? { use_ai: useAiRewrite } : {}),
       });
       setSampleResult(res);
       if (action === 'refine' && res.refined_text) {
@@ -200,10 +229,11 @@ export function WordPolishPage() {
               onChange={(e) => setPreset(e.target.value)}
               className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
             >
-              <option value="nd30">Nghị định 30/2020/NĐ-CP (Times New Roman 13–14pt, lề chuẩn)</option>
-              <option value="executive">Executive Report (Doanh nghiệp hiện đại)</option>
-              <option value="corporate_report">Báo cáo Doanh nghiệp (Corporate Clean)</option>
-              <option value="academic_thesis">Báo cáo / Luận văn Học thuật</option>
+              <option value="nd30">Nghị định 30/2020/NĐ-CP (Times New Roman 13pt, A4, số trang giữa trên)</option>
+              <option value="modern_tech">Modern Tech (Calibri 11pt, A4, số trang dưới phải)</option>
+              <option value="corporate_report">Báo cáo Doanh nghiệp (Calibri 11pt, lề cân đối A4)</option>
+              <option value="executive_classic">Executive Classic (Times New Roman 12pt, bảng Navy, A4)</option>
+              <option value="academic_thesis">Luận văn Học thuật (Times New Roman 13pt, giãn dòng 1.5, lề 35mm)</option>
             </select>
           </div>
 
@@ -274,6 +304,14 @@ export function WordPolishPage() {
                   />
                   <span>Chuẩn hóa chú thích Hình/Bảng</span>
                 </label>
+                <label className="flex items-center gap-2 sm:col-span-2">
+                  <input
+                    type="checkbox"
+                    checked={normalizeExistingRuns}
+                    onChange={(e) => setNormalizeExistingRuns(e.target.checked)}
+                  />
+                  <span>Đồng bộ toàn bộ chữ thường về phông bộ chuẩn (giữ nguyên code Consolas &amp; ký hiệu)</span>
+                </label>
               </div>
 
               <label className="flex items-center gap-2 font-medium text-blue-700 dark:text-blue-400">
@@ -338,7 +376,10 @@ export function WordPolishPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   value={sampleStyle}
-                  onChange={(e) => setSampleStyle(e.target.value)}
+                  onChange={(e) => {
+                    setSampleStyle(e.target.value);
+                    setSelectedDocType('');
+                  }}
                   className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
                 >
                   <option value="hanh_chinh">Hành chính Công vụ (NĐ30)</option>
@@ -364,6 +405,46 @@ export function WordPolishPage() {
                   Chuẩn hóa
                 </Button>
               </div>
+              {Object.keys(phraseTemplates[sampleStyle] || {}).length > 0 ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={selectedDocType}
+                    onChange={(e) => setSelectedDocType(e.target.value)}
+                    className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
+                  >
+                    <option value="">-- Chọn mẫu câu hành văn chuẩn để chèn --</option>
+                    {Object.entries(phraseTemplates[sampleStyle] || {}).map(([docKey, tpl]) => (
+                      <option key={docKey} value={docKey}>
+                        {tpl.title || docKey}
+                      </option>
+                    ))}
+                  </select>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={!selectedDocType}
+                    onClick={() => {
+                      const tpl = phraseTemplates[sampleStyle]?.[selectedDocType];
+                      if (!tpl) return;
+                      const snippet = [tpl.opening, tpl.basis, tpl.transition, tpl.closing]
+                        .filter(Boolean)
+                        .join('\n\n');
+                      setSampleText((prev) => (prev.trim() ? `${prev.trim()}\n\n${snippet}` : snippet));
+                      toast.success('Đã chèn mẫu câu chuẩn', tpl.title || selectedDocType);
+                    }}
+                  >
+                    Chèn mẫu câu
+                  </Button>
+                </div>
+              ) : null}
+              <label className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+                <input
+                  type="checkbox"
+                  checked={useAiRewrite}
+                  onChange={(e) => setUseAiRewrite(e.target.checked)}
+                />
+                <span>Dùng AI Cục bộ (Ollama) biên tập lại câu chữ khi Chuẩn hóa (tự dự phòng ngoại tuyến)</span>
+              </label>
               <textarea
                 rows={4}
                 value={sampleText}
@@ -397,7 +478,10 @@ export function WordPolishPage() {
             outputFile={outputSession}
             summaryItems={[
               { label: 'Quy chuẩn', value: preset.toUpperCase() },
-              { label: 'Đánh số trang', value: addPageNumbers ? 'Page X / Y' : 'Không đổi' },
+              {
+                label: 'Đánh số trang',
+                value: addPageNumbers ? (preset === 'nd30' ? 'Giữa trên (NĐ30)' : 'Dưới phải Page X / Y') : 'Không đổi',
+              },
               { label: 'Sửa bảng OpenXML', value: fixTables ? 'cantSplit + tblHeader' : 'Tắt' },
               ...(lastStyleReport
                 ? [

@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowRight,
+  ChevronDown,
+  ChevronUp,
   Database,
   FilePlus2,
   Lock,
+  Search,
   Send,
   ShieldCheck,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import {
   Badge,
@@ -19,8 +23,16 @@ import {
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useSessionFiles } from '../../context/SessionFilesContext';
 import { useToast } from '../../context/ToastContext';
-import { chatCopilot, getCopilotStatus, indexFileForRag } from '../../services/api';
-import type { CopilotActionCard, CopilotStatusResponse } from '../../types/api';
+import {
+  chatCopilot,
+  clearRagDocuments,
+  deleteRagDocument,
+  getCopilotStatus,
+  indexFileForRag,
+  listRagDocuments,
+  searchRagChunks,
+} from '../../services/api';
+import type { CopilotActionCard, CopilotStatusResponse, RagDocumentItem } from '../../types/api';
 import type { ToolId } from '../../types/workspace';
 
 interface ChatMessage {
@@ -39,6 +51,7 @@ const VALID_TOOL_IDS: ReadonlySet<string> = new Set<ToolId>([
   'word-mail-merge',
   'word-quick-patch',
   'word-diff',
+  'word-math',
   'pdf-pro',
   'excel-power',
   'excel-reporting',
@@ -46,6 +59,7 @@ const VALID_TOOL_IDS: ReadonlySet<string> = new Set<ToolId>([
   'excel-formulas',
   'excel-template',
   'convert-universal',
+  'workflow-pipeline',
   'ocr-vietnamese',
   'qa-security',
   'presentation-studio',
@@ -57,6 +71,7 @@ const ACTION_TOOL_MAP: Record<string, ToolId> = {
   docx_polish: 'word-polish',
   word_merge_split: 'word-merge-split',
   mail_merge: 'word-mail-merge',
+  math: 'word-math',
   pdf_pro: 'pdf-pro',
   excel_power: 'excel-power',
   excel_tracker: 'excel-tracker',
@@ -64,6 +79,7 @@ const ACTION_TOOL_MAP: Record<string, ToolId> = {
   excel_template: 'excel-template',
   excel_reporting: 'excel-reporting',
   convert: 'convert-universal',
+  pipeline: 'workflow-pipeline',
   open_viewer: 'convert-universal',
   ocr: 'ocr-vietnamese',
   qa_audit: 'qa-security',
@@ -121,6 +137,8 @@ export function CopilotSidebar() {
   const [provider, setProvider] = useState<'local' | 'hybrid'>('local');
   const [ragFile, setRagFile] = useState<SelectedFileInfo | null>(null);
   const [indexing, setIndexing] = useState(false);
+  const [ragDocs, setRagDocs] = useState<RagDocumentItem[]>([]);
+  const [showVaultDocs, setShowVaultDocs] = useState(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
@@ -135,8 +153,12 @@ export function CopilotSidebar() {
 
   const loadStatus = useCallback(async () => {
     try {
-      const res = await getCopilotStatus();
+      const [res, docs] = await Promise.all([
+        getCopilotStatus(),
+        listRagDocuments().catch(() => [] as RagDocumentItem[]),
+      ]);
       setStatus(res);
+      setRagDocs(docs.length ? docs : res.rag?.recent_documents || []);
       if (res.copilot?.local_only_enforced !== false) {
         setProvider('local');
       }
@@ -162,6 +184,63 @@ export function CopilotSidebar() {
       toast.error('Lỗi lập chỉ mục RAG', err instanceof Error ? err.message : String(err));
     } finally {
       setIndexing(false);
+    }
+  };
+
+  const handleDeleteRagDoc = async (doc: RagDocumentItem) => {
+    try {
+      await deleteRagDocument(doc.doc_id);
+      toast.info('Đã xóa tài liệu khỏi kho RAG', doc.filename);
+      await loadStatus();
+    } catch (err) {
+      toast.error('Không xóa được tài liệu RAG', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClearVault = async () => {
+    try {
+      await clearRagDocuments();
+      toast.info('Đã dọn sạch toàn bộ chỉ mục RAG');
+      await loadStatus();
+    } catch (err) {
+      toast.error('Lỗi dọn sạch kho RAG', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleQuickFtsSearch = async () => {
+    const q = prompt.trim();
+    if (!q) return;
+    setSending(true);
+    setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: 'user', content: `[FTS5] ${q}` }]);
+    setPrompt('');
+    try {
+      const chunks = await searchRagChunks(q, 5);
+      const summary = chunks.length
+        ? chunks
+            .map(
+              (c, idx) =>
+                `${idx + 1}. ${c.filename}${c.section_title ? ` (${c.section_title})` : ''}:\n${c.snippet || c.content.slice(0, 240)}`
+            )
+            .join('\n\n')
+        : 'Không tìm thấy đoạn văn bản nào khớp với từ khóa trong kho RAG FTS5.';
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `s-${Date.now()}`,
+          role: 'assistant',
+          content: summary,
+          provider: 'FTS5 BM25 Search',
+          citations: chunks.map((c) => ({
+            doc_id: c.doc_id,
+            filename: c.filename,
+            section_title: c.section_title,
+          })),
+        },
+      ]);
+    } catch (err) {
+      toast.error('Lỗi tìm kiếm FTS5', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
     }
   };
 
@@ -236,8 +315,61 @@ export function CopilotSidebar() {
             <span>
               {status?.rag?.total_documents ?? 0} tài liệu · {status?.rag?.total_chunks ?? 0} đoạn
             </span>
+            <button
+              type="button"
+              onClick={() => setShowVaultDocs((v) => !v)}
+              className="inline-flex items-center gap-0.5 rounded border border-emerald-300 bg-white/80 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 hover:bg-white dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-200"
+              title="Quản lý tài liệu trong kho FTS5 RAG"
+            >
+              <span>Kho RAG</span>
+              {showVaultDocs ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+            </button>
           </div>
         </div>
+
+        {showVaultDocs ? (
+          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-2.5 text-xs dark:border-slate-800 dark:bg-slate-900/60">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                Tài liệu đã lập chỉ mục ({ragDocs.length})
+              </span>
+              {ragDocs.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={handleClearVault}
+                  className="text-[11px] font-medium text-red-600 hover:underline dark:text-red-400"
+                >
+                  Xóa hết
+                </button>
+              ) : null}
+            </div>
+            {ragDocs.length === 0 ? (
+              <p className="text-[11px] text-slate-500">Chưa có tài liệu nào trong kho FTS5.</p>
+            ) : (
+              <div className="max-h-36 space-y-1 overflow-y-auto">
+                {ragDocs.map((doc) => (
+                  <div
+                    key={doc.doc_id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-950"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-slate-800 dark:text-slate-100">{doc.filename}</div>
+                      <div className="text-[10px] text-slate-400">{doc.chunk_count ?? 0} đoạn FTS5</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteRagDoc(doc)}
+                      aria-label={`Xóa ${doc.filename}`}
+                      className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : null}
 
         {!localOnlyEnforced ? (
           <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
@@ -372,6 +504,15 @@ export function CopilotSidebar() {
               placeholder="Đặt câu hỏi về tài liệu đã nạp..."
               className="flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
+            <Button
+              variant="outline"
+              disabled={!prompt.trim() || sending}
+              icon={<Search className="h-3.5 w-3.5" />}
+              onClick={handleQuickFtsSearch}
+              title="Tìm trực tiếp trong kho FTS5 (BM25)"
+            >
+              FTS5
+            </Button>
             <Button
               variant="primary"
               loading={sending}

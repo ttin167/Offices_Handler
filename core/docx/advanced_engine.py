@@ -25,46 +25,74 @@ from docx.shared import Inches, Pt, RGBColor
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import qn, nsdecls
 
+from core.docx.design_system import apply_run_font, resolve_document_font, set_element_rfonts
+
 
 # ==========================================
 # 1. DYNAMIC PAGE NUMBERING INJECTION
 # ==========================================
 
-def inject_dynamic_page_numbers(doc: docx.Document, font_name: str = "Times New Roman", font_size_pt: float = 10.0) -> None:
-    """
-    Injects dynamic OpenXML page numbering field (<w:fldSimple w:instr="PAGE"/>)
-    into the footers of all sections in the document.
-    """
-    for section in doc.sections:
-        footer = section.footer
-        p = footer.paragraphs[0] if footer.paragraphs else footer.add_paragraph()
-        p.text = ""
-        p.alignment = docx.enum.text.WD_ALIGN_PARAGRAPH.RIGHT
-        
-        # Add dynamic PAGE field
-        fldSimple = OxmlElement('w:fldSimple')
-        fldSimple.set(qn('w:instr'), 'PAGE')
-        
-        r = OxmlElement('w:r')
-        rPr = OxmlElement('w:rPr')
-        
-        rFonts = OxmlElement('w:rFonts')
-        rFonts.set(qn('w:ascii'), font_name)
-        rFonts.set(qn('w:hAnsi'), font_name)
-        rFonts.set(qn('w:cs'), font_name)
-        rPr.append(rFonts)
-        
-        sz = OxmlElement('w:sz')
-        sz.set(qn('w:val'), str(int(font_size_pt * 2)))
+def _make_page_field(instr: str, font_name: str, font_size_pt: float) -> Any:
+    """Create `<w:fldSimple>` element with explicit 4-channel OpenXML `<w:rFonts>`."""
+    fldSimple = OxmlElement('w:fldSimple')
+    fldSimple.set(qn('w:instr'), instr)
+
+    r = OxmlElement('w:r')
+    rPr = OxmlElement('w:rPr')
+    set_element_rfonts(rPr, font_name)
+
+    half_pts = str(int(round(font_size_pt * 2)))
+    for sz_tag in ('w:sz', 'w:szCs'):
+        sz = OxmlElement(sz_tag)
+        sz.set(qn('w:val'), half_pts)
         rPr.append(sz)
-        
-        t = OxmlElement('w:t')
-        t.text = "1"
-        r.append(rPr)
-        r.append(t)
-        fldSimple.append(r)
-        
-        p._p.append(fldSimple)
+
+    t = OxmlElement('w:t')
+    t.text = "1"
+    r.append(rPr)
+    r.append(t)
+    fldSimple.append(r)
+    return fldSimple
+
+
+def inject_dynamic_page_numbers(
+    doc: docx.Document,
+    font_name: Optional[str] = None,
+    font_size_pt: float = 10.0,
+    position: str = "bottom_right",
+    show_total_pages: bool = False,
+) -> None:
+    """
+    Injects dynamic OpenXML page numbering fields (`PAGE`, optionally `NUMPAGES`)
+    into the appropriate header/footer target band of all sections in the document.
+    Inherits the document's active base font when `font_name` is omitted.
+    """
+    eff_font = font_name or resolve_document_font(doc, fallback="Times New Roman")
+    pos = (position or "bottom_right").strip().lower()
+    use_header = pos.startswith("top")
+    if "center" in pos:
+        align = docx.enum.text.WD_ALIGN_PARAGRAPH.CENTER
+    elif "left" in pos:
+        align = docx.enum.text.WD_ALIGN_PARAGRAPH.LEFT
+    else:
+        align = docx.enum.text.WD_ALIGN_PARAGRAPH.RIGHT
+
+    for section in doc.sections:
+        band = section.header if use_header else section.footer
+        p = band.paragraphs[0] if band.paragraphs else band.add_paragraph()
+        p.text = ""
+        p.alignment = align
+        p.paragraph_format.first_line_indent = Pt(0)
+
+        if show_total_pages:
+            r_pre = p.add_run("Trang ")
+            apply_run_font(r_pre, eff_font, font_size_pt)
+            p._p.append(_make_page_field('PAGE', eff_font, font_size_pt))
+            r_mid = p.add_run(" / ")
+            apply_run_font(r_mid, eff_font, font_size_pt)
+            p._p.append(_make_page_field('NUMPAGES', eff_font, font_size_pt))
+        else:
+            p._p.append(_make_page_field('PAGE', eff_font, font_size_pt))
 
 
 # ==========================================
@@ -72,28 +100,33 @@ def inject_dynamic_page_numbers(doc: docx.Document, font_name: str = "Times New 
 # ==========================================
 
 def normalize_caption_text(text: str) -> str:
-    """Standardizes Figure/Table caption format with En-dash ('–')."""
+    """Standardizes English & Vietnamese Figure/Table caption format with En-dash ('–')."""
     t = text.strip()
-    # Normalize Figure X.Y - Foo or Figure X.Y: Foo -> Figure X.Y – Foo
-    t = re.sub(r'^(Figure\s+\d+(\.\d+)*)\s*[:\-–—]\s*', r'\1 – ', t, flags=re.IGNORECASE)
-    t = re.sub(r'^(Table\s+\d+(\.\d+)*)\s*[:\-–—]\s*', r'\1 – ', t, flags=re.IGNORECASE)
+    t = re.sub(
+        r'^((?:Figure|Table|Hình|Bảng|Sơ đồ|Biểu đồ)\s+\d+(?:\.\d+)*)\s*[:\-–—]\s*',
+        r'\1 – ',
+        t,
+        flags=re.IGNORECASE,
+    )
     return t
+
 
 def format_figure_captions(
     doc: docx.Document,
-    font_name: str = "Times New Roman",
+    font_name: Optional[str] = None,
     font_size_pt: float = 10.5,
     space_before_pt: float = 4.0,
     space_after_pt: float = 12.0,
     color_rgb: Tuple[int, int, int] = (30, 41, 59)
 ) -> int:
     """
-    Finds and formats all figure and table captions across the document.
-    Ensures center alignment, correct typography, and controlled spacing.
+    Finds and formats all English/Vietnamese figure and table captions across the document.
+    Ensures center alignment, inherited document font, and controlled spacing.
     """
+    eff_font = font_name or resolve_document_font(doc, fallback="Times New Roman")
     count = 0
-    fig_pattern = re.compile(r'^(Figure|Table)\s+\d+(\.\d+)*', re.IGNORECASE)
-    
+    fig_pattern = re.compile(r'^(Figure|Table|Hình|Bảng|Sơ đồ|Biểu đồ)\s+\d+(\.\d+)*', re.IGNORECASE)
+
     for p in doc.paragraphs:
         t = p.text.strip()
         if fig_pattern.match(t):
@@ -102,20 +135,10 @@ def format_figure_captions(
             p.alignment = docx.enum.text.WD_ALIGN_PARAGRAPH.CENTER
             p.paragraph_format.space_before = Pt(space_before_pt)
             p.paragraph_format.space_after = Pt(space_after_pt)
+            p.paragraph_format.first_line_indent = Pt(0)
+            p.paragraph_format.keep_with_next = True
             for r in p.runs:
-                r.font.name = font_name
-                r.font.size = Pt(font_size_pt)
-                r.font.color.rgb = RGBColor(*color_rgb)
-                r.font.italic = False
-                # Ensure XML font elements
-                rPr = r._r.get_or_add_rPr()
-                rFonts = rPr.find(qn('w:rFonts'))
-                if rFonts is None:
-                    rFonts = OxmlElement('w:rFonts')
-                    rPr.append(rFonts)
-                rFonts.set(qn('w:ascii'), font_name)
-                rFonts.set(qn('w:hAnsi'), font_name)
-                rFonts.set(qn('w:cs'), font_name)
+                apply_run_font(r, eff_font, font_size_pt, italic=False, color_rgb=RGBColor(*color_rgb))
             count += 1
     return count
 
@@ -138,11 +161,12 @@ def set_tab_stop(paragraph: docx.text.paragraph.Paragraph, pos_twips: int = 1046
     tabs.append(tab)
     pPr.append(tabs)
 
+
 def rebuild_table_of_contents(
     doc: docx.Document,
     start_p_idx: int,
     toc_entries: List[Tuple[int, str, str]],  # [(level, title, page_str), ...]
-    font_name: str = "Times New Roman",
+    font_name: Optional[str] = None,
     font_size_pt: float = 11.0,
     tab_pos_twips: int = 10469
 ) -> None:
@@ -152,13 +176,14 @@ def rebuild_table_of_contents(
     Level 2: Indent 0.15in, Bold
     Level 3: Indent 0.31in, Regular
     """
+    eff_font = font_name or resolve_document_font(doc, fallback="Calibri")
     for idx, (level, title, page) in enumerate(toc_entries):
         p_idx = start_p_idx + idx
         if p_idx < len(doc.paragraphs):
             p = doc.paragraphs[p_idx]
         else:
             p = doc.add_paragraph()
-            
+
         p.text = ""
         if level == 1:
             indent = Inches(0.0)
@@ -169,27 +194,22 @@ def rebuild_table_of_contents(
         else:
             indent = Inches(0.31)
             is_bold = False
-            
+
         p.paragraph_format.left_indent = indent
+        p.paragraph_format.first_line_indent = Pt(0)
         p.paragraph_format.space_before = Pt(0.0)
         p.paragraph_format.space_after = Pt(5.0)
-        
+
         set_tab_stop(p, pos_twips=tab_pos_twips, align_val='right', leader_val='dot')
-        
+
         r_title = p.add_run(title)
-        r_title.font.name = font_name
-        r_title.font.size = Pt(font_size_pt)
-        r_title.font.bold = is_bold
-        
+        apply_run_font(r_title, eff_font, font_size_pt, bold=is_bold)
+
         r_tab = p.add_run('\t')
-        r_tab.font.name = font_name
-        r_tab.font.size = Pt(font_size_pt)
-        r_tab.font.bold = False
-        
+        apply_run_font(r_tab, eff_font, font_size_pt, bold=False)
+
         r_page = p.add_run(page)
-        r_page.font.name = font_name
-        r_page.font.size = Pt(font_size_pt)
-        r_page.font.bold = is_bold
+        apply_run_font(r_page, eff_font, font_size_pt, bold=is_bold)
 
 
 # ==========================================

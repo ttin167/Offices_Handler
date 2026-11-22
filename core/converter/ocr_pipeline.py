@@ -648,13 +648,31 @@ class VietnameseOcrPipeline:
             if out_ext == ".docx":
                 try:
                     from docx import Document
+                    from core.docx.design_system import (
+                        THEME_NGHIDINH30,
+                        apply_document_typography,
+                        apply_run_font,
+                    )
+                    from core.docx.post_processor import safe_save_docx
+
                     out_doc = Document()
-                    for block in full_text_blocks:
+                    th = THEME_NGHIDINH30
+                    apply_document_typography(out_doc, theme=th, configure_page=True, page_size="A4")
+                    for b_idx, block in enumerate(full_text_blocks):
+                        if b_idx > 0:
+                            out_doc.add_page_break()
                         for line in block.split("\n"):
                             line_s = line.strip()
-                            if line_s:
-                                out_doc.add_paragraph(line_s)
-                    out_doc.save(output_path)
+                            if not line_s:
+                                continue
+                            if re.match(r"^<!--\s*Page\s+\d+\s*-->$", line_s, re.IGNORECASE):
+                                continue
+                            if line_s == "---":
+                                continue
+                            p = out_doc.add_paragraph()
+                            r = p.add_run(line_s)
+                            apply_run_font(r, th.font_primary, th.body_size_pt)
+                    safe_save_docx(out_doc, output_path)
                 except Exception:
                     with open(output_path, "w", encoding="utf-8") as f:
                         f.write(combined_text)

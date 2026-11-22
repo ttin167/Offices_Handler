@@ -2,7 +2,7 @@
 
 > **Phiên bản**: 5.0.0 (Pure Office IT Studio — Excel Power Suite, Word NĐ30 & `vn_words`, PDF Pro 17 Tools, AST Offline Formula Engine, Vector Print & Universal FTS5 RAG Copilot)  
 > **Tiêu chuẩn**: Zero-Regression, 100% Backward Compatibility, Strict Layer Isolation, Clean-Room MIT Compliance  
-> **Test Suite**: 425+ Automated Tests (423 passed, 2 skipped; 0 failures) | **MCP Tools**: 44 Tools
+> **Test Suite**: 440 Pytest Tests (438+ Passed) + 4 Playwright E2E Browser Tests | **MCP Tools**: 44 Tools
 
 ---
 
@@ -19,8 +19,8 @@ Hệ thống được tổ chức theo mô hình phân tầng chặt chẽ (Clea
                                             ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │                              2. Interface & Protocol Layer                             │
-│   Web REST API (server/app.py :8000)      │ Model Context Protocol (44 Tools)          │
-│   SSE Task Manager (server/job_manager)   │ AI Unified CLI (cli/ai_tools + office+v46) │
+│   Web REST API (server/app.py & routes/)  │ Model Context Protocol (44 Tools)          │
+│   SSE Task Queue (server/job_queue.py)    │ AI Unified CLI (cli/ai_tools + office+v46) │
 └───────────────────────────────────────────┬────────────────────────────────────────────┘
                                             │
                                             ▼
@@ -55,7 +55,8 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
 - **Các phân hệ cốt lõi**:
   - `core/docx/`:
     - `design_system.py`: Centralized Enterprise Document Design System & Premium Styler:
-      - Đa Theme Palette (`modern_tech` [Slate/Indigo], `executive_classic` [Deep Navy/Burgundy], `nghidinh30` [Decree 30 Standard]).
+      - Đa Theme Palette (`modern_tech` [Calibri/Consolas, Slate/Indigo, A4], `executive_classic` [Deep Navy/Burgundy, Times New Roman], `nghidinh30` [Decree 30 Standard, Times New Roman]).
+      - Khóa phông OpenXML 4 kênh (`set_element_rfonts`, `apply_run_font`, `apply_document_typography`) đồng bộ `w:ascii`, `w:hAnsi`, `w:eastAsia`, `w:cs` trên `<w:docDefaults>`, `Styles` (`Normal`, `Heading 1..6`, `List Paragraph`) và Runs; loại bỏ `<w:rFonts w:*Theme>` và `themeColor`; tuân thủ thứ tự `<w:tcPr>` theo chuẩn ECMA-376 (`set_cell_properties_clean`).
       - Executive Cover Page Builder với thanh dải Bauhaus accent và bảng thông số metadata card.
       - Dynamic Table of Contents tự động (`<w:fldSimple w:instr="TOC ..."/>`, cập nhật qua F9).
       - Header & Footer đồng bộ 2 bên (tiêu đề tài liệu bên phải, phân loại bảo mật bên trái, `Trang {PAGE} / {NUMPAGES}` bên phải).
@@ -63,7 +64,7 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
       - Fenced Code Block Cards bo góc có nhãn ngôn ngữ và font Consolas.
       - Bảng biểu Modern Clean Studio (padding 6pt/8pt, viền mảnh `#E2E8F0`, tự động căn lề theo kiểu dữ liệu cột).
       - Token Formatters động (`{{KEY:VND}}`, `{{KEY:USD}}`, `{{KEY:VN_WORDS}}`, `{{KEY:WORDS_PLAIN}}`, `{{KEY:DATE}}`, `{{KEY:DATE_VN}}`, `{{KEY:UPPER}}`, `{{KEY:LOWER}}`, `{{KEY:TITLE}}`, `{{KEY:INT}}`, `{{KEY:NUM}}`) và bộ chuyển đổi đọc số tiền thành chữ tiếng Việt `number_to_vietnamese_words`.
-    - `reader.py` / `writer.py`: Đọc và ghi tài liệu Word OpenXML, duy trì `<w:cantSplit/>`, `<w:tblHeader/>`, `<w:vAlign w:val="center"/>`; hỗ trợ vá hình ảnh động `{{IMAGE:key}}` và ngắt dòng OpenXML `<w:br/>` an toàn trong `patch_docx_template`. Bảo vệ xung đột tệp Windows bằng `safe_save_docx`.
+    - `reader.py` / `writer.py`: Đọc và ghi tài liệu Word OpenXML trên chuẩn giấy A4 mặc định, duy trì `<w:cantSplit/>`, `<w:tblHeader/>`, `<w:vAlign w:val="center"/>` kèm giới hạn chiều cao lẫn chiều rộng ảnh (`ERR_DOCX_005`); hỗ trợ vá hình ảnh động `{{IMAGE:key}}`, ngắt dòng OpenXML `<w:br/>` an toàn trong `patch_docx_template`, và chèn đoạn/bảng giữ nguyên phông chữ & bố cục qua `insert_paragraph_at_anchor` / `insert_table_at_anchor`. Bảo vệ xung đột tệp Windows bằng `safe_save_docx`.
     - `toolkit.py`: Bộ tiện ích Word Mastery chuẩn hóa văn bản theo Nghị định 30/2020/NĐ-CP & Executive (`polish_docx_document` hỗ trợ tùy chọn `writing_style`, đánh số trang `Page X/Y` & giới hạn ảnh lề in `ERR_DOCX_005`), ghép nối nhiều tệp Word bảo toàn ảnh/bảng kèm đồng bộ `numbering.xml`/`styles.xml` và header/footer đa section (`merge_docx_files`), tách chương theo Heading ra gói ZIP kèm dọn tạm staging (`split_docx_by_heading`), và đóng dấu chéo VML Watermark + Header/Footer (`apply_docx_watermark_and_hf`).
     - `lists.py`: Động cơ đánh số tự động OpenXML (`numId` động, `startOverride=1`, bullet 3 cấp, checkbox `☐`/`☑`).
     - `math.py`: Kiến trúc toán học Dual-Mode (OpenXML Multi-Run & OMML `<m:oMath>`).
@@ -117,7 +118,7 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
 
 ### 2.2. `server/` — Tầng Giao Thức & Cung Cấp Dịch Vụ (Web API, MCP, SSE)
 
-- `app.py`: REST API Server nhẹ nhàng dựa trên `http.server`, phục vụ Web Studio cổng `8000`. Cung cấp endpoints cho conversion, history, mail merge, ocr, diff, math, static assets, trọn bộ 17 công cụ PDF Pro Endpoints, Atomic Office Endpoints, Formula Playbook Endpoints, trọn bộ Enterprise Printing Endpoints (`/api/print/printers`, `/api/print/status`, `/api/print/job`), và System Maintenance Endpoints (`/api/system/maintenance`, `/api/system/vitals`).
+- `app.py`: Lõi điều phối HTTP Server thuần thư viện chuẩn Python (`127.0.0.1:8000`), quản lý bảo mật Origin/Auth/Sandbox, upload/download, phục vụ Vite static bundle và phân phối các tác vụ nền SSE (`_dispatch_job_submission` hỗ trợ `convert`, `batch-convert`, `ocr-scan`, `mail-merge`, `pipeline-run`, `docx-to-pptx`, `pdf-to-pptx`, `render-diagram`).
 - `mcp_server.py`: Model Context Protocol Server (STDIO JSON-RPC 2.0) tương thích với Claude Desktop, Cursor, và Antigravity IDE. Đăng ký **44 tools** chuẩn:
   - Macro Tools (11): `env_doctor`, `doc_convert`, `doc_inspect`, `doc_insert_diagram`, `diagram_render`, `pptx_synthesize`, `docx_apply_preset`, `doc_mail_merge`, `doc_redline_diff`, `doc_ocr_scan`, `pdf_quick_tools`.
   - Atomic Office Tools (8): `xlsx_set_cell`, `xlsx_set_range`, `xlsx_insert_rows`, `xlsx_find_anchor`, `docx_inspect_placeholders`, `docx_replace_text`, `docx_insert_paragraph`, `docx_insert_table`.
@@ -130,10 +131,9 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
   - Enterprise Printing Tools (3): `doc_list_printers`, `doc_printer_status`, `doc_print_job`.
   - Universal RAG & Hybrid AI Copilot Tools (2): `universal_rag_search`, `copilot_assist`.
   - System Maintenance Tool (1): `system_maintenance`.
-- `job_manager.py`: Server-Sent Events (SSE) background task manager và job queue, cho phép theo dõi tiến trình OCR, mail merge, render và in ấn theo thời gian thực.
-- `job_queue.py`: Hàng đợi tác vụ bền bỉ trên SQLite (`PersistentJobQueue`) tuân thủ chốt chặn **G1 (`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`)**, cơ chế Retry Exponential Backoff và bộ quét phục hồi sau sự cố (`recover_stale_jobs`).
-- `routes/`: Hệ thống định tuyến phân tầng (`Router` Singleton) gồm `system_routes.py`, `print_routes.py`, `doc_routes.py`, `xlsx_routes.py`, `docx_routes.py`, và `copilot_routes.py`.
-- `db.py`: Zero-config SQLite database (`history.db`) lưu trữ lịch sử chuyển đổi và tải tệp.
+- `job_queue.py`: Hàng đợi tác vụ bền bỉ trên SQLite (`PersistentJobQueue`, mặc định dùng chung `.web_outputs/studio_history.db` của `server/db.py`) tuân thủ chốt chặn **G1 (`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`)**, cơ chế Retry Exponential Backoff, `shutdown()` tương thích và bộ quét phục hồi sau sự cố (`recover_stale_jobs`).
+- `routes/`: Hệ thống định tuyến phân tầng (`Router` Singleton hỗ trợ `GET`, `POST`, `DELETE`) gồm **10 modules**: `system_routes.py`, `print_routes.py`, `doc_routes.py`, `copilot_routes.py` (kèm quản trị tài liệu FTS5 `GET/DELETE /api/copilot/documents` & `/api/copilot/clear`), `xlsx_routes.py` (kèm Atomic `/api/xlsx/set-cell` & `/api/xlsx/insert-rows`), `docx_routes.py`, `convert_routes.py` (`/api/convert`, `/api/batch/convert`, `/api/ocr*`, `/api/pipeline/run`), `pdf_routes.py` (17 công cụ + PAdES + PDF/A + AcroForms), `visual_routes.py` (PPTX + Diagrams + `/api/diagrams/inject` + Math), và `qa_routes.py` (QA 13 Cổng + Security + Mail Merge + Excel Reporting + Playbook).
+- `db.py`: Zero-config SQLite database (`.web_outputs/studio_history.db`) lưu trữ thống nhất lịch sử xử lý tệp và bảng hàng đợi công việc.
 
 ### 2.3. `cli/` — Tầng Giao Diện Dòng Lệnh (CLI Layer)
 
@@ -162,12 +162,13 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
 
 ### 2.4. `ui/` & `src/` — Tầng Giao Diện Người Dùng (Desktop GUI & Web Studio)
 
-- `ui/`: Desktop GUI Tkinter độc lập (`main.py`) hỗ trợ `.xlsx`/`.xls`, tab `Enterprise`, các nút tác vụ nhanh Pure Office (Word NĐ30 Polish, Excel AST `<v>`, Quick Print có xác nhận) và Native WebView App Mode (`ui/webview_launcher.py`) chạy offline không cần trình duyệt.
-- `src/`: Web Studio trên nền **React 18 + TypeScript + Tailwind CSS v3 + `lucide-react` + Vite 6** (Light-First Enterprise Office + Dark Mode, thuần Local `127.0.0.1:8000`):
-  - `src/App.tsx`, `src/main.tsx`, `src/styles/index.css`: Root Shell (Collapsible Left Sidebar, HeaderBar kèm `Ctrl+K` Command Palette, Session File Tray, Inline Document Preview, AI Copilot Dock khóa Local RAG mặc định, và 1-Click Xóa vết phiên `/api/session/purge`).
+- `ui/`: Desktop GUI Tkinter độc lập (`main.py`) hỗ trợ `.xlsx`/`.xls`, Windows HiDPI awareness (`_enable_windows_dpi_awareness`), kéo-thả an toàn đường dẫn chứa khoảng trắng (`_parse_dropped_paths`), tab `Enterprise` bố cục lưới co giãn kèm chọn Preset Word / Excel Brief (Word/PDF/MD), Quick Print có xác nhận và Native WebView App Mode (`ui/webview_launcher.py`) chạy offline không cần trình duyệt.
+- `src/`: Web Studio trên nền **React 18 + TypeScript + Tailwind CSS v3 + `lucide-react` + Vite 6** (Light-First Enterprise Office + Dark Mode, thuần Local `127.0.0.1:8000` với font bản địa offline sạch):
+  - `src/App.tsx`, `src/main.tsx`, `src/styles/index.css`: Root Shell (Collapsible Left Sidebar, HeaderBar kèm `Ctrl+K` Command Palette, Session File Tray, Inline Document Preview tôn trọng font thực tế & lề A4/NĐ30, AI Copilot Dock khóa Local RAG mặc định, và 1-Click Xóa vết phiên `/api/session/purge`).
   - `src/context/`, `src/services/api.ts`, `src/types/`, `src/config/`: `ThemeContext`, `ToastContext`, `SessionFilesContext`, `WorkspaceContext`, typed API client & navigation/diagram registries.
-  - `src/components/`: UI primitives (`ui/`), layout (`SplitWorkspace`, `HeaderBar`, `LeftSidebar`, `SessionFileTray`, `CommandPalette`), `InlinePreviewPane` (PDF/DOCX/XLSX/Ảnh), và global modals (`CopilotSidebar`, `PrintStudioModal`, `HistoryDrawer`, `SystemDiagnosticsModal`, `QuickGuideModal`).
-  - `src/features/`: Các phân hệ Pure Office: `home/`, `word/` (5 công cụ), `pdf/` (PDF Pro 18 nghiệp vụ + Ký vẽ tay + Sắp xếp trang 120 DPI), `excel/` (Power Suite, Reporting, Tracker, 57 Công thức, Template & Print), `convert/` (Chuyển đổi đa chiều, OCR Tiếng Việt, QA 13 cổng & Deep CDR), và `visual/` (Slide 16:9 & Diagram Studio).
+  - `src/components/`: UI primitives (`ui/`), layout (`SplitWorkspace`, `HeaderBar`, `LeftSidebar`, `SessionFileTray`, `CommandPalette`), `InlinePreviewPane` (PDF, DOCX AST kèm ảnh nhúng `data_uri`, XLSX phân trang + ô gộp `merged_cells`, Markdown rich/raw toggle, HTML5 sandbox, PPTX slide thumbnails), và global modals (`CopilotSidebar` kèm quản lý kho FTS5 RAG & tìm kiếm tức thì, `PrintStudioModal` hỗ trợ A4/A3/Letter & Booklet Creep, `HistoryDrawer`, `SystemDiagnosticsModal`, `QuickGuideModal`).
+  - `src/features/`: Các phân hệ Pure Office: `home/`, `word/` (`WordPolishPage`, `WordMergeSplitWatermarkPage`, `MailMergePage` + SSE progress, `QuickPatchPage`, `WordDiffPage`, `MathStudioPage`), `pdf/` (PDF Pro 18 nghiệp vụ + Ký vẽ tay + Sắp xếp trang 120 DPI), `excel/` (Power Suite, Reporting, Tracker, 57 Công thức, `ExcelTemplatePage` kèm Sửa ô/Chèn dòng Atomic), `convert/` (`UniversalConverterPage` hỗ trợ PDF/DOCX/MD/HTML/PPTX/XLSX + Xử lý lô `.zip` + SSE, `WorkflowPipelinePage`, `OcrVietnamesePage` + SSE, `QaSecurityPage`), và `visual/` (`PresentationStudioPage`, `DiagramStudioPage` + `CanvasDiagramEditor` kéo-thả SVG tương tác + nạp tệp & chèn trực tiếp vào DOCX/PPTX).
+  - `e2e/` (`playwright.config.ts`): Bộ kiểm thử Playwright End-to-End chạy trên Microsoft Edge kết nối trực tiếp máy chủ API thực tế.
 
 ### 2.5. `tools/` — Tầng Tiện Ích QA & Giao Nộp (Diagnostics & Deliverables)
 

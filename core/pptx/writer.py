@@ -638,6 +638,17 @@ def _add_slide_header(
                 tag_match = re.match(r"^((?:PHẦN|CHƯƠNG|PART|CHAPTER)\s+\d+)", banner, flags=re.IGNORECASE)
                 banner = tag_match.group(1).upper() if tag_match else None
 
+    title_len = len((title or "").strip())
+    if title_len > 85:
+        title_pt = 21
+        extra_y = 0.22
+    elif title_len > 55:
+        title_pt = 24
+        extra_y = 0.12
+    else:
+        title_pt = 28
+        extra_y = 0.0
+
     if banner:
         if has_branding:
             # Banner positioned cleanly to the right of logo
@@ -653,15 +664,15 @@ def _add_slide_header(
                 font_name=theme.get("font_heading", "Tahoma")
             )
 
-            # Title positioned below banner with exact 28pt bold
-            tb_title = slide.shapes.add_textbox(Inches(0.8), Inches(0.89), Inches(11.85), Inches(0.65))
+            # Title positioned below banner with adaptive size for long headings
+            tb_title = slide.shapes.add_textbox(Inches(0.8), Inches(0.89), Inches(11.85), Inches(0.65 + extra_y))
             tf_t = tb_title.text_frame
             tf_t.word_wrap = True
             tf_t.margin_left = Inches(0)
             tf_t.margin_top = Inches(0)
             p_t = tf_t.paragraphs[0]
             set_paragraph_text_clean(
-                p_t, title, font_size_pt=28, is_bold=True,
+                p_t, title, font_size_pt=title_pt, is_bold=True,
                 color=theme.get("title_color", RGBColor(0, 0, 0)),
                 font_name=theme.get("font_heading", "Tahoma")
             )
@@ -673,8 +684,8 @@ def _add_slide_header(
                     color=theme.get("subtitle_color", RGBColor(0, 0, 0)),
                     font_name=theme.get("font_body", "Calibri")
                 )
-                return 1.85
-            return 1.66
+                return round(1.85 + extra_y, 2)
+            return round(1.66 + extra_y, 2)
         else:
             # Standard canvas 2-tier banner
             tb_banner = slide.shapes.add_textbox(Inches(0.8), Inches(0.2), Inches(11.733), Inches(0.55))
@@ -690,14 +701,14 @@ def _add_slide_header(
                 font_name=theme.get("font_heading", "Tahoma")
             )
 
-            tb_sub = slide.shapes.add_textbox(Inches(0.8), Inches(0.8), Inches(11.733), Inches(0.7))
+            tb_sub = slide.shapes.add_textbox(Inches(0.8), Inches(0.8), Inches(11.733), Inches(0.7 + extra_y))
             tf_s = tb_sub.text_frame
             tf_s.word_wrap = True
             tf_s.margin_left = Inches(0)
             tf_s.margin_top = Inches(0)
             p_s = tf_s.paragraphs[0]
             set_paragraph_text_clean(
-                p_s, title, font_size_pt=28, is_bold=True,
+                p_s, title, font_size_pt=title_pt, is_bold=True,
                 color=theme.get("title_color", RGBColor(0, 0, 0)),
                 font_name=theme.get("font_heading", "Tahoma")
             )
@@ -710,10 +721,10 @@ def _add_slide_header(
                     color=theme.get("subtitle_color", RGBColor(0, 0, 0)),
                     font_name=theme.get("font_body", "Calibri")
                 )
-                return 1.85
-            return 1.66
+                return round(1.85 + extra_y, 2)
+            return round(1.66 + extra_y, 2)
     else:
-        tx_box = slide.shapes.add_textbox(Inches(0.8), Inches(0.5), Inches(11.7), Inches(1.2))
+        tx_box = slide.shapes.add_textbox(Inches(0.8), Inches(0.5), Inches(11.7), Inches(1.2 + extra_y))
         tf = tx_box.text_frame
         tf.word_wrap = True
         tf.margin_left = Inches(0)
@@ -721,7 +732,7 @@ def _add_slide_header(
 
         p = tf.paragraphs[0]
         set_paragraph_text_clean(
-            p, title, font_size_pt=28, is_bold=True,
+            p, title, font_size_pt=title_pt, is_bold=True,
             color=theme.get("title_color", RGBColor(0, 0, 0)),
             font_name=theme.get("font_heading", "Tahoma")
         )
@@ -734,8 +745,8 @@ def _add_slide_header(
                 color=theme.get("subtitle_color", RGBColor(0, 0, 0)),
                 font_name=theme.get("font_body", "Calibri")
             )
-            return 1.9
-        return 1.7
+            return round(1.9 + extra_y, 2)
+        return round(1.7 + extra_y, 2)
 
 
 # ---------------------------------------------------------------------------
@@ -1188,7 +1199,7 @@ def _render_device_mockup(
         set_paragraph_text_clean(
             p_addr, url_text, font_size_pt=9.5, is_bold=False,
             color=RGBColor(148, 163, 184) if is_dark else RGBColor(100, 116, 139),
-            font_name="Calibri"
+            font_name=theme.get("font_body", "Calibri")
         )
 
         # Viewport for content image
@@ -1233,10 +1244,17 @@ def add_mockup_slide(
     resolved_path = _resolve_asset_path(image_path)
     if not os.path.isfile(resolved_path):
         err_box = slide.shapes.add_textbox(Inches(1.0), Inches(top_y + 0.5), Inches(11.3), Inches(3.0))
-        p = err_box.text_frame.paragraphs[0]
-        p.text = f"[Mockup Image Not Found: {image_path}]"
-        p.font.color.rgb = RGBColor(220, 38, 38)
-        p.font.bold = True
+        tf_err = err_box.text_frame
+        tf_err.word_wrap = True
+        p = tf_err.paragraphs[0]
+        set_paragraph_text_clean(
+            p,
+            f"[Mockup Image Not Found: {image_path}]",
+            font_size_pt=12.0,
+            is_bold=True,
+            color=RGBColor(220, 38, 38),
+            font_name=theme.get("font_body", "Calibri"),
+        )
         return slide
 
     box_left = 1.0
@@ -1331,10 +1349,17 @@ def add_split_mockup_slide(
     resolved_path = _resolve_asset_path(image_path)
     if not os.path.isfile(resolved_path):
         err_box = slide.shapes.add_textbox(Inches(panel_x), Inches(content_top + 0.5), Inches(panel_w), Inches(2.0))
-        p = err_box.text_frame.paragraphs[0]
-        p.text = f"[Mockup Not Found: {image_path}]"
-        p.font.color.rgb = RGBColor(220, 38, 38)
-        p.font.bold = True
+        tf_err = err_box.text_frame
+        tf_err.word_wrap = True
+        p = tf_err.paragraphs[0]
+        set_paragraph_text_clean(
+            p,
+            f"[Mockup Not Found: {image_path}]",
+            font_size_pt=12.0,
+            is_bold=True,
+            color=RGBColor(220, 38, 38),
+            font_name=theme.get("font_body", "Calibri"),
+        )
         return slide
 
     cap_h = 0.35 if caption else 0.0
@@ -1400,10 +1425,17 @@ def add_diagram_slide(
     resolved_path = _resolve_asset_path(image_path)
     if not os.path.isfile(resolved_path):
         err_box = slide.shapes.add_textbox(Inches(1.0), Inches(top_y + 0.5), Inches(11.3), Inches(3.0))
-        p = err_box.text_frame.paragraphs[0]
-        p.text = f"[Diagram Image Not Found: {image_path}]"
-        p.font.color.rgb = RGBColor(220, 38, 38)
-        p.font.bold = True
+        tf_err = err_box.text_frame
+        tf_err.word_wrap = True
+        p = tf_err.paragraphs[0]
+        set_paragraph_text_clean(
+            p,
+            f"[Diagram Image Not Found: {image_path}]",
+            font_size_pt=12.0,
+            is_bold=True,
+            color=RGBColor(220, 38, 38),
+            font_name=theme.get("font_body", "Calibri"),
+        )
         return slide
 
     # Bounding Box Limits (Inches)
@@ -1546,10 +1578,17 @@ def add_split_diagram_slide(
     resolved_path = _resolve_asset_path(image_path)
     if not os.path.isfile(resolved_path):
         err_box = slide.shapes.add_textbox(Inches(panel_x), Inches(content_top + 0.5), Inches(panel_w), Inches(2.0))
-        p = err_box.text_frame.paragraphs[0]
-        p.text = f"[Image Not Found: {os.path.basename(image_path)}]"
-        p.font.color.rgb = RGBColor(220, 38, 38)
-        p.font.bold = True
+        tf_err = err_box.text_frame
+        tf_err.word_wrap = True
+        p = tf_err.paragraphs[0]
+        set_paragraph_text_clean(
+            p,
+            f"[Image Not Found: {os.path.basename(image_path)}]",
+            font_size_pt=12.0,
+            is_bold=True,
+            color=RGBColor(220, 38, 38),
+            font_name=theme.get("font_body", "Calibri"),
+        )
         return slide
 
     cap_h = 0.38 if caption else 0.0

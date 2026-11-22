@@ -16,6 +16,7 @@ import { WordMergeSplitWatermarkPage } from './features/word/WordMergeSplitWater
 import { MailMergePage } from './features/word/MailMergePage';
 import { QuickPatchPage } from './features/word/QuickPatchPage';
 import { WordDiffPage } from './features/word/WordDiffPage';
+import { MathStudioPage } from './features/word/MathStudioPage';
 import { PdfProHubPage } from './features/pdf/PdfProHubPage';
 import { ExcelPowerSuitePage } from './features/excel/ExcelPowerSuitePage';
 import { ExcelReportingPage } from './features/excel/ExcelReportingPage';
@@ -23,6 +24,7 @@ import { WorkTrackerPage } from './features/excel/WorkTrackerPage';
 import { FormulaPlaybookPage } from './features/excel/FormulaPlaybookPage';
 import { ExcelTemplatePage } from './features/excel/ExcelTemplatePage';
 import { UniversalConverterPage } from './features/convert/UniversalConverterPage';
+import { WorkflowPipelinePage } from './features/convert/WorkflowPipelinePage';
 import { OcrVietnamesePage } from './features/convert/OcrVietnamesePage';
 import { QaSecurityPage } from './features/convert/QaSecurityPage';
 import { PresentationStudioPage } from './features/visual/PresentationStudioPage';
@@ -82,6 +84,8 @@ function renderActivePage(tool: ToolId): React.ReactNode {
       return <QuickPatchPage />;
     case 'word-diff':
       return <WordDiffPage />;
+    case 'word-math':
+      return <MathStudioPage />;
     case 'pdf-pro':
       return <PdfProHubPage />;
     case 'excel-power':
@@ -96,6 +100,8 @@ function renderActivePage(tool: ToolId): React.ReactNode {
       return <ExcelTemplatePage />;
     case 'convert-universal':
       return <UniversalConverterPage />;
+    case 'workflow-pipeline':
+      return <WorkflowPipelinePage />;
     case 'ocr-vietnamese':
       return <OcrVietnamesePage />;
     case 'qa-security':
