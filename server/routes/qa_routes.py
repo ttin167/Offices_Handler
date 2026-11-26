@@ -596,3 +596,36 @@ def handle_security_sanitize(handler: Any) -> None:
         send_json(handler, res)
     except Exception as exc:
         send_json(handler, {"success": False, "error": str(exc)}, status=500)
+
+
+@router.post("/api/security/clean-before-send")
+def handle_security_clean_before_send(handler: Any) -> None:
+    """1-click external delivery finalizer (DOCX revisions/comments, XLSX paste values, PDF flatten/PDF-A, PPTX notes)."""
+    from core.security.clean_before_send import clean_before_send
+
+    body = read_json_body(handler)
+    raw_src, src = resolve_body_file(body, ("file_path", "filepath", "input_path", "filename"))
+    if not src:
+        send_json(handler, {"success": False, "error": f"Target document not found: {raw_src}"}, status=400)
+        return
+
+    stem, ext = os.path.splitext(os.path.basename(src))
+    out_ext = ".docx" if ext.lower() == ".docm" else (".xlsx" if ext.lower() == ".xlsm" else (".pptx" if ext.lower() == ".pptm" else ext.lower()))
+    out_name = f"clean_send_{stem}{out_ext}"
+    out_path = os.path.join(get_output_dir(), out_name)
+    try:
+        res = clean_before_send(
+            src,
+            output_path=out_path,
+            redact_pii=bool(body.get("redact_pii", False)),
+            paste_excel_values=bool(body.get("paste_excel_values", False)),
+            strip_pptx_notes=bool(body.get("strip_pptx_notes", False)),
+            compress_pptx=bool(body.get("compress_pptx", False)),
+            convert_pdfa=bool(body.get("convert_pdfa", False)),
+        )
+        res["filename"] = out_name
+        res["sanitized_file"] = out_name
+        res["download_url"] = download_url_for(out_name)
+        send_json(handler, res)
+    except Exception as exc:
+        send_json(handler, {"success": False, "error": f"Lỗi Clean Before Send: {exc}"}, status=500)

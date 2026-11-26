@@ -65,7 +65,7 @@ except (ImportError, ValueError):
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "antigravity-doc-handler"
-SERVER_VERSION = "5.0.0"
+SERVER_VERSION = "5.2.0"
 
 TOOL_DEFINITIONS = [
     {
@@ -1324,6 +1324,243 @@ TOOL_DEFINITIONS = [
             },
             "required": ["action"]
         }
+    },
+    # --- v5.1.0 Deep Pure Office IT Mastery Tools (12 Tools -> 56 Total) ---
+    {
+        "name": "xlsx_unmerge_and_fill",
+        "description": "Unmerge all merged cells in an Excel workbook and fill top-left values & styles downward (ideal for ERP/accounting exports).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input_path": {"type": "string"},
+                "output_path": {"type": "string"},
+                "sheet_name": {"type": "string"},
+                "all_sheets": {"type": "boolean", "default": False}
+            },
+            "required": ["input_path"]
+        }
+    },
+    {
+        "name": "xlsx_unpivot",
+        "description": "Transform a wide cross-tab Excel sheet (e.g., Jan..Dec columns) into a tidy vertical table ready for Pivot/SUMIFS.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input_path": {"type": "string"},
+                "id_columns": {"type": "string", "description": "Comma-separated ID columns to keep"},
+                "value_columns": {"type": "string", "description": "Optional comma-separated columns to unpivot"},
+                "attribute_name": {"type": "string", "default": "ThuocTinh"},
+                "value_name": {"type": "string", "default": "GiaTri"},
+                "drop_empty": {"type": "boolean", "default": True},
+                "sheet_name": {"type": "string"},
+                "output_path": {"type": "string"}
+            },
+            "required": ["input_path", "id_columns"]
+        }
+    },
+    {
+        "name": "xlsx_reconcile_key",
+        "description": "Reconcile two Excel tables/workbooks by business key (Invoice, Employee ID, Tax ID) with optional amount variance tolerance.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "left_path": {"type": "string"},
+                "right_path": {"type": "string"},
+                "left_key": {"type": "string"},
+                "right_key": {"type": "string"},
+                "left_amount_col": {"type": "string"},
+                "right_amount_col": {"type": "string"},
+                "left_sheet": {"type": "string"},
+                "right_sheet": {"type": "string"},
+                "tolerance": {"type": "number", "default": 0.01},
+                "output_path": {"type": "string"}
+            },
+            "required": ["left_path", "right_path", "left_key"]
+        }
+    },
+    {
+        "name": "xlsx_vn_enrich_and_sheets",
+        "description": "Append Vietnamese amount-in-words (VNĐ) or diacritic-stripped/slug columns, OR merge all sheets / split each sheet into a ZIP.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["amount_to_vn_words", "strip_vietnamese_diacritics", "ascii_slug", "merge_all_sheets", "split_each_sheet"]
+                },
+                "input_path": {"type": "string"},
+                "source_column": {"type": "string"},
+                "target_column": {"type": "string"},
+                "currency": {"type": "string", "default": "đồng"},
+                "sheet_names": {"type": "string"},
+                "sheet_name": {"type": "string"},
+                "output_path": {"type": "string"}
+            },
+            "required": ["action", "input_path"]
+        }
+    },
+    {
+        "name": "xlsx_finalize_cleanup",
+        "description": "Finalize an Excel workbook: remove ghost blank rows/cols, convert formulas to values via offline AST, strip comments, and protect/unprotect sheets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input_path": {"type": "string"},
+                "output_path": {"type": "string"},
+                "remove_blank_rows": {"type": "boolean", "default": True},
+                "remove_blank_cols": {"type": "boolean", "default": True},
+                "paste_values": {"type": "boolean", "default": False},
+                "strip_comments": {"type": "boolean", "default": False},
+                "protect_password": {"type": "string"},
+                "unprotect": {"type": "boolean", "default": False},
+                "sheet_name": {"type": "string"},
+                "all_sheets": {"type": "boolean", "default": False}
+            },
+            "required": ["input_path"]
+        }
+    },
+    {
+        "name": "xlsx_tracker_manage",
+        "description": "Full CRUD management for Office Work Tracker (project_tracking.xlsx & task_tracking.xlsx): init, add, list, update, delete, sync_daily, inspect.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["init", "add", "list", "update", "delete", "sync_daily", "inspect"]},
+                "project_file": {"type": "string"},
+                "task_file": {"type": "string"},
+                "row": {"type": "integer"},
+                "module": {"type": "string"},
+                "code": {"type": "string"},
+                "new_code": {"type": "string"},
+                "name": {"type": "string"},
+                "change_type": {"type": "string"},
+                "rules": {"type": "string"},
+                "ui": {"type": "string"},
+                "status": {"type": "string"},
+                "notes": {"type": "string"},
+                "date_str": {"type": "string"},
+                "apply_to_task_tracking": {"type": "boolean", "default": False}
+            },
+            "required": ["action"]
+        }
+    },
+    {
+        "name": "docx_clean_revisions",
+        "description": "Finalize a Word (.docx) document by accepting all Track Changes (<w:ins>/<w:del>) and stripping all margin comments cleanly.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input_path": {"type": "string"},
+                "output_path": {"type": "string"},
+                "accept_track_changes": {"type": "boolean", "default": True},
+                "strip_comments": {"type": "boolean", "default": True}
+            },
+            "required": ["input_path"]
+        }
+    },
+    {
+        "name": "pdf_verify_signature",
+        "description": "Verify embedded PKCS#7 / PAdES cryptographic signature dictionary and SHA-256 ByteRange integrity of a PDF.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pdf_path": {"type": "string"}
+            },
+            "required": ["pdf_path"]
+        }
+    },
+    {
+        "name": "pdf_advanced_split_stamp",
+        "description": "Split PDF by size limit (MB) or by TOC Bookmarks into ZIP, OR stamp a dynamic Vietnamese business badge (ĐÃ THANH TOÁN, SAO Y BẢN CHÍNH, etc.).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["split_size", "split_bookmarks", "dynamic_stamp"]},
+                "pdf_path": {"type": "string"},
+                "output_path": {"type": "string"},
+                "max_mb": {"type": "number", "default": 2.0},
+                "level": {"type": "integer", "default": 1},
+                "preset": {"type": "string", "default": "DA_THANH_TOAN"},
+                "custom_text": {"type": "string"},
+                "subtitle": {"type": "string"},
+                "include_date": {"type": "boolean", "default": True},
+                "position": {"type": "string", "default": "top_right"},
+                "color": {"type": "string"},
+                "pages": {"type": "string", "default": "all"}
+            },
+            "required": ["action", "pdf_path", "output_path"]
+        }
+    },
+    {
+        "name": "pptx_template_patch",
+        "description": "Inspect {{KEY}} placeholders, patch a PowerPoint (.pptx) template, or run batch Mail Merge from Excel/CSV/JSON into a ZIP.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["inspect", "patch", "mail_merge"]},
+                "template_path": {"type": "string"},
+                "output_path": {"type": "string"},
+                "replacements": {"type": "object"},
+                "image_replacements": {"type": "object"},
+                "data_source": {"type": "string"},
+                "filename_pattern": {"type": "string", "default": "slide_{index}"}
+            },
+            "required": ["action", "template_path"]
+        }
+    },
+    {
+        "name": "pptx_toolkit",
+        "description": "Post-production PowerPoint operations: compress embedded images, merge decks, split slide ranges, or extract Speaker Notes to MD/DOCX.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["compress", "merge", "split", "extract_notes"]},
+                "input_path": {"type": "string"},
+                "input_paths": {"type": "array", "items": {"type": "string"}},
+                "output_path": {"type": "string"},
+                "max_dimension": {"type": "integer", "default": 1600},
+                "jpeg_quality": {"type": "integer", "default": 80},
+                "slide_ranges": {"type": "string"},
+                "target_format": {"type": "string", "enum": ["md", "docx"], "default": "md"}
+            },
+            "required": ["action"]
+        }
+    },
+    {
+        "name": "doc_clean_before_send",
+        "description": "1-Click Clean Before Send external-delivery finalizer for DOCX/XLSX/PDF/PPTX (accepts revisions, strips comments/metadata, Deep CDR, optional PII redact & paste values).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input_path": {"type": "string"},
+                "output_path": {"type": "string"},
+                "redact_pii": {"type": "boolean", "default": False},
+                "paste_excel_values": {"type": "boolean", "default": False},
+                "strip_pptx_notes": {"type": "boolean", "default": False},
+                "compress_pptx": {"type": "boolean", "default": False},
+                "convert_pdfa": {"type": "boolean", "default": False}
+            },
+            "required": ["input_path"]
+        }
+    },
+    {
+        "name": "doc_image_enhance",
+        "description": "Flatten 4-corner perspective, remove JPEG noise, optically deblur (Richardson-Lucy, zero uncanny face-pasting), and upscale photographed documents or photos to 300 DPI.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input_path": {"type": "string", "description": "Path to source image (.png, .jpg, .webp, .tiff) or .pdf"},
+                "output_path": {"type": "string", "description": "Optional output file path"},
+                "mode": {"type": "string", "enum": ["natural", "document", "cloud_hybrid"], "default": "natural"},
+                "scale": {"type": "integer", "enum": [1, 2, 4], "default": 2},
+                "auto_crop_perspective": {"type": "boolean", "default": True},
+                "deblur_strength": {"type": "number", "default": 0.55},
+                "add_film_grain": {"type": "boolean", "default": True},
+                "filter_red_stamp": {"type": "boolean", "default": False},
+                "output_format": {"type": "string", "enum": ["png", "jpg"], "default": "png"}
+            },
+            "required": ["input_path"]
+        }
     }
 ]
 
@@ -2389,6 +2626,253 @@ def execute_doc_writing_style(args: Dict[str, Any]) -> Dict[str, Any]:
     raise ValueError(f"Unsupported writing style action: '{action}'")
 
 
+# ---------------------------------------------------------------------------
+# v5.1.0 Deep Pure Office IT Mastery MCP Handlers
+# ---------------------------------------------------------------------------
+
+def execute_xlsx_unmerge_and_fill(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.xlsx.office_ops import unmerge_and_fill_down
+
+    return unmerge_and_fill_down(
+        input_path=args["input_path"],
+        output_path=args.get("output_path"),
+        sheet_name=args.get("sheet_name"),
+        all_sheets=bool(args.get("all_sheets", False)),
+    )
+
+
+def execute_xlsx_unpivot(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.xlsx.office_ops import unpivot_worksheet
+
+    return unpivot_worksheet(
+        input_path=args["input_path"],
+        id_columns=args["id_columns"],
+        value_columns=args.get("value_columns"),
+        attribute_name=str(args.get("attribute_name", "ThuocTinh")),
+        value_name=str(args.get("value_name", "GiaTri")),
+        drop_empty=bool(args.get("drop_empty", True)),
+        output_path=args.get("output_path"),
+        sheet_name=args.get("sheet_name"),
+    )
+
+
+def execute_xlsx_reconcile_key(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.xlsx.office_ops import reconcile_workbooks_by_key
+
+    return reconcile_workbooks_by_key(
+        left_path=args["left_path"],
+        right_path=args["right_path"],
+        left_key=args["left_key"],
+        right_key=args.get("right_key"),
+        left_amount_col=args.get("left_amount_col"),
+        right_amount_col=args.get("right_amount_col"),
+        left_sheet=args.get("left_sheet"),
+        right_sheet=args.get("right_sheet"),
+        tolerance=float(args.get("tolerance", 0.01)),
+        output_path=args.get("output_path"),
+    )
+
+
+def execute_xlsx_vn_enrich_and_sheets(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.xlsx.office_ops import enrich_vietnamese_columns, merge_or_split_sheets
+
+    act = str(args["action"]).strip().lower()
+    if act in ("merge_all_sheets", "split_each_sheet"):
+        return merge_or_split_sheets(
+            input_path=args["input_path"],
+            mode=act,
+            sheet_names=args.get("sheet_names"),
+            output_path=args.get("output_path"),
+        )
+    if not args.get("source_column"):
+        raise ValueError("'source_column' is required for Vietnamese column enrichment.")
+    return enrich_vietnamese_columns(
+        input_path=args["input_path"],
+        mode=act,
+        source_column=args["source_column"],
+        target_column=args.get("target_column"),
+        currency=str(args.get("currency", "đồng")),
+        output_path=args.get("output_path"),
+        sheet_name=args.get("sheet_name"),
+    )
+
+
+def execute_xlsx_finalize_cleanup(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.xlsx.office_ops import cleanup_and_finalize_workbook
+
+    return cleanup_and_finalize_workbook(
+        input_path=args["input_path"],
+        remove_blank_rows=bool(args.get("remove_blank_rows", True)),
+        remove_blank_cols=bool(args.get("remove_blank_cols", True)),
+        paste_values=bool(args.get("paste_values", False)),
+        strip_comments=bool(args.get("strip_comments", False)),
+        protect_password=args.get("protect_password"),
+        unprotect=bool(args.get("unprotect", False)),
+        output_path=args.get("output_path"),
+        sheet_name=args.get("sheet_name"),
+        all_sheets=bool(args.get("all_sheets", False)),
+    )
+
+
+def execute_xlsx_tracker_manage(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.xlsx.tracker import OfficeWorkTracker
+
+    tracker = OfficeWorkTracker(
+        project_file=args.get("project_file") or "project_tracking.xlsx",
+        task_file=args.get("task_file") or "task_tracking.xlsx",
+    )
+    act = str(args["action"]).strip().lower()
+    if act == "init":
+        return tracker.init_project_tracking(force=bool(args.get("force", False)))
+    if act == "add":
+        return tracker.add_entry(
+            module=str(args.get("module", "")),
+            code=str(args.get("code", "")),
+            name=str(args.get("name", "")),
+            change_type=str(args.get("change_type", "Tạo mới")),
+            rules=str(args.get("rules", "")),
+            ui=str(args.get("ui", "")),
+            status=str(args.get("status", "Đang soạn thảo")),
+            notes=str(args.get("notes", "")),
+            date_str=args.get("date_str"),
+        )
+    if act == "update":
+        return tracker.update_entry(
+            row=args.get("row"),
+            code=args.get("code"),
+            module=args.get("module"),
+            new_code=args.get("new_code"),
+            name=args.get("name"),
+            change_type=args.get("change_type"),
+            rules=args.get("rules"),
+            ui=args.get("ui"),
+            status=args.get("status"),
+            notes=args.get("notes"),
+            date_str=args.get("date_str"),
+        )
+    if act == "delete":
+        return tracker.delete_entry(row=args.get("row"), code=args.get("code"))
+    if act == "sync_daily":
+        return tracker.sync_daily_report(
+            date_str=args.get("date_str"),
+            apply_to_task_tracking=bool(args.get("apply_to_task_tracking", False)),
+        )
+    if act == "inspect":
+        return tracker.inspect_workbooks()
+    return {"ok": True, "entries": tracker.list_entries(date_filter=args.get("date_str"), module_filter=args.get("module"), status_filter=args.get("status"))}
+
+
+def execute_docx_clean_revisions(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.docx.toolkit import accept_revisions_and_clean_comments
+
+    return accept_revisions_and_clean_comments(
+        input_path=args["input_path"],
+        output_path=args.get("output_path"),
+        accept_track_changes=bool(args.get("accept_track_changes", True)),
+        strip_comments=bool(args.get("strip_comments", True)),
+    )
+
+
+def execute_pdf_verify_signature(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.converter.pdf_toolkit import verify_pdf_crypto_signature
+
+    return verify_pdf_crypto_signature(args["pdf_path"])
+
+
+def execute_pdf_advanced_split_stamp(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.converter.pdf_toolkit import (
+        split_pdf_by_bookmarks,
+        split_pdf_by_size,
+        stamp_business_badge_pdf,
+    )
+
+    act = str(args["action"]).strip().lower()
+    if act == "split_size":
+        return split_pdf_by_size(args["pdf_path"], max_mb=float(args.get("max_mb", 2.0)), output_zip=args["output_path"])
+    if act == "split_bookmarks":
+        return split_pdf_by_bookmarks(args["pdf_path"], output_zip=args["output_path"], level=int(args.get("level", 1)))
+    return stamp_business_badge_pdf(
+        args["pdf_path"],
+        args["output_path"],
+        preset=str(args.get("preset", "DA_THANH_TOAN")),
+        custom_text=args.get("custom_text"),
+        subtitle=args.get("subtitle"),
+        include_date=bool(args.get("include_date", True)),
+        position=str(args.get("position", "top_right")),
+        color=args.get("color"),
+        pages=args.get("pages", "all"),
+    )
+
+
+def execute_pptx_template_patch(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.pptx.toolkit import batch_mail_merge_pptx, inspect_pptx_tokens, patch_pptx_template
+
+    act = str(args["action"]).strip().lower()
+    tpl = args["template_path"]
+    if act == "inspect":
+        return inspect_pptx_tokens(tpl)
+    if act == "mail_merge":
+        out_zip = args.get("output_path") or (os.path.splitext(tpl)[0] + "_merged.zip")
+        return batch_mail_merge_pptx(tpl, args["data_source"], out_zip, filename_pattern=str(args.get("filename_pattern", "slide_{index}")))
+    out_p = args.get("output_path") or (os.path.splitext(tpl)[0] + "_patched.pptx")
+    return patch_pptx_template(tpl, out_p, replacements=args.get("replacements") or {}, image_replacements=args.get("image_replacements"))
+
+
+def execute_pptx_toolkit(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.pptx.toolkit import (
+        compress_pptx_images,
+        extract_pptx_notes_and_text,
+        merge_pptx_files,
+        split_pptx_slides,
+    )
+
+    act = str(args["action"]).strip().lower()
+    if act == "compress":
+        return compress_pptx_images(
+            args["input_path"],
+            output_path=args.get("output_path"),
+            max_dimension=int(args.get("max_dimension", 1600)),
+            jpeg_quality=int(args.get("jpeg_quality", 80)),
+        )
+    if act == "merge":
+        return merge_pptx_files(args["input_paths"], args["output_path"])
+    if act == "split":
+        return split_pptx_slides(args["input_path"], args["slide_ranges"], args["output_path"])
+    fmt = str(args.get("target_format", "md")).lower()
+    out_p = args.get("output_path") or (os.path.splitext(args["input_path"])[0] + (".docx" if fmt == "docx" else ".md"))
+    return extract_pptx_notes_and_text(args["input_path"], out_p, target_format=fmt)
+
+
+def execute_doc_clean_before_send(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.security.clean_before_send import clean_before_send
+
+    return clean_before_send(
+        input_path=args["input_path"],
+        output_path=args.get("output_path"),
+        redact_pii=bool(args.get("redact_pii", False)),
+        paste_excel_values=bool(args.get("paste_excel_values", False)),
+        strip_pptx_notes=bool(args.get("strip_pptx_notes", False)),
+        compress_pptx=bool(args.get("compress_pptx", False)),
+        convert_pdfa=bool(args.get("convert_pdfa", False)),
+    )
+
+
+def execute_doc_image_enhance(args: Dict[str, Any]) -> Dict[str, Any]:
+    from core.converter.image_enhancer import enhance_document_or_photo
+
+    return enhance_document_or_photo(
+        input_path=args["input_path"],
+        output_path=args.get("output_path"),
+        mode=str(args.get("mode", "natural")),
+        scale=int(args.get("scale", 2)),
+        auto_crop_perspective=bool(args.get("auto_crop_perspective", True)),
+        deblur_strength=float(args.get("deblur_strength", 0.55)),
+        add_film_grain=bool(args.get("add_film_grain", True)),
+        filter_red_stamp=bool(args.get("filter_red_stamp", False)),
+        output_format=str(args.get("output_format", "png")),
+    )
+
+
 TOOL_DISPATCHER = {
     "doc_convert": execute_doc_convert,
     "doc_inspect": execute_doc_inspect,
@@ -2440,6 +2924,20 @@ TOOL_DISPATCHER = {
     "docx_split": execute_docx_split,
     "docx_watermark_hf": execute_docx_watermark_hf,
     "doc_writing_style": execute_doc_writing_style,
+    # v5.1 Deep Pure Office IT Mastery Tools
+    "xlsx_unmerge_and_fill": execute_xlsx_unmerge_and_fill,
+    "xlsx_unpivot": execute_xlsx_unpivot,
+    "xlsx_reconcile_key": execute_xlsx_reconcile_key,
+    "xlsx_vn_enrich_and_sheets": execute_xlsx_vn_enrich_and_sheets,
+    "xlsx_finalize_cleanup": execute_xlsx_finalize_cleanup,
+    "xlsx_tracker_manage": execute_xlsx_tracker_manage,
+    "docx_clean_revisions": execute_docx_clean_revisions,
+    "pdf_verify_signature": execute_pdf_verify_signature,
+    "pdf_advanced_split_stamp": execute_pdf_advanced_split_stamp,
+    "pptx_template_patch": execute_pptx_template_patch,
+    "pptx_toolkit": execute_pptx_toolkit,
+    "doc_clean_before_send": execute_doc_clean_before_send,
+    "doc_image_enhance": execute_doc_image_enhance,
 }
 
 

@@ -33,7 +33,7 @@ export function OcrVietnamesePage() {
 
   const [scanFile, setScanFile] = useState<SelectedFileInfo | null>(null);
   const [lang, setLang] = useState('vie+eng');
-  const [outFormat, setOutFormat] = useState<'docx' | 'md'>('docx');
+  const [outFormat, setOutFormat] = useState<'docx' | 'md' | 'pdf'>('docx');
   const [filterRedStamp, setFilterRedStamp] = useState(true);
   const [deskew, setDeskew] = useState(true);
 
@@ -132,10 +132,11 @@ export function OcrVietnamesePage() {
           <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">Định dạng xuất</label>
           <select
             value={outFormat}
-            onChange={(e) => setOutFormat(e.target.value as 'docx' | 'md')}
+            onChange={(e) => setOutFormat(e.target.value as 'docx' | 'md' | 'pdf')}
             className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
           >
             <option value="docx">Word có thể chỉnh sửa (.docx)</option>
+            <option value="pdf">PDF 2 lớp tìm kiếm &amp; bôi đen chữ (.pdf)</option>
             <option value="md">Markdown thuần (.md)</option>
           </select>
         </div>

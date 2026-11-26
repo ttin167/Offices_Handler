@@ -8,3 +8,4 @@ export * from './CollapsibleSection';
 export * from './EmptyState';
 export * from './FileDropZone';
 export * from './ResultPreviewCard';
+export * from './ExcelColumnPicker';

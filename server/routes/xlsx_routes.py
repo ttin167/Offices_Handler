@@ -40,6 +40,102 @@ def _resolve_required_input(body: dict, keys: tuple[str, ...] = ("file_path", "f
     return None
 
 
+@router.post("/api/xlsx/inspect-schema")
+def handle_xlsx_inspect_schema(handler: Any) -> None:
+    """Fast read-only inspection returning sheet names and detected column headers per sheet."""
+    try:
+        import csv
+        import os
+        import openpyxl
+
+        body = read_json_body(handler)
+        src = _resolve_required_input(body)
+        if not src:
+            send_error(handler, "Thiếu hoặc không tìm thấy tệp bảng tính hợp lệ.", status=400)
+            return
+
+        ext = os.path.splitext(src)[1].lower()
+        if ext == ".csv":
+            headers: List[str] = []
+            row_cnt = 0
+            with open(src, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+                reader = csv.reader(f)
+                for idx, row in enumerate(reader):
+                    if idx == 0:
+                        headers = [str(c).strip() for c in row if str(c).strip()]
+                    else:
+                        row_cnt += 1
+            send_json(
+                handler,
+                {
+                    "success": True,
+                    "filename": os.path.basename(src),
+                    "sheets": ["CSV"],
+                    "active_sheet": "CSV",
+                    "columns_by_sheet": {"CSV": headers},
+                    "row_counts": {"CSV": row_cnt},
+                },
+            )
+            return
+
+        # Support legacy .xls by upgrading via UniversalPdfRenderer / reader if needed
+        target_xlsx = src
+        if ext == ".xls":
+            try:
+                from core.converter.pdf_renderer import convert_xls_to_xlsx
+                import tempfile
+                tmp_xlsx = os.path.join(tempfile.gettempdir(), f"inspect_{os.path.basename(src)}x")
+                target_xlsx = convert_xls_to_xlsx(src, tmp_xlsx)
+            except Exception:
+                pass
+
+        wb = openpyxl.load_workbook(target_xlsx, read_only=True, data_only=True)
+        try:
+            sheets = list(wb.sheetnames)
+            columns_by_sheet: dict[str, List[str]] = {}
+            row_counts: dict[str, int] = {}
+
+            for sname in sheets:
+                ws = wb[sname]
+                detected_cols: List[str] = []
+                fallback_cols: List[str] = []
+                for row in ws.iter_rows(min_row=1, max_row=15, values_only=True):
+                    if not row:
+                        continue
+                    cleaned = [str(c).strip() for c in row if c is not None and str(c).strip() != ""]
+                    if len(cleaned) >= 2:
+                        seen: set[str] = set()
+                        for c in cleaned:
+                            if c not in seen:
+                                seen.add(c)
+                                detected_cols.append(c)
+                        break
+                    if len(cleaned) == 1 and not fallback_cols:
+                        fallback_cols = cleaned
+
+                columns_by_sheet[sname] = detected_cols or fallback_cols
+                try:
+                    row_counts[sname] = int(ws.max_row or 0)
+                except Exception:
+                    row_counts[sname] = 0
+
+            send_json(
+                handler,
+                {
+                    "success": True,
+                    "filename": os.path.basename(src),
+                    "sheets": sheets,
+                    "active_sheet": sheets[0] if sheets else "",
+                    "columns_by_sheet": columns_by_sheet,
+                    "row_counts": row_counts,
+                },
+            )
+        finally:
+            wb.close()
+    except Exception as exc:
+        send_error(handler, f"Lỗi đọc cấu trúc cột Excel: {exc}", status=500)
+
+
 @router.post("/api/xlsx/power-clean")
 def handle_xlsx_power_clean(handler: Any) -> None:
     """Standardize spaces, VN dates, phone/CCCD '@' text formats, and remove duplicates."""
@@ -473,4 +569,284 @@ def handle_xlsx_insert_rows(handler: Any) -> None:
         })
     except Exception as exc:
         send_error(handler, f"Lỗi chèn dòng Excel: {exc}", status=500)
+
+
+@router.post("/api/xlsx/unmerge-fill")
+def handle_xlsx_unmerge_fill(handler: Any) -> None:
+    """Unmerge all merged cells and propagate top-left value + styles across each range."""
+    try:
+        from core.xlsx.office_ops import unmerge_and_fill_down
+
+        body = read_json_body(handler)
+        src = _resolve_required_input(body)
+        if not src:
+            send_error(handler, "Thiếu hoặc không tìm thấy tệp Excel nguồn hợp lệ.", status=400)
+            return
+
+        out_name, out_path = build_output_filepath(src, "unmerged", ext=".xlsx")
+        res = unmerge_and_fill_down(
+            input_path=src,
+            output_path=out_path,
+            sheet_name=body.get("sheet_name") or None,
+            all_sheets=bool(body.get("all_sheets", False)),
+        )
+        send_json(
+            handler,
+            {
+                "success": True,
+                "filename": out_name,
+                "download_url": download_url_for(out_name),
+                **res,
+            },
+        )
+    except Exception as exc:
+        send_error(handler, f"Lỗi tách ô gộp (Unmerge & Fill Down): {exc}", status=500)
+
+
+@router.post("/api/xlsx/unpivot")
+def handle_xlsx_unpivot(handler: Any) -> None:
+    """Unpivot wide cross-tab worksheet columns into a vertical analysis table."""
+    try:
+        from core.xlsx.office_ops import unpivot_worksheet
+
+        body = read_json_body(handler)
+        src = _resolve_required_input(body)
+        if not src:
+            send_error(handler, "Thiếu hoặc không tìm thấy tệp Excel nguồn hợp lệ.", status=400)
+            return
+
+        id_columns = body.get("id_columns") or body.get("id_cols")
+        if not id_columns:
+            send_error(handler, "Thiếu danh sách cột định danh giữ nguyên ('id_columns').", status=400)
+            return
+
+        out_name, out_path = build_output_filepath(src, "unpivoted", ext=".xlsx")
+        res = unpivot_worksheet(
+            input_path=src,
+            id_columns=id_columns,
+            value_columns=body.get("value_columns") or body.get("value_cols") or None,
+            attribute_name=str(body.get("attribute_name", "ThuocTinh")),
+            value_name=str(body.get("value_name", "GiaTri")),
+            drop_empty=bool(body.get("drop_empty", True)),
+            output_path=out_path,
+            sheet_name=body.get("sheet_name") or None,
+            target_sheet_name=str(body.get("target_sheet_name", "Unpivoted_Data")),
+        )
+        send_json(
+            handler,
+            {
+                "success": True,
+                "filename": out_name,
+                "download_url": download_url_for(out_name),
+                **res,
+            },
+        )
+    except Exception as exc:
+        send_error(handler, f"Lỗi xoay bảng dọc (Unpivot): {exc}", status=500)
+
+
+@router.post("/api/xlsx/reconcile")
+def handle_xlsx_reconcile(handler: Any) -> None:
+    """Reconcile two Excel tables/workbooks by key and optional amount variance."""
+    try:
+        from core.xlsx.office_ops import reconcile_workbooks_by_key
+
+        body = read_json_body(handler)
+        left_raw = body.get("left_path") or body.get("file_path") or body.get("file_a")
+        right_raw = body.get("right_path") or body.get("file_b") or left_raw
+        left_path = resolve_workspace_file(str(left_raw)) if left_raw else None
+        right_path = resolve_workspace_file(str(right_raw)) if right_raw else None
+        if not left_path or not right_path:
+            send_error(handler, "Cần chọn đủ 2 tệp Excel (hoặc 1 tệp với 2 sheet khác nhau) để đối soát.", status=400)
+            return
+
+        left_key = str(body.get("left_key") or body.get("key") or "").strip()
+        if not left_key:
+            send_error(handler, "Thiếu tên cột khóa đối soát ('left_key').", status=400)
+            return
+
+        out_name, out_path = build_output_filepath(left_path, "reconciled", ext=".xlsx")
+        res = reconcile_workbooks_by_key(
+            left_path=left_path,
+            right_path=right_path,
+            left_key=left_key,
+            right_key=body.get("right_key") or None,
+            left_amount_col=body.get("left_amount_col") or None,
+            right_amount_col=body.get("right_amount_col") or None,
+            left_sheet=body.get("left_sheet") or None,
+            right_sheet=body.get("right_sheet") or None,
+            tolerance=float(body.get("tolerance", 0.01)),
+            output_path=out_path,
+        )
+        send_json(
+            handler,
+            {
+                "success": True,
+                "filename": out_name,
+                "download_url": download_url_for(out_name),
+                **res,
+            },
+        )
+    except Exception as exc:
+        send_error(handler, f"Lỗi đối soát 2 bảng theo khóa: {exc}", status=500)
+
+
+@router.post("/api/xlsx/vn-enrich")
+def handle_xlsx_vn_enrich(handler: Any) -> None:
+    """Append Vietnamese amount-in-words (VNĐ) or diacritic-stripped/slug column."""
+    try:
+        from core.xlsx.office_ops import enrich_vietnamese_columns
+
+        body = read_json_body(handler)
+        src = _resolve_required_input(body)
+        if not src:
+            send_error(handler, "Thiếu hoặc không tìm thấy tệp Excel nguồn hợp lệ.", status=400)
+            return
+
+        source_col = str(body.get("source_column") or body.get("column") or "").strip()
+        if not source_col:
+            send_error(handler, "Thiếu cột nguồn ('source_column').", status=400)
+            return
+
+        mode = str(body.get("mode", "amount_to_vn_words")).strip()
+        out_name, out_path = build_output_filepath(src, f"vn_{mode}", ext=".xlsx")
+        res = enrich_vietnamese_columns(
+            input_path=src,
+            mode=mode,
+            source_column=source_col,
+            target_column=body.get("target_column") or None,
+            currency=str(body.get("currency", "đồng")),
+            output_path=out_path,
+            sheet_name=body.get("sheet_name") or None,
+        )
+        send_json(
+            handler,
+            {
+                "success": True,
+                "filename": out_name,
+                "download_url": download_url_for(out_name),
+                **res,
+            },
+        )
+    except Exception as exc:
+        send_error(handler, f"Lỗi bổ sung cột tiếng Việt Excel: {exc}", status=500)
+
+
+@router.post("/api/xlsx/sheet-ops")
+def handle_xlsx_sheet_ops(handler: Any) -> None:
+    """Merge multiple sheets in one workbook or split each sheet to an individual XLSX in ZIP."""
+    try:
+        from core.xlsx.office_ops import merge_or_split_sheets
+
+        body = read_json_body(handler)
+        src = _resolve_required_input(body)
+        if not src:
+            send_error(handler, "Thiếu hoặc không tìm thấy tệp Excel nguồn hợp lệ.", status=400)
+            return
+
+        mode = str(body.get("mode", "merge_all_sheets")).strip().lower()
+        ext = ".zip" if mode == "split_each_sheet" else ".xlsx"
+        suffix = "sheets_split" if mode == "split_each_sheet" else "sheets_merged"
+        out_name, out_path = build_output_filepath(src, suffix, ext=ext)
+
+        res = merge_or_split_sheets(
+            input_path=src,
+            mode=mode,
+            sheet_names=body.get("sheet_names") or None,
+            output_path=out_path,
+            target_sheet_name=str(body.get("target_sheet_name", "Consolidated_All")),
+        )
+        send_json(
+            handler,
+            {
+                "success": True,
+                "filename": out_name,
+                "download_url": download_url_for(out_name),
+                **res,
+            },
+        )
+    except Exception as exc:
+        send_error(handler, f"Lỗi gộp/tách sheet Excel: {exc}", status=500)
+
+
+@router.post("/api/xlsx/finalize")
+def handle_xlsx_finalize(handler: Any) -> None:
+    """Clean blank rows/cols, paste values, strip comments, and protect/unprotect sheets."""
+    try:
+        from core.xlsx.office_ops import cleanup_and_finalize_workbook
+
+        body = read_json_body(handler)
+        src = _resolve_required_input(body)
+        if not src:
+            send_error(handler, "Thiếu hoặc không tìm thấy tệp Excel nguồn hợp lệ.", status=400)
+            return
+
+        out_name, out_path = build_output_filepath(src, "finalized", ext=".xlsx")
+        res = cleanup_and_finalize_workbook(
+            input_path=src,
+            remove_blank_rows=bool(body.get("remove_blank_rows", True)),
+            remove_blank_cols=bool(body.get("remove_blank_cols", True)),
+            paste_values=bool(body.get("paste_values", False)),
+            strip_comments=bool(body.get("strip_comments", False)),
+            protect_password=body.get("protect_password") or None,
+            unprotect=bool(body.get("unprotect", False)),
+            output_path=out_path,
+            sheet_name=body.get("sheet_name") or None,
+            all_sheets=bool(body.get("all_sheets", False)),
+        )
+        send_json(
+            handler,
+            {
+                "success": True,
+                "filename": out_name,
+                "download_url": download_url_for(out_name),
+                **res,
+            },
+        )
+    except Exception as exc:
+        send_error(handler, f"Lỗi dọn rác & chốt bảng Excel: {exc}", status=500)
+
+
+@router.post("/api/xlsx/tracker/update")
+def handle_xlsx_tracker_update(handler: Any) -> None:
+    """Update an existing work entry in project_tracking.xlsx."""
+    try:
+        from core.xlsx.tracker import OfficeWorkTracker
+
+        body = read_json_body(handler)
+        row_raw = body.get("row")
+        row_idx = int(row_raw) if row_raw not in (None, "", 0, "0") else None
+        code = str(body.get("code") or "").strip() or None
+        res = OfficeWorkTracker().update_entry(
+            row=row_idx,
+            code=code,
+            module=body.get("module"),
+            new_code=body.get("new_code"),
+            name=body.get("name"),
+            change_type=body.get("change_type"),
+            rules=body.get("rules"),
+            ui=body.get("ui"),
+            status=body.get("status"),
+            notes=body.get("notes"),
+            date_str=body.get("date_str"),
+        )
+        send_json(handler, {"success": True, **res})
+    except Exception as exc:
+        send_error(handler, f"Lỗi cập nhật đầu việc sổ theo dõi: {exc}", status=500)
+
+
+@router.post("/api/xlsx/tracker/delete")
+def handle_xlsx_tracker_delete(handler: Any) -> None:
+    """Delete an existing work entry from project_tracking.xlsx and renumber STT."""
+    try:
+        from core.xlsx.tracker import OfficeWorkTracker
+
+        body = read_json_body(handler)
+        row_raw = body.get("row")
+        row_idx = int(row_raw) if row_raw not in (None, "", 0, "0") else None
+        code = str(body.get("code") or "").strip() or None
+        res = OfficeWorkTracker().delete_entry(row=row_idx, code=code)
+        send_json(handler, {"success": True, **res})
+    except Exception as exc:
+        send_error(handler, f"Lỗi xóa đầu việc sổ theo dõi: {exc}", status=500)
 

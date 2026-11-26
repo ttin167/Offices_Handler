@@ -1,18 +1,19 @@
 import { useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, Plus, Trash2, Workflow } from 'lucide-react';
+import { ArrowDown, ArrowUp, Layers, Plus, Trash2, UploadCloud, Workflow } from 'lucide-react';
 import { SplitWorkspace } from '../../components/layout/SplitWorkspace';
 import {
   Badge,
   Button,
   FileDropZone,
   ResultPreviewCard,
+  Tabs,
   sessionFileToSelected,
   type SelectedFileInfo,
 } from '../../components/ui';
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useSessionFiles } from '../../context/SessionFilesContext';
 import { useToast } from '../../context/ToastContext';
-import { buildDownloadUrl, buildPreviewUrl, runAsyncJob } from '../../services/api';
+import { buildDownloadUrl, buildPreviewUrl, runAsyncJob, uploadFiles } from '../../services/api';
 import type { SessionFile } from '../../types/workspace';
 
 interface PipelineStepItem {
@@ -67,6 +68,41 @@ const ACTION_OPTIONS: Array<{ value: string; label: string; defaultParams: Recor
     label: 'Tổng hợp Excel thành Báo cáo Tóm tắt Word',
     defaultParams: { target_format: 'docx', title: 'Báo cáo Tóm tắt Tự động' },
   },
+  {
+    value: 'docx_clean_revisions',
+    label: 'Chốt bản sạch Word (Accept Track Changes & Xóa Comments)',
+    defaultParams: {},
+  },
+  {
+    value: 'clean_before_send',
+    label: 'Chốt sạch 1-Click trước khi gửi ngoài (Clean Before Send)',
+    defaultParams: {},
+  },
+  {
+    value: 'pdf_dynamic_stamp',
+    label: 'Đóng mộc nghiệp vụ động PDF (ĐÃ THANH TOÁN / SAO Y)',
+    defaultParams: { preset: 'DA_THANH_TOAN', position: 'top_right' },
+  },
+  {
+    value: 'pdf_crypto_sign',
+    label: 'Ký số mật mã PKCS#7 / PAdES (PDF)',
+    defaultParams: { signer_name: 'Antigravity Authority', reason: 'Phê duyệt tự động' },
+  },
+  {
+    value: 'xlsx_unmerge_fill',
+    label: 'Excel: Tách ô gộp & Điền lặp (Unmerge & Fill Down)',
+    defaultParams: {},
+  },
+  {
+    value: 'pptx_compress',
+    label: 'PowerPoint: Nén ảnh giảm dung lượng Slide (.pptx)',
+    defaultParams: { max_dimension: '1600', jpeg_quality: '80' },
+  },
+  {
+    value: 'qa_audit',
+    label: 'Kiểm định an ninh tài liệu (Cloudflare Security Audit)',
+    defaultParams: {},
+  },
 ];
 
 const PIPELINE_PRESETS: Array<{ name: string; steps: Array<{ action: string; params: Record<string, string> }> }> = [
@@ -102,7 +138,10 @@ export function WorkflowPipelinePage() {
   const { addSessionFile } = useSessionFiles();
   const toast = useToast();
 
+  const [runMode, setRunMode] = useState<'single' | 'batch'>('single');
   const [sourceFile, setSourceFile] = useState<SelectedFileInfo | null>(null);
+  const [batchFiles, setBatchFiles] = useState<SelectedFileInfo[]>([]);
+  const [uploadingBatch, setUploadingBatch] = useState(false);
   const [pipelineName, setPipelineName] = useState(PIPELINE_PRESETS[0].name);
   const [steps, setSteps] = useState<PipelineStepItem[]>(
     PIPELINE_PRESETS[0].steps.map((s, idx) => ({ id: `st-${idx}-${Date.now()}`, action: s.action, params: { ...s.params } }))
@@ -157,9 +196,44 @@ export function WorkflowPipelinePage() {
     );
   };
 
+  const handleBatchUpload = async (fileList: FileList | null) => {
+    const arr = Array.from(fileList || []);
+    if (!arr.length) return;
+    setUploadingBatch(true);
+    try {
+      const up = await uploadFiles(arr);
+      const uploaded = up.files && up.files.length ? up.files : up.first_file ? [up.first_file] : [];
+      const added: SelectedFileInfo[] = [];
+      for (const item of uploaded) {
+        const sf = addSessionFile({
+          filePath: item.file_path,
+          filename: item.filename,
+          previewUrl: item.preview_url || buildPreviewUrl(item.filename),
+          downloadUrl: buildDownloadUrl(item.filename),
+          size: item.size,
+          sourceLabel: 'Pipeline Batch',
+        });
+        added.push(sessionFileToSelected(sf));
+      }
+      setBatchFiles((prev) => {
+        const seen = new Set(prev.map((p) => p.filePath));
+        return [...prev, ...added.filter((n) => !seen.has(n.filePath))];
+      });
+      toast.success(`Đã thêm ${added.length} tệp vào lô Pipeline`);
+    } catch (err) {
+      toast.error('Lỗi tải tệp lên hàng loạt', err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingBatch(false);
+    }
+  };
+
   const handleRunPipeline = async () => {
-    if (!sourceFile) {
+    if (runMode === 'single' && !sourceFile) {
       toast.warning('Chưa chọn tệp đầu vào', 'Vui lòng tải lên tệp cần chạy qua chuỗi Pipeline.');
+      return;
+    }
+    if (runMode === 'batch' && batchFiles.length === 0) {
+      toast.warning('Danh sách lô đang trống', 'Vui lòng thêm ít nhất 1 tệp để chạy Pipeline hàng loạt.');
       return;
     }
     if (steps.length === 0) {
@@ -169,17 +243,17 @@ export function WorkflowPipelinePage() {
 
     setRunning(true);
     setProgressPct(5);
-    setProgressMsg('Đang khởi chạy Workflow Pipeline...');
+    setProgressMsg(runMode === 'batch' ? `Đang khởi chạy Pipeline hàng loạt (${batchFiles.length} tệp)...` : 'Đang khởi chạy Workflow Pipeline...');
     try {
+      const spec = {
+        name: pipelineName.trim() || 'Antigravity Workflow Pipeline',
+        steps: steps.map((s) => ({ action: s.action, params: s.params })),
+      };
       const raw = await runAsyncJob(
-        'pipeline-run',
-        {
-          input_path: sourceFile.filePath,
-          pipeline_spec: {
-            name: pipelineName.trim() || 'Antigravity Workflow Pipeline',
-            steps: steps.map((s) => ({ action: s.action, params: s.params })),
-          },
-        },
+        runMode === 'batch' ? 'pipeline-batch' : 'pipeline-run',
+        runMode === 'batch'
+          ? { file_paths: batchFiles.map((f) => f.filePath), pipeline_spec: spec }
+          : { input_path: sourceFile!.filePath, pipeline_spec: spec },
         (pct, msg) => {
           setProgressPct(pct);
           if (msg) setProgressMsg(msg);
@@ -187,11 +261,11 @@ export function WorkflowPipelinePage() {
       );
       const fname = String(raw.filename || 'pipeline_output');
       const sf = addSessionFile({
-        filePath: String(raw.output_file || fname),
+        filePath: String(raw.output_path || raw.output_file || fname),
         filename: fname,
         previewUrl: buildPreviewUrl(fname),
         downloadUrl: String(raw.download_url || buildDownloadUrl(fname)),
-        sourceLabel: `Pipeline (${steps.length} bước)`,
+        sourceLabel: runMode === 'batch' ? `Pipeline Batch (${batchFiles.length} tệp)` : `Pipeline (${steps.length} bước)`,
       });
       setOutputSession(sf);
       setStepCountDone(steps.length);
@@ -223,17 +297,72 @@ export function WorkflowPipelinePage() {
 
   const leftPanel = (
     <div className="space-y-4">
-      <FileDropZone
-        label="Tài liệu đầu vào cho chuỗi Pipeline (.docx, .pdf, .xlsx, .md, .html)"
-        accept=".docx,.pdf,.xlsx,.md,.markdown,.html,.htm"
-        selectedFile={sourceFile}
-        onFileSelected={(f) => {
-          setSourceFile(f);
-          setOutputSession(null);
-        }}
-        onClear={() => setSourceFile(null)}
-        sourceLabel="Workflow Pipeline"
+      <Tabs
+        activeId={runMode}
+        onChange={(id) => setRunMode(id as 'single' | 'batch')}
+        className="w-full"
+        options={[
+          { id: 'single', label: 'Chạy 1 tệp đơn lẻ', icon: <Workflow className="h-3.5 w-3.5" /> },
+          { id: 'batch', label: 'Chạy Hàng loạt (Batch -> .ZIP)', icon: <Layers className="h-3.5 w-3.5" /> },
+        ]}
       />
+
+      {runMode === 'single' ? (
+        <FileDropZone
+          label="Tài liệu đầu vào cho chuỗi Pipeline (.docx, .pdf, .xlsx, .pptx, .md, .html)"
+          accept=".docx,.pdf,.xlsx,.xlsm,.pptx,.md,.markdown,.html,.htm"
+          selectedFile={sourceFile}
+          onFileSelected={(f) => {
+            setSourceFile(f);
+            setOutputSession(null);
+          }}
+          onClear={() => setSourceFile(null)}
+          sourceLabel="Workflow Pipeline"
+        />
+      ) : (
+        <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+              Danh sách tệp chạy Pipeline ({batchFiles.length} tệp)
+            </span>
+            <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700">
+              <UploadCloud className="h-3.5 w-3.5" />
+              <span>{uploadingBatch ? 'Đang tải...' : 'Thêm nhiều tệp'}</span>
+              <input
+                type="file"
+                multiple
+                accept=".docx,.pdf,.xlsx,.xlsm,.pptx,.md,.markdown,.html,.htm"
+                className="hidden"
+                onChange={(e) => {
+                  void handleBatchUpload(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+          {batchFiles.length > 0 ? (
+            <div className="max-h-32 space-y-1 overflow-y-auto">
+              {batchFiles.map((bf) => (
+                <div
+                  key={bf.filePath}
+                  className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <span className="truncate text-slate-700 dark:text-slate-200">{bf.filename}</span>
+                  <button
+                    type="button"
+                    onClick={() => setBatchFiles((prev) => prev.filter((p) => p.filePath !== bf.filePath))}
+                    className="p-0.5 text-slate-400 hover:text-red-500"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-[11px] text-slate-500">Chọn nhiều tài liệu để áp dụng cùng chuỗi bước và đóng gói .ZIP.</p>
+          )}
+        </div>
+      )}
 
       <div>
         <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -392,12 +521,14 @@ export function WorkflowPipelinePage() {
       <Button
         variant="primary"
         loading={running}
-        disabled={!sourceFile || steps.length === 0}
+        disabled={(runMode === 'single' ? !sourceFile : batchFiles.length === 0) || steps.length === 0}
         icon={<Workflow className="h-4 w-4" />}
         onClick={handleRunPipeline}
         className="w-full bg-indigo-600 hover:bg-indigo-700"
       >
-        Chạy Chuỗi Pipeline ({steps.length} bước)
+        {runMode === 'batch'
+          ? `Chạy Pipeline Hàng Loạt (${batchFiles.length} tệp × ${steps.length} bước)`
+          : `Chạy Chuỗi Pipeline (${steps.length} bước)`}
       </Button>
     </div>
   );

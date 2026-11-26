@@ -241,6 +241,17 @@ export async function purgeSessionTraces(purgeHistory = false): Promise<SessionP
   return apiPost<SessionPurgeResponse>('/api/session/purge', { purge_history: purgeHistory });
 }
 
+export async function getSessionStorageStats(): Promise<{
+  success: boolean;
+  file_count: number;
+  bytes_used: number;
+  mb_used: number;
+  uploads_mb: number;
+  outputs_mb: number;
+}> {
+  return apiGet('/api/session/storage-stats');
+}
+
 export async function getHistory(): Promise<HistoryItem[]> {
   const res = await apiGet<{ items?: HistoryItem[] }>('/api/history');
   return res.items || [];

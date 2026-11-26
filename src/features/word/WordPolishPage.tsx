@@ -70,6 +70,15 @@ export function WordPolishPage() {
   const [documentNo, setDocumentNo] = useState('Số: 01/CV-VP');
   const [locationDate, setLocationDate] = useState('Hà Nội, ngày 14 tháng 11 năm 2026');
 
+  // v5.1.0 NĐ30 Footer, Hide Page 1 & Clean Revisions
+  const [hideFirstPageNumber, setHideFirstPageNumber] = useState(true);
+  const [cleanRevisionsComments, setCleanRevisionsComments] = useState(false);
+  const [includeAdminFooter, setIncludeAdminFooter] = useState(false);
+  const [footerRecipients, setFooterRecipients] = useState('Như trên;\nLưu: VT, HC.');
+  const [footerAuthority, setFooterAuthority] = useState('KT. GIÁM ĐỐC');
+  const [footerTitle, setFooterTitle] = useState('PHÓ GIÁM ĐỐC');
+  const [footerSignerName, setFooterSignerName] = useState('');
+
   const [running, setRunning] = useState(false);
   const [outputSession, setOutputSession] = useState<SessionFile | null>(null);
   const [lastStyleReport, setLastStyleReport] = useState<PolishResponse['writing_style_report'] | null>(null);
@@ -117,6 +126,8 @@ export function WordPolishPage() {
         fix_tables: fixTables,
         normalize_captions: normalizeCaptions,
         normalize_existing_runs: normalizeExistingRuns,
+        hide_first_page_number: hideFirstPageNumber,
+        clean_revisions_comments: cleanRevisionsComments,
       };
       if (writingStyle) {
         payload.writing_style = writingStyle;
@@ -128,6 +139,14 @@ export function WordPolishPage() {
           agency_name: agencyName,
           document_no: documentNo,
           location_date: locationDate,
+        };
+      }
+      if (includeAdminFooter) {
+        payload.admin_footer = {
+          recipients: footerRecipients,
+          signer_authority: footerAuthority,
+          signer_title: footerTitle,
+          signer_name: footerSignerName,
         };
       }
       const res = await apiPost<PolishResponse>('/api/docx/polish', payload);
@@ -177,15 +196,7 @@ export function WordPolishPage() {
     }
   };
 
-  const previewTarget = outputSession
-    ? {
-        filePath: outputSession.filePath,
-        filename: outputSession.filename,
-        ext: 'docx',
-        previewUrl: outputSession.previewUrl,
-        downloadUrl: outputSession.downloadUrl,
-      }
-    : inputFile
+  const sourcePreviewTarget = inputFile
     ? {
         filePath: inputFile.filePath,
         filename: inputFile.filename,
@@ -195,13 +206,36 @@ export function WordPolishPage() {
       }
     : null;
 
+  const previewTarget = outputSession
+    ? {
+        filePath: outputSession.filePath,
+        filename: outputSession.filename,
+        ext: 'docx',
+        previewUrl: outputSession.previewUrl,
+        downloadUrl: outputSession.downloadUrl,
+      }
+    : sourcePreviewTarget;
+
   return (
     <SplitWorkspace
       title="Chuẩn hóa Word theo Nghị định 30/2020"
-      subtitle="Tự động căn lề chuẩn văn bản hành chính, chống rách bảng qua trang, khống chế ảnh lề in ≤ 14cm và đánh số Page X/Y."
+      subtitle="Tự động căn lề chuẩn văn bản hành chính, ẩn số trang 1, chèn khối Nơi nhận/Ký tên & chốt sạch Track Changes."
       badgeText="Word Studio"
       accent="word"
       previewTarget={previewTarget}
+      compareSourceTarget={sourcePreviewTarget}
+      stickyFooter={
+        <Button
+          accent="word"
+          loading={running}
+          disabled={!inputFile}
+          onClick={handleRun}
+          icon={<Sparkles className="h-4 w-4" />}
+          className="w-full"
+        >
+          Chuẩn hóa Văn bản Ngay
+        </Button>
+      }
       leftPanel={
         <div className="space-y-4">
           <FileDropZone
@@ -278,10 +312,27 @@ export function WordPolishPage() {
             <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-800">
               <input
                 type="checkbox"
+                checked={hideFirstPageNumber}
+                disabled={!addPageNumbers}
+                onChange={(e) => setHideFirstPageNumber(e.target.checked)}
+              />
+              <span>Ẩn số trang ở Trang 1 (NĐ30)</span>
+            </label>
+            <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-800">
+              <input
+                type="checkbox"
                 checked={fixTables}
                 onChange={(e) => setFixTables(e.target.checked)}
               />
-              <span>Sửa bảng & lặp Header</span>
+              <span>Sửa bảng &amp; lặp Header</span>
+            </label>
+            <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-800">
+              <input
+                type="checkbox"
+                checked={cleanRevisionsComments}
+                onChange={(e) => setCleanRevisionsComments(e.target.checked)}
+              />
+              <span>Accept Track Changes &amp; Xóa Comments</span>
             </label>
           </div>
 
@@ -357,19 +408,52 @@ export function WordPolishPage() {
                   </div>
                 </div>
               ) : null}
+
+              <label className="flex items-center gap-2 font-medium text-blue-700 dark:text-blue-400">
+                <input
+                  type="checkbox"
+                  checked={includeAdminFooter}
+                  onChange={(e) => setIncludeAdminFooter(e.target.checked)}
+                />
+                <span>Chèn Khối Nơi nhận &amp; Ký tên 2 cột chuẩn NĐ 30 ở cuối văn bản</span>
+              </label>
+
+              {includeAdminFooter ? (
+                <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-white p-2.5 dark:border-slate-700 dark:bg-slate-900">
+                  <textarea
+                    rows={2}
+                    value={footerRecipients}
+                    onChange={(e) => setFooterRecipients(e.target.value)}
+                    placeholder="Nơi nhận (mỗi dòng 1 mục, VD: Như trên; Lưu: VT)"
+                    className="rounded border border-slate-200 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={footerAuthority}
+                      onChange={(e) => setFooterAuthority(e.target.value)}
+                      placeholder="Thẩm quyền (VD: TM. / KT.)"
+                      className="rounded border border-slate-200 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
+                    />
+                    <input
+                      type="text"
+                      value={footerTitle}
+                      onChange={(e) => setFooterTitle(e.target.value)}
+                      placeholder="Chức danh (VD: GIÁM ĐỐC)"
+                      className="rounded border border-slate-200 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={footerSignerName}
+                    onChange={(e) => setFooterSignerName(e.target.value)}
+                    placeholder="Họ và tên người ký (tùy chọn)"
+                    className="rounded border border-slate-200 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
+                  />
+                </div>
+              ) : null}
             </div>
           </CollapsibleSection>
-
-          <Button
-            accent="word"
-            loading={running}
-            disabled={!inputFile}
-            onClick={handleRun}
-            icon={<Sparkles className="h-4 w-4" />}
-            className="w-full"
-          >
-            Chuẩn hóa Văn bản Ngay
-          </Button>
 
           <CollapsibleSection title="Kiểm tra & Chuẩn hóa nhanh văn phong đoạn văn">
             <div className="space-y-2.5 text-xs">

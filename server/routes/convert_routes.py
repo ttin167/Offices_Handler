@@ -234,7 +234,12 @@ def handle_ocr_scan(handler: Any) -> None:
     out_format = str(body.get("format", "md")).lower()
 
     base_name = os.path.splitext(os.path.basename(src))[0]
-    out_ext = ".docx" if out_format == "docx" else ".md"
+    if out_format == "docx":
+        out_ext = ".docx"
+    elif out_format == "pdf":
+        out_ext = ".pdf"
+    else:
+        out_ext = ".md"
     out_name = f"{base_name}_ocr{out_ext}"
     out_path = os.path.join(get_output_dir(), out_name)
 
@@ -275,4 +280,142 @@ def handle_pipeline_run(handler: Any) -> None:
 
     res["filename"] = out_name
     res["download_url"] = download_url_for(out_name)
+    send_json(handler, res)
+
+
+@router.post("/api/pipeline/run-batch")
+def handle_pipeline_run_batch(handler: Any) -> None:
+    """Executes a declarative multi-step workflow pipeline over multiple files and bundles a ZIP."""
+    from core.pipeline import run_pipeline
+
+    body = read_json_body(handler)
+    raw_inputs = body.get("file_paths") or body.get("files") or body.get("inputs") or []
+    resolved_files = [rf for item in raw_inputs if (rf := resolve_workspace_file(str(item))) is not None]
+    if not resolved_files:
+        send_json(handler, {"success": False, "error": "Cần chọn ít nhất 1 tệp hợp lệ để chạy Pipeline hàng loạt."}, status=400)
+        return
+
+    spec = body.get("pipeline_spec") or body.get("spec")
+    if not spec:
+        send_json(handler, {"success": False, "error": "pipeline_spec is required"}, status=400)
+        return
+
+    t0 = time.time()
+    out_dir = get_output_dir()
+    zip_name = str(body.get("output_name") or f"pipeline_batch_{int(time.time())}.zip")
+    if not zip_name.lower().endswith(".zip"):
+        zip_name += ".zip"
+    zip_path = os.path.join(out_dir, zip_name)
+
+    results: List[Dict[str, Any]] = []
+    produced_files: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="ag_pipe_batch_") as tmp_dir:
+        for idx, src in enumerate(resolved_files, start=1):
+            try:
+                sub_dir = os.path.join(tmp_dir, f"item_{idx}")
+                os.makedirs(sub_dir, exist_ok=True)
+                res = run_pipeline(src, spec, work_dir=sub_dir)
+                out_f = res.get("output_file", "")
+                if out_f and os.path.isfile(out_f):
+                    produced_files.append(out_f)
+                    results.append({"source": os.path.basename(src), "success": True, "output_file": os.path.basename(out_f)})
+                else:
+                    results.append({"source": os.path.basename(src), "success": False, "error": "Không tạo được tệp đầu ra"})
+            except Exception as exc:
+                results.append({"source": os.path.basename(src), "success": False, "error": str(exc)})
+
+        if not produced_files:
+            send_json(handler, {"success": False, "error": "Không có tệp nào hoàn thành Pipeline.", "results": results}, status=500)
+            return
+
+        used_names: Dict[str, int] = {}
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fp in produced_files:
+                base = os.path.basename(fp)
+                cnt = used_names.get(base, 0)
+                used_names[base] = cnt + 1
+                arcname = base if cnt == 0 else f"{os.path.splitext(base)[0]}_{cnt}{os.path.splitext(base)[1]}"
+                zf.write(fp, arcname=arcname)
+
+    _record_safe("pipeline_batch", f"{len(resolved_files)} files", zip_name, zip_path)
+    send_json(
+        handler,
+        {
+            "success": True,
+            "filename": zip_name,
+            "output_path": zip_path,
+            "download_url": download_url_for(zip_name),
+            "total_files": len(resolved_files),
+            "succeeded_count": len(produced_files),
+            "failed_count": len(resolved_files) - len(produced_files),
+            "results": results,
+            "elapsed": round(time.time() - t0, 3),
+        },
+    )
+
+
+@router.post("/api/image/enhance")
+def handle_image_enhance(handler: Any) -> None:
+    """Flatten perspective, optically deblur (Richardson-Lucy), and upscale photos or scanned documents."""
+    from core.converter.image_enhancer import enhance_document_or_photo
+
+    body = read_json_body(handler)
+    raw_src, src = resolve_body_file(
+        body, ("file_path", "filepath", "input_path", "source_path", "filename")
+    )
+    if not src:
+        send_json(handler, {"success": False, "error": f"Input file not found: {raw_src}"}, status=400)
+        return
+
+    mode = str(body.get("mode", "natural")).strip().lower()
+    try:
+        scale = int(body.get("scale", 2))
+    except (TypeError, ValueError):
+        send_error(handler, "scale phải là số nguyên (1, 2 hoặc 4).", status=400)
+        return
+
+    auto_crop = bool(body.get("auto_crop_perspective", True))
+    corners = body.get("corners")
+    try:
+        deblur_strength = float(body.get("deblur_strength", 0.55))
+    except (TypeError, ValueError):
+        send_error(handler, "deblur_strength phải là số thực trong khoảng [0.0, 1.0].", status=400)
+        return
+
+    add_film_grain = bool(body.get("add_film_grain", True))
+    filter_red_stamp = bool(body.get("filter_red_stamp", False))
+    out_fmt = str(body.get("output_format", "png")).strip().lower().lstrip(".")
+    ext = "jpg" if out_fmt in ("jpg", "jpeg") else "png"
+
+    base_name = os.path.splitext(os.path.basename(src))[0]
+    out_name = f"{base_name}_enhanced_{mode}_{scale}x.{ext}"
+    out_path = os.path.join(get_output_dir(), out_name)
+
+    try:
+        res = enhance_document_or_photo(
+            input_path=src,
+            output_path=out_path,
+            mode=mode,
+            scale=scale,
+            auto_crop_perspective=auto_crop,
+            corners=corners,
+            deblur_strength=deblur_strength,
+            add_film_grain=add_film_grain,
+            filter_red_stamp=filter_red_stamp,
+            output_format=ext,
+            cloud_api_key=body.get("cloud_api_key"),
+            cloud_prompt=body.get("cloud_prompt"),
+        )
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
+        return
+    except Exception as exc:
+        send_json(handler, {"success": False, "error": str(exc)}, status=500)
+        return
+
+    res["filename"] = out_name
+    res["output_file"] = out_name
+    res["download_url"] = download_url_for(out_name)
+    res["preview_url"] = f"/api/preview/{urllib.parse.quote(out_name)}"
+    _record_safe("image_enhance", os.path.basename(src), out_name, out_path)
     send_json(handler, res)

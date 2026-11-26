@@ -18,6 +18,7 @@ from . import convert_routes
 from . import pdf_routes
 from . import visual_routes
 from . import qa_routes
+from . import template_routes
 
 __all__ = [
     "Router",

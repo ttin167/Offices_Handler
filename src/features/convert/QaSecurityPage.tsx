@@ -82,8 +82,16 @@ export function QaSecurityPage() {
   const { addSessionFile } = useSessionFiles();
   const toast = useToast();
 
-  const [mode, setMode] = useState<'qa' | 'security'>('qa');
+  const [mode, setMode] = useState<'qa' | 'security' | 'clean_send'>('qa');
   const [targetFile, setTargetFile] = useState<SelectedFileInfo | null>(null);
+
+  // Clean Before Send flags
+  const [cbsRedactPii, setCbsRedactPii] = useState(false);
+  const [cbsPasteValues, setCbsPasteValues] = useState(false);
+  const [cbsStripNotes, setCbsStripNotes] = useState(true);
+  const [cbsCompressPptx, setCbsCompressPptx] = useState(false);
+  const [cbsPdfa, setCbsPdfa] = useState(false);
+  const [cbsActions, setCbsActions] = useState<string[]>([]);
 
   // QA flags
   const [qaRepair, setQaRepair] = useState(true);
@@ -206,16 +214,53 @@ export function QaSecurityPage() {
     }
   };
 
+  const handleCleanBeforeSend = async () => {
+    if (!targetFile) {
+      toast.warning('Chưa chọn tệp tài liệu');
+      return;
+    }
+    setRunning(true);
+    setQaResult(null);
+    setSecReport(null);
+    setCbsActions([]);
+    try {
+      const res = await apiPost<SanitizeResponse & { filename?: string }>('/api/security/clean-before-send', {
+        file_path: targetFile.filePath,
+        redact_pii: cbsRedactPii,
+        paste_excel_values: cbsPasteValues,
+        strip_pptx_notes: cbsStripNotes,
+        compress_pptx: cbsCompressPptx,
+        convert_pdfa: cbsPdfa,
+      });
+      const outName = res.filename || res.sanitized_file;
+      const sf = addSessionFile({
+        filePath: outName,
+        filename: outName,
+        previewUrl: buildPreviewUrl(outName),
+        downloadUrl: res.download_url || buildDownloadUrl(outName),
+        sourceLabel: 'Clean Before Send',
+      });
+      setOutputSession(sf);
+      setCbsActions(res.actions_taken || []);
+      toast.success('Đã chốt sạch tài liệu trước khi gửi ngoài', outName);
+    } catch (err) {
+      toast.error('Lỗi Clean Before Send', err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunning(false);
+    }
+  };
+
   const leftPanel = (
     <div className="space-y-4">
       <FileDropZone
         label="Tài liệu cần kiểm định hoặc rà soát bảo mật (.docx, .xlsx, .pptx, .pdf, .csv)"
-        accept=".docx,.xlsx,.xlsm,.pptx,.pdf,.csv,.drawio,.svg"
+        accept=".docx,.docm,.xlsx,.xlsm,.pptx,.pptm,.pdf,.csv,.drawio,.svg"
         selectedFile={targetFile}
         onFileSelected={(f) => {
           setTargetFile(f);
           setQaResult(null);
           setSecReport(null);
+          setCbsActions([]);
           setOutputSession(null);
         }}
         onClear={() => setTargetFile(null)}
@@ -224,11 +269,12 @@ export function QaSecurityPage() {
 
       <Tabs
         activeId={mode}
-        onChange={(id) => setMode(id as 'qa' | 'security')}
+        onChange={(id) => setMode(id as 'qa' | 'security' | 'clean_send')}
         className="w-full"
         options={[
           { id: 'qa', label: 'Kiểm định 13 Cổng QA', icon: <CheckCircle2 className="h-3.5 w-3.5" /> },
-          { id: 'security', label: 'Quét Macro & Tẩy rửa Deep CDR', icon: <ShieldCheck className="h-3.5 w-3.5" /> },
+          { id: 'security', label: 'Quét Macro & Deep CDR', icon: <ShieldCheck className="h-3.5 w-3.5" /> },
+          { id: 'clean_send', label: 'Clean Before Send', icon: <Sparkles className="h-3.5 w-3.5" /> },
         ]}
       />
 
@@ -258,6 +304,51 @@ export function QaSecurityPage() {
           >
             Chạy Kiểm định 13 Cổng QA
           </Button>
+        </div>
+      ) : mode === 'clean_send' ? (
+        <div className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3.5 text-xs dark:border-indigo-900/60 dark:bg-indigo-950/20">
+          <p className="text-slate-700 dark:text-slate-300">
+            Tự động chốt sạch tài liệu theo đúng định dạng trước khi gửi đối tác: <strong>Word</strong> (Accept Track Changes + Xóa Comments + Deep CDR), <strong>Excel</strong> (Xóa Comments + Unhide + Deep CDR), <strong>PDF</strong> (Flatten + Scrub Metadata), <strong>PPTX</strong> (Xóa Metadata &amp; Notes).
+          </p>
+          <div className="space-y-2 text-slate-700 dark:text-slate-300">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={cbsRedactPii} onChange={(e) => setCbsRedactPii(e.target.checked)} />
+              <span>Ẩn thông tin nhạy cảm PII (CCCD, SĐT, STK, Email)</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={cbsPasteValues} onChange={(e) => setCbsPasteValues(e.target.checked)} />
+              <span>Excel: Chuyển toàn bộ công thức thành Giá trị tĩnh (Paste Values)</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={cbsStripNotes} onChange={(e) => setCbsStripNotes(e.target.checked)} />
+              <span>PowerPoint: Xóa sạch ghi chú diễn giả (Speaker Notes)</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={cbsCompressPptx} onChange={(e) => setCbsCompressPptx(e.target.checked)} />
+              <span>PowerPoint: Nén ảnh nhúng giảm dung lượng gửi email</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={cbsPdfa} onChange={(e) => setCbsPdfa(e.target.checked)} />
+              <span>PDF: Nâng cấp lưu trữ dài hạn ISO PDF/A-2b</span>
+            </label>
+          </div>
+          <Button
+            variant="primary"
+            loading={running}
+            disabled={!targetFile}
+            icon={<Sparkles className="h-4 w-4" />}
+            onClick={handleCleanBeforeSend}
+            className="w-full bg-indigo-600 hover:bg-indigo-700"
+          >
+            Chốt sạch 1-Click trước khi gửi (Clean Before Send)
+          </Button>
+          {cbsActions.length > 0 ? (
+            <ul className="space-y-1 rounded-lg border border-emerald-200 bg-white p-2.5 text-[11px] text-emerald-800 dark:border-emerald-900/50 dark:bg-slate-900 dark:text-emerald-300">
+              {cbsActions.map((act, idx) => (
+                <li key={idx}>• {act}</li>
+              ))}
+            </ul>
+          ) : null}
         </div>
       ) : (
         <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 dark:border-slate-800 dark:bg-slate-950/50">
@@ -423,14 +514,36 @@ export function QaSecurityPage() {
     </div>
   );
 
+  const sourcePreview = targetFile
+    ? {
+        filePath: targetFile.filePath,
+        filename: targetFile.filename,
+        ext: targetFile.ext,
+        previewUrl: targetFile.previewUrl,
+        downloadUrl: targetFile.downloadUrl,
+      }
+    : null;
+
+  const activePreview = outputSession
+    ? {
+        filePath: outputSession.filePath,
+        filename: outputSession.filename,
+        ext: outputSession.ext,
+        previewUrl: outputSession.previewUrl,
+        downloadUrl: outputSession.downloadUrl,
+      }
+    : sourcePreview;
+
   return (
     <SplitWorkspace
-      title="Kiểm Định QA 13 Cổng & Bảo Mật Deep CDR"
-      subtitle="Rà soát lỗi trình bày Word/Excel/Slide, quét Macro VBA/OLE độc hại và xuất bản phiên bản đã tẩy rửa an toàn trước khi gửi đi."
+      title="QA 13 Cổng, Deep CDR & Clean Before Send"
+      subtitle="Chốt sạch 1-Click trước khi gửi đối tác, rà soát OpenXML 13 cổng và gỡ Macro VBA/OLE độc hại hoàn toàn Offline."
       badgeText="Security & QA"
       accent="studio"
       leftPanel={leftPanel}
       resultPanel={rightPanel}
+      previewTarget={activePreview || undefined}
+      compareSourceTarget={sourcePreview}
       rightHeaderExtra={<Badge tone="indigo">ERR_SEC_001–007</Badge>}
     />
   );

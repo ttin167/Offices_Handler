@@ -45,6 +45,10 @@ def handle_docx_polish(handler: Any) -> None:
         writing_style = str(body.get("writing_style") or "").strip() or None
         writing_style_mode = str(body.get("writing_style_mode") or "safe").strip() or "safe"
         normalize_existing_runs = bool(body.get("normalize_existing_runs", True))
+        hide_first_raw = body.get("hide_first_page_number")
+        hide_first = None if hide_first_raw is None else bool(hide_first_raw)
+        admin_footer = body.get("admin_footer") if isinstance(body.get("admin_footer"), dict) else None
+        clean_revs = bool(body.get("clean_revisions_comments", False))
         out_name, out_path = build_output_filepath(src, f"polished_{preset}", ext=".docx")
         res = polish_docx_document(
             input_path=src,
@@ -58,6 +62,9 @@ def handle_docx_polish(handler: Any) -> None:
             writing_style=writing_style,
             writing_style_mode=writing_style_mode,
             normalize_existing_runs=normalize_existing_runs,
+            hide_first_page_number=hide_first,
+            admin_footer=admin_footer,
+            clean_revisions_comments=clean_revs,
         )
         send_json(
             handler,
@@ -70,6 +77,38 @@ def handle_docx_polish(handler: Any) -> None:
         )
     except Exception as exc:
         send_error(handler, f"Lỗi chuẩn hóa văn bản Word: {exc}", status=500)
+
+
+@router.post("/api/docx/clean-revisions")
+def handle_docx_clean_revisions(handler: Any) -> None:
+    """Accept all Word Track Changes and strip all margin comments cleanly."""
+    try:
+        from core.docx.toolkit import accept_revisions_and_clean_comments
+
+        body = read_json_body(handler)
+        src = _resolve_doc_input(body)
+        if not src:
+            send_error(handler, "Thiếu hoặc không tìm thấy tệp Word (.docx) hợp lệ.", status=400)
+            return
+
+        out_name, out_path = build_output_filepath(src, "clean_final", ext=".docx")
+        res = accept_revisions_and_clean_comments(
+            input_path=src,
+            output_path=out_path,
+            accept_track_changes=bool(body.get("accept_track_changes", True)),
+            strip_comments=bool(body.get("strip_comments", True)),
+        )
+        send_json(
+            handler,
+            {
+                "success": True,
+                "filename": out_name,
+                "download_url": download_url_for(out_name),
+                **res,
+            },
+        )
+    except Exception as exc:
+        send_error(handler, f"Lỗi chốt bản sạch Track Changes & Comments: {exc}", status=500)
 
 
 @router.post("/api/docx/merge")

@@ -30,6 +30,7 @@ Khi nhận tín hiệu `{{ CHECKPOINT N }}` hoặc bắt đầu một phiên là
 | **Mail Merge & Templating** | `core/docx/mail_merge.py`, `core/docx/writer.py` | `inspect_template_tokens()`, `patch_docx_template()` |
 | **13-Gate Unified QA Diagnostic** | `core/qa/unified_audit.py` | `run_unified_qa()` |
 | **Vietnamese OCR & Scan Recovery** | `core/converter/ocr_pipeline.py` | `VietnameseOcrPipeline` |
+| **Scan Flatten & Photo Deblur (4x)** | `core/converter/image_enhancer.py` | `enhance_document_or_photo()`, `detect_document_corners()` |
 | **Multi-Engine Diagram Render** | `core/diagrams/bridge.py` | `render_diagram_file_to_png()` |
 | **PowerPoint 16:9 Deck Builder** | `core/pptx/docx_to_pptx.py`, `core/pptx/engine.py` | `convert_docx_to_pptx()` |
 | **Excel In-Place Mutation Engine** | `core/xlsx/writer.py` | `UniversalExcelEngine`, `mutate_template_excel()` |
@@ -37,18 +38,21 @@ Khi nhận tín hiệu `{{ CHECKPOINT N }}` hoặc bắt đầu một phiên là
 | **Cloudflare Security & Deep CDR** | `core/security/document_auditor.py` | `SecurityAuditor`, `OfficeSanitizer` |
 | **Declarative Workflow Pipelines** | `core/pipeline/engine.py` | `WorkflowPipelineEngine` |
 | **AST Code-to-Diagram Engine** | `core/diagrams/code_to_diagram.py` | `generate_diagram_from_code()` |
-| **Excel Power Suite (Clean/Pivot/XLOOKUP)** | `core/xlsx/power_tools.py` | `clean_and_standardize_workbook()`, `build_pivot_summary_and_chart()`, `xlookup_join_workbooks()` |
-| **Office Work & Daily Task Tracker** | `core/xlsx/tracker.py` | `OfficeWorkTracker` |
+| **Excel Power Suite (Clean/Pivot/XLOOKUP)** | `core/xlsx/power_tools.py`, `core/xlsx/office_ops.py` | `clean_and_standardize_workbook()`, `unmerge_and_fill_down()`, `unpivot_worksheet()`, `reconcile_workbooks_by_key()`, `enrich_vietnamese_columns()`, `merge_or_split_sheets()`, `cleanup_and_finalize_workbook()` |
+| **Office Work & Daily Task Tracker** | `core/xlsx/tracker.py` | `OfficeWorkTracker` (`init/add/list/update/delete/sync_daily`) |
 | **Excel 57-Formula Playbook** | `core/xlsx/formula_playbook.py` | `FORMULA_CATALOG`, `generate_formula_playbook_xlsx()` |
-| **Word Mastery Toolkit (NĐ30/Merge/Split)** | `core/docx/toolkit.py` | `polish_docx_document()`, `merge_docx_files()`, `split_docx_by_heading()`, `apply_docx_watermark_and_hf()` |
+| **Word Mastery Toolkit (NĐ30/Merge/Split)** | `core/docx/toolkit.py`, `core/docx/presets.py` | `polish_docx_document()`, `build_administrative_signature_block()`, `accept_revisions_and_clean_comments()`, `merge_docx_files()`, `split_docx_by_heading()`, `apply_docx_watermark_and_hf()` |
+| **PowerPoint Post-Production Toolkit** | `core/pptx/toolkit.py` | `inspect_pptx_tokens()`, `patch_pptx_template()`, `batch_mail_merge_pptx()`, `compress_pptx_images()`, `merge_pptx_files()`, `split_pptx_slides()`, `extract_pptx_notes_and_text()` |
+| **Clean Before Send & Template Library** | `core/security/clean_before_send.py`, `core/templates_store.py` | `clean_before_send()`, `TemplateLibraryStore` |
+| **HTML & Tabular Data Converters** | `core/converter/html_data.py` | `html_to_markdown()`, `html_to_docx()`, `html_to_pdf()`, `tabular_to_xlsx()`, `xlsx_to_csv_or_json()` |
 | **Writing Style & Prose Engine (Văn phong)** | `core/writing_style.py` | `analyze_writing_style()`, `refine_writing_style()`, `rewrite_with_style()`, `get_phrase_templates()`, `apply_writing_style_to_docx()` |
 | **Vietnamese Amount in Words (`vn_words`)** | `core/docx/design_system.py` | `number_to_vietnamese_words()`, `format_token_value()` |
 | **Enterprise Silent Print Spooler** | `core/printing/printer_manager.py` | `PrinterManager.print_document()` |
 | **Universal FTS5 RAG Vault** | `core/copilot/universal_rag.py` | `UniversalRAGEngine` |
 | **Hybrid AI Copilot Assistant** | `core/copilot/copilot_provider.py` | `CopilotOrchestrator` |
 | **7-Pillars Periodic Maintenance** | `core/system_maintenance.py` | `run_periodic_maintenance()` |
-| **Model Context Protocol (44 Tools)** | `server/mcp_server.py` | `TOOL_DEFINITIONS`, `handle_rpc_request()` |
-| **Modular REST API Routes** | `server/routes/` | `xlsx_routes.py`, `docx_routes.py`, `doc_routes.py`, `print_routes.py`, `copilot_routes.py` |
+| **Model Context Protocol (57 Tools)** | `server/mcp_server.py` | `TOOL_DEFINITIONS`, `handle_rpc_request()` |
+| **Modular REST API Routes (11 Modules)** | `server/routes/` | `xlsx_routes.py`, `docx_routes.py`, `doc_routes.py`, `print_routes.py`, `copilot_routes.py`, `template_routes.py` |
 | **Unified Terminal CLI Dispatcher** | `ai_tools_cli.py`, `cli/` | `office_power_commands.py`, `v46_commands.py`, `print_commands.py` |
 
 ---

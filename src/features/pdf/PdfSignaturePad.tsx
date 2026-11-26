@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Eraser, PenTool, Upload } from 'lucide-react';
 import { Button, CollapsibleSection, FileDropZone, Tabs, type SelectedFileInfo } from '../../components/ui';
 import { useToast } from '../../context/ToastContext';
+import { PdfVisualPlacementPicker } from './PdfVisualPlacementPicker';
 
 export interface SignaturePayload {
   page: string;
@@ -22,18 +23,13 @@ const INK_COLORS = [
   { hex: '#dc2626', label: 'Đỏ con dấu' },
 ];
 
-const POSITION_PRESETS = [
-  { id: 'bottom-right', label: 'Dưới phải' },
-  { id: 'bottom-left', label: 'Dưới trái' },
-  { id: 'center', label: 'Giữa trang' },
-  { id: 'top-right', label: 'Trên phải' },
-] as const;
-
 export function PdfSignaturePad({
+  pdfFile = null,
   disabled,
   loading,
   onApplySign,
 }: {
+  pdfFile?: SelectedFileInfo | null;
   disabled: boolean;
   loading: boolean;
   onApplySign: (sig: SignaturePayload) => void;
@@ -48,7 +44,8 @@ export function PdfSignaturePad({
   const [hasDrawn, setHasDrawn] = useState(false);
   const [stampFile, setStampFile] = useState<SelectedFileInfo | null>(null);
 
-  const [position, setPosition] = useState<(typeof POSITION_PRESETS)[number]['id']>('bottom-right');
+  const [centerXPct, setCenterXPct] = useState(0.78);
+  const [centerYPct, setCenterYPct] = useState(0.84);
   const [targetPageMode, setTargetPageMode] = useState<'last' | '1' | 'all' | 'custom'>('last');
   const [customPage, setCustomPage] = useState('1');
   const [scalePct, setScalePct] = useState(25);
@@ -133,26 +130,13 @@ export function PdfSignaturePad({
 
     const wPct = scalePct / 100.0;
     const hPct = wPct * 0.6;
-    const metaOffset = includeMeta ? 0.08 : 0.0;
-
-    let xPct = Math.max(0.05, 0.95 - wPct);
-    let yPct = Math.max(0.05, 0.95 - hPct - metaOffset);
-
-    if (position === 'bottom-left') {
-      xPct = 0.08;
-      yPct = Math.max(0.05, 0.95 - hPct - metaOffset);
-    } else if (position === 'center') {
-      xPct = Math.max(0.05, (1.0 - wPct) / 2.0);
-      yPct = 0.45;
-    } else if (position === 'top-right') {
-      xPct = Math.max(0.05, 0.95 - wPct);
-      yPct = 0.08;
-    }
+    const xPct = Math.min(0.96 - wPct, Math.max(0.03, centerXPct - wPct / 2.0));
+    const yPct = Math.min(0.96 - hPct, Math.max(0.03, centerYPct - hPct / 2.0));
 
     const payload: SignaturePayload = {
       page: targetPageMode === 'custom' ? customPage.trim() || '1' : targetPageMode,
-      x_pct: xPct,
-      y_pct: yPct,
+      x_pct: Number(xPct.toFixed(3)),
+      y_pct: Number(yPct.toFixed(3)),
       w_pct: wPct,
       h_pct: hPct,
     };
@@ -211,12 +195,12 @@ export function PdfSignaturePad({
             <canvas
               ref={canvasRef}
               width={480}
-              height={150}
+              height={140}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerLeave={handlePointerUp}
-              className="h-36 w-full cursor-crosshair touch-none"
+              className="h-32 w-full cursor-crosshair touch-none"
             />
             {!hasDrawn ? (
               <span className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-slate-400">
@@ -236,68 +220,60 @@ export function PdfSignaturePad({
         />
       )}
 
+      <PdfVisualPlacementPicker
+        pdfFile={pdfFile}
+        xPct={centerXPct}
+        yPct={centerYPct}
+        onChangeCoords={(x, y) => {
+          setCenterXPct(x);
+          setCenterYPct(y);
+        }}
+        badgeLabel={signerName.trim() || 'VÙNG CHỮ KÝ'}
+        colorTone={inkColor === '#dc2626' ? 'red' : 'blue'}
+        widthPct={scalePct}
+      />
+
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
-          <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">Vị trí đặt dấu</label>
-          <div className="grid grid-cols-2 gap-1.5">
-            {POSITION_PRESETS.map((pos) => (
-              <button
-                key={pos.id}
-                type="button"
-                onClick={() => setPosition(pos.id)}
-                className={`rounded-lg border px-2 py-1.5 text-xs font-medium transition ${
-                  position === pos.id
-                    ? 'border-red-500 bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300'
-                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300'
-                }`}
-              >
-                {pos.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="space-y-2">
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">Trang áp dụng</label>
-            <select
-              value={targetPageMode}
-              onChange={(e) => setTargetPageMode(e.target.value as 'last' | '1' | 'all' | 'custom')}
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-            >
-              <option value="last">Trang cuối cùng</option>
-              <option value="1">Trang đầu tiên</option>
-              <option value="all">Tất cả các trang</option>
-              <option value="custom">Nhập số trang cụ thể</option>
-            </select>
-          </div>
+          <label className="office-label">Trang áp dụng</label>
+          <select
+            value={targetPageMode}
+            onChange={(e) => setTargetPageMode(e.target.value as 'last' | '1' | 'all' | 'custom')}
+            className="office-select"
+          >
+            <option value="last">Trang cuối cùng</option>
+            <option value="1">Trang đầu tiên</option>
+            <option value="all">Tất cả các trang</option>
+            <option value="custom">Nhập số trang cụ thể</option>
+          </select>
           {targetPageMode === 'custom' ? (
             <input
               type="text"
               value={customPage}
               onChange={(e) => setCustomPage(e.target.value)}
-              placeholder="Ví dụ: 1 hoặc 2"
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+              placeholder="Ví dụ: 1, 3, 5"
+              className="office-input mt-2"
             />
           ) : null}
-          <div>
-            <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
-              <span>Kích thước hiển thị</span>
-              <span className="font-semibold">{scalePct}%</span>
-            </div>
-            <input
-              type="range"
-              min={12}
-              max={45}
-              value={scalePct}
-              onChange={(e) => setScalePct(Number(e.target.value))}
-              className="w-full accent-red-600"
-            />
+        </div>
+
+        <div className="flex flex-col justify-center">
+          <div className="mb-1 flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
+            <span>Độ rộng chữ ký / dấu</span>
+            <span className="font-mono font-semibold">{scalePct}% trang</span>
           </div>
+          <input
+            type="range"
+            min={12}
+            max={45}
+            value={scalePct}
+            onChange={(e) => setScalePct(Number(e.target.value))}
+            className="w-full accent-red-600"
+          />
         </div>
       </div>
 
-      <CollapsibleSection title="Kèm thông tin chức danh & ngày ký">
+      <CollapsibleSection title="Kèm thông tin chức danh & ngày ký dưới dấu">
         <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
           <input
             type="checkbox"
@@ -305,7 +281,7 @@ export function PdfSignaturePad({
             onChange={(e) => setIncludeMeta(e.target.checked)}
             className="rounded border-slate-300 text-red-600 focus:ring-red-500"
           />
-          <span>Hiển thị dòng chức danh, họ tên & ngày ký dưới dấu</span>
+          <span>Hiển thị dòng chức danh, họ tên &amp; ngày ký dưới chữ ký</span>
         </label>
         {includeMeta ? (
           <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -314,21 +290,21 @@ export function PdfSignaturePad({
               value={signerTitle}
               onChange={(e) => setSignerTitle(e.target.value)}
               placeholder="Chức danh"
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              className="office-input"
             />
             <input
               type="text"
               value={signerName}
               onChange={(e) => setSignerName(e.target.value)}
               placeholder="Họ và tên người ký"
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              className="office-input"
             />
             <input
               type="text"
               value={signerDate}
               onChange={(e) => setSignerDate(e.target.value)}
               placeholder="Ngày ký"
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              className="office-input"
             />
           </div>
         ) : null}
@@ -336,13 +312,14 @@ export function PdfSignaturePad({
 
       <Button
         variant="primary"
+        accent="pdf"
         loading={loading}
         disabled={disabled}
         icon={<PenTool className="h-4 w-4" />}
         onClick={handleSubmit}
-        className="w-full bg-red-600 hover:bg-red-700"
+        className="w-full"
       >
-        Đóng chữ ký vào PDF
+        Đóng chữ ký vào vị trí đã chọn
       </Button>
     </div>
   );

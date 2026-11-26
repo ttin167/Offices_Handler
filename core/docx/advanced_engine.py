@@ -61,11 +61,14 @@ def inject_dynamic_page_numbers(
     font_size_pt: float = 10.0,
     position: str = "bottom_right",
     show_total_pages: bool = False,
+    hide_first_page: bool = False,
 ) -> None:
     """
     Injects dynamic OpenXML page numbering fields (`PAGE`, optionally `NUMPAGES`)
     into the appropriate header/footer target band of all sections in the document.
-    Inherits the document's active base font when `font_name` is omitted.
+    When `hide_first_page=True` (Decree 30/2020/NĐ-CP Appendix I), enables
+    `different_first_page_header_footer` on the first section and leaves the
+    first-page target band blank so page numbers begin visibly on page 2.
     """
     eff_font = font_name or resolve_document_font(doc, fallback="Times New Roman")
     pos = (position or "bottom_right").strip().lower()
@@ -77,7 +80,15 @@ def inject_dynamic_page_numbers(
     else:
         align = docx.enum.text.WD_ALIGN_PARAGRAPH.RIGHT
 
-    for section in doc.sections:
+    for idx, section in enumerate(doc.sections):
+        if hide_first_page and idx == 0:
+            section.different_first_page_header_footer = True
+            fp_band = section.first_page_header if use_header else section.first_page_footer
+            if fp_band.paragraphs:
+                fp_band.paragraphs[0].text = ""
+                for extra_p in list(fp_band.paragraphs[1:]):
+                    extra_p._element.getparent().remove(extra_p._element)
+
         band = section.header if use_header else section.footer
         p = band.paragraphs[0] if band.paragraphs else band.add_paragraph()
         p.text = ""

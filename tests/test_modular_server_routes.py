@@ -51,9 +51,11 @@ def test_system_routes_dispatch():
     dispatched = r.dispatch(mock_req, "GET", "/api/health")
     assert dispatched is True
     mock_req._send_json.assert_called_once()
+    from server.app import APP_VERSION
+
     args, kwargs = mock_req._send_json.call_args
     assert args[0]["status"] == "healthy"
-    assert args[0]["version"] == "5.0.0"
+    assert args[0]["version"] == APP_VERSION
 
 
 def test_print_routes_dispatch():

@@ -303,6 +303,60 @@ def handle_pdf_tools(handler: Any) -> None:
         send_json(handler, {"success": True, "action": "fill_form", "filename": out_name, "download_url": download_url_for(out_name), "details": details})
         return
 
+    if action in ("verify-sign", "verify_sign", "verify-crypto-sign", "verify_signature"):
+        from core.converter.pdf_toolkit import verify_pdf_crypto_signature
+
+        send_json(handler, {"success": True, "action": "verify_sign", **verify_pdf_crypto_signature(src)})
+        return
+
+    if action in ("split-size", "split_size", "split-mb"):
+        from core.converter.pdf_toolkit import split_pdf_by_size
+
+        max_mb = float(body.get("max_mb", 2.0))
+        out_file = os.path.join(out_dir, f"{base_name}_split_{str(max_mb).replace('.', '_')}mb.zip")
+        details = split_pdf_by_size(src, max_mb=max_mb, output_zip=out_file)
+        out_name = os.path.basename(out_file)
+        send_json(handler, {"success": True, "action": "split_size", "filename": out_name, "download_url": download_url_for(out_name), "details": details})
+        return
+
+    if action in ("split-bookmarks", "split_bookmarks", "split-toc"):
+        from core.converter.pdf_toolkit import split_pdf_by_bookmarks
+
+        lvl = int(body.get("level", 1))
+        out_file = os.path.join(out_dir, f"{base_name}_bookmarks.zip")
+        details = split_pdf_by_bookmarks(src, output_zip=out_file, level=lvl)
+        out_name = os.path.basename(out_file)
+        send_json(handler, {"success": True, "action": "split_bookmarks", "filename": out_name, "download_url": download_url_for(out_name), "details": details})
+        return
+
+    if action in ("dynamic-stamp", "dynamic_stamp", "business-stamp", "badge-stamp"):
+        from core.converter.pdf_toolkit import stamp_business_badge_pdf
+
+        raw_x = body.get("x_pct")
+        raw_y = body.get("y_pct")
+        x_pct = float(raw_x) if raw_x is not None and str(raw_x).strip() != "" else None
+        y_pct = float(raw_y) if raw_y is not None and str(raw_y).strip() != "" else None
+
+        out_file = os.path.join(out_dir, f"{base_name}_stamped.pdf")
+        details = stamp_business_badge_pdf(
+            src,
+            out_file,
+            preset=str(body.get("preset", "DA_THANH_TOAN")),
+            custom_text=body.get("custom_text") or None,
+            subtitle=body.get("subtitle") or None,
+            include_date=bool(body.get("include_date", True)),
+            position=str(body.get("position", "top_right")),
+            color=body.get("color") or None,
+            angle=float(body.get("angle", -12.0)),
+            pages=body.get("pages", "all"),
+            opacity=float(body.get("opacity", 0.88)),
+            x_pct=x_pct,
+            y_pct=y_pct,
+        )
+        out_name = os.path.basename(out_file)
+        send_json(handler, {"success": True, "action": "dynamic_stamp", "filename": out_name, "download_url": download_url_for(out_name), "details": details})
+        return
+
     send_json(handler, {"success": False, "error": f"Unknown pdf-tools action: '{action}'"}, status=400)
 
 
@@ -475,3 +529,53 @@ def handle_pdf_fill_form(handler: Any) -> None:
     res["filename"] = out_name
     res["download_url"] = download_url_for(out_name)
     send_json(handler, res)
+
+
+@router.post("/api/pdf/verify-sign")
+def handle_pdf_verify_sign(handler: Any) -> None:
+    """Verify embedded PKCS#7 / PAdES cryptographic signature and SHA-256 ByteRange integrity."""
+    from core.converter.pdf_toolkit import verify_pdf_crypto_signature
+
+    body = read_json_body(handler)
+    raw_src, src = resolve_body_file(body, ("input_path", "file_path", "filepath", "filename"))
+    if not src:
+        send_json(handler, {"success": False, "error": f"PDF file not found: {raw_src}"}, status=400)
+        return
+    report = verify_pdf_crypto_signature(src)
+    send_json(handler, {"success": True, **report})
+
+
+@router.post("/api/pdf/dynamic-stamp")
+def handle_pdf_dynamic_stamp(handler: Any) -> None:
+    """Stamp a dynamic Vietnamese business badge (ĐÃ THANH TOÁN, SAO Y BẢN CHÍNH, etc.)."""
+    from core.converter.pdf_toolkit import stamp_business_badge_pdf
+
+    body = read_json_body(handler)
+    raw_src, src = resolve_body_file(body, ("input_path", "file_path", "filepath", "filename"))
+    if not src:
+        send_json(handler, {"success": False, "error": f"PDF file not found: {raw_src}"}, status=400)
+        return
+    raw_x = body.get("x_pct")
+    raw_y = body.get("y_pct")
+    x_pct = float(raw_x) if raw_x is not None and str(raw_x).strip() != "" else None
+    y_pct = float(raw_y) if raw_y is not None and str(raw_y).strip() != "" else None
+
+    base_name = os.path.splitext(os.path.basename(src))[0]
+    out_name = f"{base_name}_stamped.pdf"
+    out_path = os.path.join(get_output_dir(), out_name)
+    details = stamp_business_badge_pdf(
+        src,
+        out_path,
+        preset=str(body.get("preset", "DA_THANH_TOAN")),
+        custom_text=body.get("custom_text") or None,
+        subtitle=body.get("subtitle") or None,
+        include_date=bool(body.get("include_date", True)),
+        position=str(body.get("position", "top_right")),
+        color=body.get("color") or None,
+        angle=float(body.get("angle", -12.0)),
+        pages=body.get("pages", "all"),
+        opacity=float(body.get("opacity", 0.88)),
+        x_pct=x_pct,
+        y_pct=y_pct,
+    )
+    send_json(handler, {"success": True, "filename": out_name, "download_url": download_url_for(out_name), "details": details})

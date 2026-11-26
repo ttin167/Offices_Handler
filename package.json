@@ -1,9 +1,9 @@
 {
   "name": "antigravity-office-suite",
-  "version": "5.0.0",
+  "version": "5.2.0",
   "private": true,
   "type": "module",
-  "description": "Antigravity Office Suite — Pure Office IT Automation (Word NĐ30, Excel Power Suite, 17-Tool PDF Pro, PowerPoint 16:9 & Enterprise Printing)",
+  "description": "Antigravity Office Suite \u2014 Pure Office IT Automation (Word N\u011030, Excel Power Suite, 17-Tool PDF Pro, PowerPoint 16:9 & Enterprise Printing)",
   "scripts": {
     "dev": "node dev_launcher.js",
     "dev:vite": "vite",

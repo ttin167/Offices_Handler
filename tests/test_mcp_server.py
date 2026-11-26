@@ -110,6 +110,19 @@ class TestMCPServer(unittest.TestCase):
             "docx_split",
             "docx_watermark_hf",
             "doc_writing_style",
+            "xlsx_unmerge_and_fill",
+            "xlsx_unpivot",
+            "xlsx_reconcile_key",
+            "xlsx_vn_enrich_and_sheets",
+            "xlsx_finalize_cleanup",
+            "xlsx_tracker_manage",
+            "docx_clean_revisions",
+            "pdf_verify_signature",
+            "pdf_advanced_split_stamp",
+            "pptx_template_patch",
+            "pptx_toolkit",
+            "doc_clean_before_send",
+            "doc_image_enhance",
         ]
         self.assertEqual(len(tools), len(expected_tools))
         for forbidden_prefix in ("ba_", "law_", "regulatory_"):

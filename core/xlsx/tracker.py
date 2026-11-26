@@ -345,6 +345,123 @@ class OfficeWorkTracker:
             "path": str(self.project_file),
         }
 
+    def _find_entry_row(
+        self,
+        ws: Worksheet,
+        row: Optional[int] = None,
+        code: Optional[str] = None,
+    ) -> int:
+        """Locate target entry row by explicit 1-based Excel row index or work code."""
+        max_row = ws.max_row or 2
+        if row is not None and row >= 3:
+            if row <= max_row and any(
+                ws.cell(row, col).value is not None and str(ws.cell(row, col).value).strip() != ""
+                for col in (4, 5, 7)
+            ):
+                return row
+            raise ValueError(f"Không tìm thấy dòng nhật ký hợp lệ tại hàng {row}.")
+
+        if code and code.strip():
+            needle = code.strip().lower()
+            for r in range(3, max_row + 1):
+                val = str(ws.cell(r, 4).value or "").strip().lower()
+                if val == needle:
+                    return r
+            raise ValueError(f"Không tìm thấy đầu việc với mã '{code}'.")
+
+        raise ValueError("Cần cung cấp số hàng ('row') hoặc mã đầu việc ('code').")
+
+    def update_entry(
+        self,
+        row: Optional[int] = None,
+        code: Optional[str] = None,
+        module: Optional[str] = None,
+        new_code: Optional[str] = None,
+        name: Optional[str] = None,
+        change_type: Optional[str] = None,
+        rules: Optional[str] = None,
+        ui: Optional[str] = None,
+        status: Optional[str] = None,
+        notes: Optional[str] = None,
+        date_str: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Update an existing tracked work entry in `project_tracking.xlsx`."""
+        if not self.project_file.exists():
+            raise FileNotFoundError(f"Project tracking workbook not found: {self.project_file}")
+
+        wb = openpyxl.load_workbook(str(self.project_file))
+        ws = _resolve_target_sheet(wb)
+        target_row = self._find_entry_row(ws, row=row, code=code)
+
+        current_stt = ws.cell(target_row, 1).value
+        cur_date = ws.cell(target_row, 2).value
+        if isinstance(cur_date, (datetime.date, datetime.datetime)):
+            cur_date_str = cur_date.strftime("%d/%m/%Y")
+        else:
+            cur_date_str = str(cur_date or "")
+
+        updated_tuple = (
+            current_stt,
+            date_str.strip() if date_str is not None and date_str.strip() else cur_date_str,
+            module.strip() if module is not None else str(ws.cell(target_row, 3).value or ""),
+            new_code.strip() if new_code is not None and new_code.strip() else str(ws.cell(target_row, 4).value or ""),
+            name.strip() if name is not None else str(ws.cell(target_row, 5).value or ""),
+            change_type.strip() if change_type is not None else str(ws.cell(target_row, 6).value or ""),
+            rules.strip() if rules is not None else str(ws.cell(target_row, 7).value or ""),
+            ui.strip() if ui is not None else str(ws.cell(target_row, 8).value or ""),
+            status.strip() if status is not None else str(ws.cell(target_row, 9).value or ""),
+            notes.strip() if notes is not None else str(ws.cell(target_row, 10).value or ""),
+        )
+        _write_log_row(ws, target_row, updated_tuple)
+        wb.save(str(self.project_file))
+        safe_populate_cached_values(str(self.project_file))
+
+        return {
+            "ok": True,
+            "row": target_row,
+            "stt": current_stt,
+            "code": updated_tuple[3],
+            "name": updated_tuple[4],
+            "status": updated_tuple[8],
+            "path": str(self.project_file),
+        }
+
+    def delete_entry(
+        self,
+        row: Optional[int] = None,
+        code: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Delete an existing entry from `project_tracking.xlsx` and renumber STT sequentially."""
+        if not self.project_file.exists():
+            raise FileNotFoundError(f"Project tracking workbook not found: {self.project_file}")
+
+        wb = openpyxl.load_workbook(str(self.project_file))
+        ws = _resolve_target_sheet(wb)
+        target_row = self._find_entry_row(ws, row=row, code=code)
+        deleted_code = str(ws.cell(target_row, 4).value or "")
+        deleted_name = str(ws.cell(target_row, 5).value or "")
+
+        ws.delete_rows(target_row, 1)
+
+        # Renumber STT column sequentially from row 3 onward
+        seq = 1
+        for r in range(3, (ws.max_row or 2) + 1):
+            if any(ws.cell(r, col).value is not None and str(ws.cell(r, col).value).strip() != "" for col in (4, 5, 7)):
+                ws.cell(r, 1, value=seq)
+                seq += 1
+
+        wb.save(str(self.project_file))
+        safe_populate_cached_values(str(self.project_file))
+
+        return {
+            "ok": True,
+            "deleted_row": target_row,
+            "deleted_code": deleted_code,
+            "deleted_name": deleted_name,
+            "remaining_entries": seq - 1,
+            "path": str(self.project_file),
+        }
+
     def list_entries(
         self,
         date_filter: Optional[str] = None,

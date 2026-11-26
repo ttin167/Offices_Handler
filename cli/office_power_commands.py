@@ -171,6 +171,22 @@ def cmd_xlsx_track(args: argparse.Namespace) -> int:
             )
         elif args.action == "sync-daily":
             res = tracker.sync_daily_report(date_str=args.date, apply_to_task_tracking=args.apply)
+        elif args.action == "update":
+            res = tracker.update_entry(
+                row=args.row,
+                code=args.code,
+                module=args.module,
+                new_code=args.new_code,
+                name=args.name,
+                change_type=args.change_type if args.change_type != "Tạo mới" else None,
+                rules=args.rules,
+                ui=args.ui if args.ui else None,
+                status=args.status if args.status else None,
+                notes=args.notes if args.notes else None,
+                date_str=args.date,
+            )
+        elif args.action == "delete":
+            res = tracker.delete_entry(row=args.row, code=args.code)
         else:
             res = {"ok": True, "entries": tracker.list_entries(date_filter=args.date, module_filter=args.module)}
         return _print_result(res, args.json)
@@ -183,6 +199,11 @@ def cmd_docx_polish(args: argparse.Namespace) -> int:
     from core.docx.toolkit import polish_docx_document
 
     try:
+        hide_first = None
+        if getattr(args, "hide_first_page_number", False):
+            hide_first = True
+        elif getattr(args, "show_first_page_number", False):
+            hide_first = False
         res = polish_docx_document(
             input_path=args.file,
             output_path=args.output,
@@ -192,6 +213,8 @@ def cmd_docx_polish(args: argparse.Namespace) -> int:
             fix_tables=not args.no_fix_tables,
             writing_style=getattr(args, "writing_style", None),
             writing_style_mode=getattr(args, "writing_style_mode", "safe"),
+            hide_first_page_number=hide_first,
+            clean_revisions_comments=bool(getattr(args, "clean_revisions", False)),
         )
         return _print_result(res, args.json)
     except Exception as exc:
@@ -380,12 +403,14 @@ def register_office_power_subcommands(sub: argparse._SubParsersAction) -> None:
     p_diff.set_defaults(func=cmd_xlsx_diff)
 
     p_trk = sub.add_parser("xlsx-track", help="Manage Office Work Log and Daily Task Tracker workbooks")
-    p_trk.add_argument("action", choices=["init", "add", "list", "sync-daily"])
+    p_trk.add_argument("action", choices=["init", "add", "list", "update", "delete", "sync-daily"])
     p_trk.add_argument("--project-file", default="project_tracking.xlsx")
     p_trk.add_argument("--task-file", default="task_tracking.xlsx")
     p_trk.add_argument("--force", action="store_true")
+    p_trk.add_argument("--row", type=int, default=None)
     p_trk.add_argument("--module", default=None)
     p_trk.add_argument("--code", default=None)
+    p_trk.add_argument("--new-code", default=None)
     p_trk.add_argument("--name", default=None)
     p_trk.add_argument("--change-type", default="Tạo mới")
     p_trk.add_argument("--rules", default=None)
@@ -404,6 +429,9 @@ def register_office_power_subcommands(sub: argparse._SubParsersAction) -> None:
     p_dpol.add_argument("--writing-style", default=None, help="Optional prose register (hanh_chinh, hoc_thuat, doanh_nghiep, phap_ly, ky_thuat)")
     p_dpol.add_argument("--writing-style-mode", default="safe", choices=["safe", "strict"])
     p_dpol.add_argument("--no-page-numbers", action="store_true")
+    p_dpol.add_argument("--hide-first-page-number", action="store_true")
+    p_dpol.add_argument("--show-first-page-number", action="store_true")
+    p_dpol.add_argument("--clean-revisions", action="store_true")
     p_dpol.add_argument("--no-typo", action="store_true")
     p_dpol.add_argument("--no-fix-tables", action="store_true")
     p_dpol.add_argument("--json", action="store_true")
@@ -447,4 +475,341 @@ def register_office_power_subcommands(sub: argparse._SubParsersAction) -> None:
     p_dwm.add_argument("--no-page-numbers", action="store_true")
     p_dwm.add_argument("--json", action="store_true")
     p_dwm.set_defaults(func=cmd_docx_watermark)
+
+    # --- v5.1.0 Deep Pure Office IT CLI Commands ---
+    def _cmd_xlsx_unmerge(args: argparse.Namespace) -> int:
+        from core.xlsx.office_ops import unmerge_and_fill_down
+        try:
+            return _print_result(unmerge_and_fill_down(args.file, output_path=args.output, sheet_name=args.sheet, all_sheets=args.all_sheets), args.json)
+        except Exception as exc:
+            print(f"[ERROR] xlsx-unmerge failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_unm = sub.add_parser("xlsx-unmerge", help="Unmerge merged cells and fill top-left values & styles downward")
+    p_unm.add_argument("file")
+    p_unm.add_argument("-o", "--output", default=None)
+    p_unm.add_argument("--sheet", default=None)
+    p_unm.add_argument("--all-sheets", action="store_true")
+    p_unm.add_argument("--json", action="store_true")
+    p_unm.set_defaults(func=_cmd_xlsx_unmerge)
+
+    def _cmd_xlsx_unpivot(args: argparse.Namespace) -> int:
+        from core.xlsx.office_ops import unpivot_worksheet
+        try:
+            return _print_result(
+                unpivot_worksheet(
+                    args.file,
+                    id_columns=args.id_cols,
+                    value_columns=args.value_cols,
+                    attribute_name=args.attr_name,
+                    value_name=args.val_name,
+                    drop_empty=not args.keep_empty,
+                    output_path=args.output,
+                    sheet_name=args.sheet,
+                ),
+                args.json,
+            )
+        except Exception as exc:
+            print(f"[ERROR] xlsx-unpivot failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_unp = sub.add_parser("xlsx-unpivot", help="Unpivot wide matrix worksheet into tidy vertical rows")
+    p_unp.add_argument("file")
+    p_unp.add_argument("--id-cols", required=True)
+    p_unp.add_argument("--value-cols", default=None)
+    p_unp.add_argument("--attr-name", default="ThuocTinh")
+    p_unp.add_argument("--val-name", default="GiaTri")
+    p_unp.add_argument("--keep-empty", action="store_true")
+    p_unp.add_argument("--sheet", default=None)
+    p_unp.add_argument("-o", "--output", default=None)
+    p_unp.add_argument("--json", action="store_true")
+    p_unp.set_defaults(func=_cmd_xlsx_unpivot)
+
+    def _cmd_xlsx_reconcile(args: argparse.Namespace) -> int:
+        from core.xlsx.office_ops import reconcile_workbooks_by_key
+        try:
+            return _print_result(
+                reconcile_workbooks_by_key(
+                    args.left,
+                    args.right,
+                    left_key=args.left_key,
+                    right_key=args.right_key,
+                    left_amount_col=args.left_amount,
+                    right_amount_col=args.right_amount,
+                    left_sheet=args.left_sheet,
+                    right_sheet=args.right_sheet,
+                    tolerance=args.tolerance,
+                    output_path=args.output,
+                ),
+                args.json,
+            )
+        except Exception as exc:
+            print(f"[ERROR] xlsx-reconcile failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_rec = sub.add_parser("xlsx-reconcile", help="Key-based accounting/ledger reconciliation between 2 Excel workbooks")
+    p_rec.add_argument("left")
+    p_rec.add_argument("right")
+    p_rec.add_argument("--left-key", required=True)
+    p_rec.add_argument("--right-key", default=None)
+    p_rec.add_argument("--left-amount", default=None)
+    p_rec.add_argument("--right-amount", default=None)
+    p_rec.add_argument("--left-sheet", default=None)
+    p_rec.add_argument("--right-sheet", default=None)
+    p_rec.add_argument("--tolerance", type=float, default=0.01)
+    p_rec.add_argument("-o", "--output", default=None)
+    p_rec.add_argument("--json", action="store_true")
+    p_rec.set_defaults(func=_cmd_xlsx_reconcile)
+
+    def _cmd_xlsx_vn_enrich(args: argparse.Namespace) -> int:
+        from core.xlsx.office_ops import enrich_vietnamese_columns
+        try:
+            return _print_result(
+                enrich_vietnamese_columns(
+                    args.file,
+                    mode=args.mode,
+                    source_column=args.col,
+                    target_column=args.target_col,
+                    currency=args.currency,
+                    output_path=args.output,
+                    sheet_name=args.sheet,
+                ),
+                args.json,
+            )
+        except Exception as exc:
+            print(f"[ERROR] xlsx-vn-enrich failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_vne = sub.add_parser("xlsx-vn-enrich", help="Append Vietnamese amount-in-words or diacritic-stripped column")
+    p_vne.add_argument("file")
+    p_vne.add_argument("--mode", default="amount_to_vn_words", choices=["amount_to_vn_words", "strip_vietnamese_diacritics", "ascii_slug"])
+    p_vne.add_argument("--col", required=True)
+    p_vne.add_argument("--target-col", default=None)
+    p_vne.add_argument("--currency", default="đồng")
+    p_vne.add_argument("--sheet", default=None)
+    p_vne.add_argument("-o", "--output", default=None)
+    p_vne.add_argument("--json", action="store_true")
+    p_vne.set_defaults(func=_cmd_xlsx_vn_enrich)
+
+    def _cmd_xlsx_sheet_ops(args: argparse.Namespace) -> int:
+        from core.xlsx.office_ops import merge_or_split_sheets
+        try:
+            return _print_result(merge_or_split_sheets(args.file, mode=args.mode, sheet_names=args.sheets, output_path=args.output), args.json)
+        except Exception as exc:
+            print(f"[ERROR] xlsx-sheet-ops failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_sho = sub.add_parser("xlsx-sheet-ops", help="Merge all sheets in one workbook or split each sheet into a ZIP")
+    p_sho.add_argument("file")
+    p_sho.add_argument("--mode", default="merge_all_sheets", choices=["merge_all_sheets", "split_each_sheet"])
+    p_sho.add_argument("--sheets", default=None)
+    p_sho.add_argument("-o", "--output", default=None)
+    p_sho.add_argument("--json", action="store_true")
+    p_sho.set_defaults(func=_cmd_xlsx_sheet_ops)
+
+    def _cmd_xlsx_finalize(args: argparse.Namespace) -> int:
+        from core.xlsx.office_ops import cleanup_and_finalize_workbook
+        try:
+            return _print_result(
+                cleanup_and_finalize_workbook(
+                    args.file,
+                    remove_blank_rows=not args.keep_blank_rows,
+                    remove_blank_cols=not args.keep_blank_cols,
+                    paste_values=args.paste_values,
+                    strip_comments=args.strip_comments,
+                    protect_password=args.protect_password,
+                    unprotect=args.unprotect,
+                    output_path=args.output,
+                    sheet_name=args.sheet,
+                    all_sheets=args.all_sheets,
+                ),
+                args.json,
+            )
+        except Exception as exc:
+            print(f"[ERROR] xlsx-finalize failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_fin = sub.add_parser("xlsx-finalize", help="Remove blank rows/cols, paste values (AST), strip comments, protect sheets")
+    p_fin.add_argument("file")
+    p_fin.add_argument("--keep-blank-rows", action="store_true")
+    p_fin.add_argument("--keep-blank-cols", action="store_true")
+    p_fin.add_argument("--paste-values", action="store_true")
+    p_fin.add_argument("--strip-comments", action="store_true")
+    p_fin.add_argument("--protect-password", default=None)
+    p_fin.add_argument("--unprotect", action="store_true")
+    p_fin.add_argument("--sheet", default=None)
+    p_fin.add_argument("--all-sheets", action="store_true")
+    p_fin.add_argument("-o", "--output", default=None)
+    p_fin.add_argument("--json", action="store_true")
+    p_fin.set_defaults(func=_cmd_xlsx_finalize)
+
+    def _cmd_docx_clean_revisions(args: argparse.Namespace) -> int:
+        from core.docx.toolkit import accept_revisions_and_clean_comments
+        try:
+            return _print_result(
+                accept_revisions_and_clean_comments(
+                    args.file,
+                    output_path=args.output,
+                    accept_track_changes=not args.keep_revisions,
+                    strip_comments=not args.keep_comments,
+                ),
+                args.json,
+            )
+        except Exception as exc:
+            print(f"[ERROR] docx-clean-revisions failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_dcr = sub.add_parser("docx-clean-revisions", help="Accept all Word Track Changes and strip all comments cleanly")
+    p_dcr.add_argument("file")
+    p_dcr.add_argument("-o", "--output", default=None)
+    p_dcr.add_argument("--keep-revisions", action="store_true")
+    p_dcr.add_argument("--keep-comments", action="store_true")
+    p_dcr.add_argument("--json", action="store_true")
+    p_dcr.set_defaults(func=_cmd_docx_clean_revisions)
+
+    def _cmd_pdf_verify_sign(args: argparse.Namespace) -> int:
+        from core.converter.pdf_toolkit import verify_pdf_crypto_signature
+        try:
+            return _print_result(verify_pdf_crypto_signature(args.file), args.json)
+        except Exception as exc:
+            print(f"[ERROR] pdf-verify-sign failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_pvs = sub.add_parser("pdf-verify-sign", help="Verify embedded PDF PKCS#7 / PAdES cryptographic signature")
+    p_pvs.add_argument("file")
+    p_pvs.add_argument("--json", action="store_true")
+    p_pvs.set_defaults(func=_cmd_pdf_verify_sign)
+
+    def _cmd_pdf_dynamic_stamp(args: argparse.Namespace) -> int:
+        from core.converter.pdf_toolkit import stamp_business_badge_pdf
+        try:
+            return _print_result(
+                stamp_business_badge_pdf(
+                    args.file,
+                    args.output,
+                    preset=args.preset,
+                    custom_text=args.text,
+                    subtitle=args.subtitle,
+                    include_date=not args.no_date,
+                    position=args.position,
+                    color=args.color,
+                    pages=args.pages,
+                ),
+                args.json,
+            )
+        except Exception as exc:
+            print(f"[ERROR] pdf-dynamic-stamp failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_pds = sub.add_parser("pdf-dynamic-stamp", help="Stamp dynamic Vietnamese business badge onto PDF pages")
+    p_pds.add_argument("file")
+    p_pds.add_argument("-o", "--output", required=True)
+    p_pds.add_argument("--preset", default="DA_THANH_TOAN")
+    p_pds.add_argument("--text", default=None)
+    p_pds.add_argument("--subtitle", default=None)
+    p_pds.add_argument("--no-date", action="store_true")
+    p_pds.add_argument("--position", default="top_right")
+    p_pds.add_argument("--color", default=None)
+    p_pds.add_argument("--pages", default="all")
+    p_pds.add_argument("--json", action="store_true")
+    p_pds.set_defaults(func=_cmd_pdf_dynamic_stamp)
+
+    def _cmd_pptx_patch(args: argparse.Namespace) -> int:
+        from core.pptx.toolkit import batch_mail_merge_pptx, inspect_pptx_tokens, patch_pptx_template
+        try:
+            if args.inspect:
+                return _print_result(inspect_pptx_tokens(args.template), args.json)
+            if args.batch_data:
+                out_zip = args.output or (args.template.rsplit(".", 1)[0] + "_merged.zip")
+                return _print_result(batch_mail_merge_pptx(args.template, args.batch_data, out_zip), args.json)
+            data = json.loads(open(args.data, "r", encoding="utf-8").read()) if args.data and args.data.endswith(".json") else json.loads(args.data or "{}")
+            out_p = args.output or (args.template.rsplit(".", 1)[0] + "_patched.pptx")
+            return _print_result(patch_pptx_template(args.template, out_p, replacements=data), args.json)
+        except Exception as exc:
+            print(f"[ERROR] pptx-patch failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_pp = sub.add_parser("pptx-patch", help="Inspect, fill {{KEY}} tokens, or batch mail merge PowerPoint templates")
+    p_pp.add_argument("template")
+    p_pp.add_argument("--inspect", action="store_true")
+    p_pp.add_argument("--data", default=None, help="JSON file path or inline JSON string")
+    p_pp.add_argument("--batch-data", default=None, help="Excel/CSV/JSON dataset for batch PPTX merge (.zip)")
+    p_pp.add_argument("-o", "--output", default=None)
+    p_pp.add_argument("--json", action="store_true")
+    p_pp.set_defaults(func=_cmd_pptx_patch)
+
+    def _cmd_pptx_compress(args: argparse.Namespace) -> int:
+        from core.pptx.toolkit import compress_pptx_images
+        try:
+            return _print_result(compress_pptx_images(args.file, output_path=args.output, max_dimension=args.max_dim, jpeg_quality=args.quality), args.json)
+        except Exception as exc:
+            print(f"[ERROR] pptx-compress failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_pc = sub.add_parser("pptx-compress", help="Compress embedded images inside a PowerPoint (.pptx) deck")
+    p_pc.add_argument("file")
+    p_pc.add_argument("-o", "--output", default=None)
+    p_pc.add_argument("--max-dim", type=int, default=1600)
+    p_pc.add_argument("--quality", type=int, default=80)
+    p_pc.add_argument("--json", action="store_true")
+    p_pc.set_defaults(func=_cmd_pptx_compress)
+
+    def _cmd_clean_before_send(args: argparse.Namespace) -> int:
+        from core.security.clean_before_send import clean_before_send
+        try:
+            return _print_result(
+                clean_before_send(
+                    args.file,
+                    output_path=args.output,
+                    redact_pii=args.redact_pii,
+                    paste_excel_values=args.paste_values,
+                    strip_pptx_notes=args.strip_notes,
+                    compress_pptx=args.compress_pptx,
+                    convert_pdfa=args.pdfa,
+                ),
+                args.json,
+            )
+        except Exception as exc:
+            print(f"[ERROR] clean-before-send failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_cbs = sub.add_parser("clean-before-send", help="1-Click external delivery cleaner for DOCX/XLSX/PDF/PPTX")
+    p_cbs.add_argument("file")
+    p_cbs.add_argument("-o", "--output", default=None)
+    p_cbs.add_argument("--redact-pii", action="store_true")
+    p_cbs.add_argument("--paste-values", action="store_true")
+    p_cbs.add_argument("--strip-notes", action="store_true")
+    p_cbs.add_argument("--compress-pptx", action="store_true")
+    p_cbs.add_argument("--pdfa", action="store_true")
+    p_cbs.add_argument("--json", action="store_true")
+    p_cbs.set_defaults(func=_cmd_clean_before_send)
+
+    def _cmd_templates(args: argparse.Namespace) -> int:
+        from core.templates_store import TemplateLibraryStore
+        try:
+            store = TemplateLibraryStore()
+            if args.action == "save":
+                if not args.file:
+                    raise ValueError("--file is required for save")
+                return _print_result(store.save_template(args.file, name=args.name or "", category=args.category, description=args.desc, tags=args.tags), args.json)
+            if args.action == "delete":
+                if not args.id:
+                    raise ValueError("--id is required for delete")
+                return _print_result({"ok": store.delete_template(args.id), "id": args.id}, args.json)
+            return _print_result({"ok": True, "templates": store.list_templates(category=args.category if args.category != "chung" else None, search=args.search)}, args.json)
+        except Exception as exc:
+            print(f"[ERROR] templates failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_tpl = sub.add_parser("templates", help="Manage local SQLite Office Template Library (list, save, delete)")
+    p_tpl.add_argument("action", choices=["list", "save", "delete"])
+    p_tpl.add_argument("--file", default=None)
+    p_tpl.add_argument("--id", default=None)
+    p_tpl.add_argument("--name", default="")
+    p_tpl.add_argument("--category", default="chung")
+    p_tpl.add_argument("--desc", default="")
+    p_tpl.add_argument("--tags", default="")
+    p_tpl.add_argument("--search", default=None)
+    p_tpl.add_argument("--json", action="store_true")
+    p_tpl.set_defaults(func=_cmd_templates)
 

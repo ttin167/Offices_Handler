@@ -782,6 +782,43 @@ def cmd_ocr_scan(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# image-enhance (Perspective Flatten & Optical Deblur)
+# ---------------------------------------------------------------------------
+
+def cmd_image_enhance(args: argparse.Namespace) -> int:
+    from core.converter.image_enhancer import enhance_document_or_photo
+
+    src = os.path.abspath(args.file)
+    if not os.path.isfile(src):
+        print(f"[ERROR] Input file not found: {src}", file=sys.stderr)
+        return 1
+
+    try:
+        res = enhance_document_or_photo(
+            input_path=src,
+            output_path=args.output,
+            mode=args.mode,
+            scale=args.scale,
+            auto_crop_perspective=not args.no_auto_crop,
+            deblur_strength=args.deblur,
+            add_film_grain=not args.no_grain,
+            filter_red_stamp=bool(args.filter_red_stamp),
+            output_format=args.format,
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"[OK] Enhanced ({res['mode']} {res['scale']}x) -> {res['output_path']} "
+                f"({res['width']}x{res['height']} @ {res['dpi']} DPI, perspective={res['perspective_applied']})"
+            )
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] image-enhance failed: {exc}", file=sys.stderr)
+        return 2
+
+
+# ---------------------------------------------------------------------------
 # docx-translate
 # ---------------------------------------------------------------------------
 
@@ -2442,6 +2479,20 @@ Examples:
     p_ocr.add_argument("--no-red-stamp", action="store_true", help="Disable HSV red-stamp filter")
     p_ocr.add_argument("--no-deskew", action="store_true", help="Disable automatic deskewing")
     p_ocr.set_defaults(func=cmd_ocr_scan)
+
+    # --- image-enhance (Perspective Flatten & Optical Deblur) ---
+    p_img = sub.add_parser("image-enhance", help="Flatten 4-corner perspective, optically deblur (Richardson-Lucy), and upscale photos/scans")
+    p_img.add_argument("file", help="Path to source image (.png, .jpg, .webp, .tiff) or .pdf")
+    p_img.add_argument("-o", "--output", default=None, help="Output image path")
+    p_img.add_argument("--mode", choices=["natural", "document", "cloud_hybrid"], default="natural", help="Enhancement mode (default: natural)")
+    p_img.add_argument("--scale", type=int, choices=[1, 2, 4], default=2, help="Upscale factor (default: 2)")
+    p_img.add_argument("--no-auto-crop", action="store_true", help="Keep original full framing without 4-corner perspective flatten")
+    p_img.add_argument("--no-grain", action="store_true", help="Disable subtle micro-grain finish in natural mode")
+    p_img.add_argument("--filter-red-stamp", action="store_true", help="Neutralize red ink stamps in document mode")
+    p_img.add_argument("--deblur", type=float, default=0.55, help="Optical deblurring strength [0.0-1.0] (default: 0.55)")
+    p_img.add_argument("--format", choices=["png", "jpg"], default="png", help="Output format (default: png)")
+    p_img.add_argument("--json", action="store_true", help="Print JSON metadata")
+    p_img.set_defaults(func=cmd_image_enhance)
 
     # --- qa-audit (v4.0) ---
     p_qa = sub.add_parser("qa-audit", help="Run Enterprise Unified QA Diagnostic (DOCX, XLSX, PPTX, Draw.io, Scans)")

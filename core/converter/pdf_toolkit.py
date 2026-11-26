@@ -10,11 +10,14 @@ Provides robust, high-performance PDF manipulation using PyMuPDF (fitz):
 """
 
 import base64
+import datetime
 import html
 import io
 import math
 import os
 import re
+import shutil
+import tempfile
 import zipfile
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
@@ -1996,13 +1999,19 @@ def verify_pdf_crypto_signature(pdf_path: str) -> Dict[str, Any]:
 
     any_tampered = any(s.get("tamper_detected") for s in signatures_found)
     all_verified = bool(signatures_found) and all(s.get("integrity_verified") for s in signatures_found)
+    first_sig = signatures_found[0] if signatures_found else {}
     return {
         "success": True,
         "is_signed": len(signatures_found) > 0,
         "has_crypto_signature": len(signatures_found) > 0,
         "signature_count": len(signatures_found),
         "integrity_verified": all_verified,
+        "integrity_ok": all_verified and not any_tampered,
         "tamper_detected": any_tampered,
+        "signer_name": first_sig.get("signer_name", ""),
+        "reason": first_sig.get("reason", ""),
+        "subfilter": first_sig.get("subfilter", ""),
+        "sha256": first_sig.get("sha256_digest", ""),
         "signatures": signatures_found,
     }
 
@@ -2314,6 +2323,371 @@ def fill_pdf_form_fields(
         "total_filled": filled_count,
         "updated_fields": updated_fields,
         "flattened": flatten,
+    }
+
+
+def split_pdf_by_size(
+    pdf_path: str,
+    max_mb: float,
+    output_zip: str,
+) -> Dict[str, Any]:
+    """
+    Split a PDF into consecutive multi-page PDF chunks such that each chunk stays
+    at or below `max_mb` megabytes (ideal for e-tax, banking, and public-portal limits),
+    then bundle all chunks into `output_zip`.
+    """
+    src = os.path.abspath(pdf_path)
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"PDF file not found: {src}")
+    if max_mb < 0.05:
+        raise ValueError("max_mb phải >= 0.05 MB.")
+
+    dest_zip = os.path.abspath(output_zip)
+    os.makedirs(os.path.dirname(dest_zip), exist_ok=True)
+    max_bytes = int(max_mb * 1024 * 1024)
+
+    src_doc = fitz.open(src)
+    total_pages = len(src_doc)
+    if total_pages == 0:
+        src_doc.close()
+        raise ValueError("PDF nguồn không có trang nào.")
+
+    staging = tempfile.mkdtemp(prefix="ag_pdf_split_mb_")
+    parts_meta: List[Dict[str, Any]] = []
+    oversized_pages: List[int] = []
+
+    try:
+        part_idx = 1
+        cur_start = 0
+        cur_doc = fitz.open()
+
+        def _flush_part(doc_obj: "fitz.Document", start_p: int, end_p: int, idx: int) -> None:
+            fname = f"part_{idx:02d}_p{start_p + 1}-{end_p + 1}.pdf"
+            fpath = os.path.join(staging, fname)
+            doc_obj.save(fpath, garbage=3, deflate=True)
+            fsize = os.path.getsize(fpath)
+            parts_meta.append(
+                {
+                    "filename": fname,
+                    "pages": f"{start_p + 1}-{end_p + 1}",
+                    "page_count": end_p - start_p + 1,
+                    "size_bytes": fsize,
+                    "size_mb": round(fsize / (1024 * 1024), 3),
+                }
+            )
+
+        for p_idx in range(total_pages):
+            if len(cur_doc) == 0:
+                cur_doc.insert_pdf(src_doc, from_page=p_idx, to_page=p_idx)
+                cur_start = p_idx
+                single_size = len(cur_doc.tobytes(garbage=3, deflate=True))
+                if single_size > max_bytes:
+                    oversized_pages.append(p_idx + 1)
+                    _flush_part(cur_doc, cur_start, p_idx, part_idx)
+                    cur_doc.close()
+                    cur_doc = fitz.open()
+                    part_idx += 1
+                continue
+
+            # Probe candidate size with next page appended
+            probe = fitz.open()
+            probe.insert_pdf(cur_doc)
+            probe.insert_pdf(src_doc, from_page=p_idx, to_page=p_idx)
+            est_bytes = len(probe.tobytes(garbage=3, deflate=True))
+            probe.close()
+
+            if est_bytes > max_bytes:
+                _flush_part(cur_doc, cur_start, p_idx - 1, part_idx)
+                cur_doc.close()
+                cur_doc = fitz.open()
+                part_idx += 1
+                cur_doc.insert_pdf(src_doc, from_page=p_idx, to_page=p_idx)
+                cur_start = p_idx
+                single_size = len(cur_doc.tobytes(garbage=3, deflate=True))
+                if single_size > max_bytes:
+                    oversized_pages.append(p_idx + 1)
+            else:
+                cur_doc.insert_pdf(src_doc, from_page=p_idx, to_page=p_idx)
+
+        if len(cur_doc) > 0:
+            _flush_part(cur_doc, cur_start, total_pages - 1, part_idx)
+        cur_doc.close()
+
+        with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in parts_meta:
+                zf.write(os.path.join(staging, item["filename"]), arcname=item["filename"])
+    finally:
+        src_doc.close()
+        shutil.rmtree(staging, ignore_errors=True)
+
+    return {
+        "success": True,
+        "output_zip": dest_zip,
+        "max_mb": max_mb,
+        "total_pages": total_pages,
+        "parts_count": len(parts_meta),
+        "parts": parts_meta,
+        "oversized_single_pages": oversized_pages,
+    }
+
+
+def split_pdf_by_bookmarks(
+    pdf_path: str,
+    output_zip: str,
+    level: int = 1,
+) -> Dict[str, Any]:
+    """
+    Split a PDF into chapter/section PDF files according to its embedded TOC / Bookmarks
+    at heading depth `level`, then bundle everything into `output_zip`.
+    """
+    src = os.path.abspath(pdf_path)
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"PDF file not found: {src}")
+
+    dest_zip = os.path.abspath(output_zip)
+    os.makedirs(os.path.dirname(dest_zip), exist_ok=True)
+
+    src_doc = fitz.open(src)
+    total_pages = len(src_doc)
+    toc = src_doc.get_toc(simple=True) or []
+    if not toc:
+        src_doc.close()
+        raise ValueError("Tệp PDF này không có Mục lục (Bookmarks/TOC) để tách tự động.")
+
+    target_entries = [entry for entry in toc if entry[0] <= max(1, int(level))]
+    if not target_entries:
+        min_lvl = min(entry[0] for entry in toc)
+        target_entries = [entry for entry in toc if entry[0] == min_lvl]
+
+    # Normalize 1-based start pages and deduplicate identical start pages cleanly
+    spans: List[Tuple[str, int, int]] = []
+    cleaned_starts: List[Tuple[str, int]] = []
+    for _, title, page_1b in target_entries:
+        p0 = max(0, min(total_pages - 1, int(page_1b) - 1))
+        if cleaned_starts and cleaned_starts[-1][1] == p0:
+            continue
+        cleaned_starts.append((str(title or "Section").strip(), p0))
+
+    for idx, (title, start_p) in enumerate(cleaned_starts):
+        end_p = (cleaned_starts[idx + 1][1] - 1) if idx + 1 < len(cleaned_starts) else (total_pages - 1)
+        if end_p < start_p:
+            end_p = start_p
+        spans.append((title, start_p, end_p))
+
+    staging = tempfile.mkdtemp(prefix="ag_pdf_split_toc_")
+    parts_meta: List[Dict[str, Any]] = []
+    try:
+        for idx, (title, start_p, end_p) in enumerate(spans, start=1):
+            safe_title = re.sub(r'[\\/*?:"<>|\x00-\x1f]+', "_", title).strip(". ")[:60] or f"Chuong_{idx}"
+            fname = f"{idx:02d}_{safe_title}.pdf"
+            fpath = os.path.join(staging, fname)
+            sub = fitz.open()
+            sub.insert_pdf(src_doc, from_page=start_p, to_page=end_p)
+            sub.save(fpath, garbage=3, deflate=True)
+            sub.close()
+            parts_meta.append(
+                {
+                    "filename": fname,
+                    "title": title,
+                    "pages": f"{start_p + 1}-{end_p + 1}",
+                    "page_count": end_p - start_p + 1,
+                }
+            )
+
+        with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in parts_meta:
+                zf.write(os.path.join(staging, item["filename"]), arcname=item["filename"])
+    finally:
+        src_doc.close()
+        shutil.rmtree(staging, ignore_errors=True)
+
+    return {
+        "success": True,
+        "output_zip": dest_zip,
+        "level": level,
+        "total_pages": total_pages,
+        "parts_count": len(parts_meta),
+        "parts": parts_meta,
+    }
+
+
+DYNAMIC_STAMP_PRESETS: Dict[str, Dict[str, Any]] = {
+    "DA_THANH_TOAN": {"label": "ĐÃ THANH TOÁN", "color": "red"},
+    "BAN_SAO_Y": {"label": "SAO Y BẢN CHÍNH", "color": "red"},
+    "DA_KIEM_TRA": {"label": "ĐÃ KIỂM TRA", "color": "blue"},
+    "DA_DUYET": {"label": "ĐÃ PHÊ DUYỆT", "color": "green"},
+    "MAT": {"label": "TÀI LIỆU MẬT", "color": "red"},
+    "KHAN": {"label": "HỎA TỐC / KHẨN", "color": "red"},
+    "NHAP": {"label": "BẢN NHÁP / DRAFT", "color": "slate"},
+}
+
+_STAMP_COLORS: Dict[str, Tuple[float, float, float]] = {
+    "red": (0.80, 0.08, 0.12),
+    "blue": (0.09, 0.30, 0.68),
+    "green": (0.06, 0.50, 0.25),
+    "slate": (0.30, 0.35, 0.42),
+}
+
+
+def stamp_business_badge_pdf(
+    pdf_path: str,
+    output_path: str,
+    preset: str = "DA_THANH_TOAN",
+    custom_text: Optional[str] = None,
+    subtitle: Optional[str] = None,
+    include_date: bool = True,
+    position: str = "top_right",
+    color: Optional[str] = None,
+    angle: float = -12.0,
+    pages: Any = "all",
+    opacity: float = 0.88,
+    x_pct: Optional[float] = None,
+    y_pct: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Stamp a crisp vector double-bordered Vietnamese office business badge
+    (e.g., `ĐÃ THANH TOÁN`, `SAO Y BẢN CHÍNH`, `ĐÃ KIỂM TRA`, `TÀI LIỆU MẬT`)
+    with dynamic date and optional approver subtitle onto selected PDF pages.
+    """
+    src = os.path.abspath(pdf_path)
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"PDF file not found: {src}")
+
+    dest = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+
+    preset_key = (preset or "DA_THANH_TOAN").strip().upper()
+    preset_cfg = DYNAMIC_STAMP_PRESETS.get(preset_key, DYNAMIC_STAMP_PRESETS["DA_THANH_TOAN"])
+    main_label = (custom_text or "").strip() or preset_cfg["label"]
+    color_key = (color or preset_cfg["color"] or "red").strip().lower()
+    rgb = _STAMP_COLORS.get(color_key, _STAMP_COLORS["red"])
+
+    sub_lines: List[str] = []
+    if include_date:
+        sub_lines.append(f"Ngày {datetime.datetime.now().strftime('%d/%m/%Y')}")
+    if subtitle and subtitle.strip():
+        sub_lines.append(subtitle.strip())
+
+    doc = fitz.open(src)
+    total_pages = len(doc)
+    ttf_font = _find_system_font(prefer_serif=False)
+
+    if str(pages).strip().lower() in ("", "all", "*"):
+        target_indices = list(range(total_pages))
+    else:
+        target_indices = _resolve_signature_pages(pages, total_pages)
+
+    stamped_pages: List[int] = []
+    pos_norm = (position or "top_right").strip().lower()
+
+    try:
+        for p_idx in target_indices:
+            if p_idx < 0 or p_idx >= total_pages:
+                continue
+            page = doc[p_idx]
+            fontname = "helv"
+            used_fontfile: Optional[str] = None
+            if ttf_font:
+                try:
+                    page.insert_font(fontname="stamp_vn", fontfile=ttf_font)
+                    fontname = "stamp_vn"
+                    used_fontfile = ttf_font
+                except Exception:
+                    pass
+
+            rect = page.rect
+            main_fs = 13.5
+            sub_fs = 9.0
+            main_w = _measure_text_width(main_label, main_fs, fontfile=used_fontfile)
+            sub_w = max(
+                (_measure_text_width(ln, sub_fs, fontfile=used_fontfile) for ln in sub_lines),
+                default=0.0,
+            )
+            box_w = max(135.0, min(rect.width * 0.45, max(main_w, sub_w) + 28.0))
+            box_h = 34.0 + (len(sub_lines) * 13.0)
+            margin = 34.0
+
+            if x_pct is not None and y_pct is not None:
+                cx = max(0.0, min(1.0, float(x_pct))) * rect.width
+                cy = max(0.0, min(1.0, float(y_pct))) * rect.height
+                x0 = max(12.0, min(rect.width - box_w - 12.0, cx - box_w / 2.0))
+                y0 = max(12.0, min(rect.height - box_h - 12.0, cy - box_h / 2.0))
+            elif pos_norm == "top_left":
+                x0, y0 = margin, margin
+            elif pos_norm == "bottom_left":
+                x0, y0 = margin, rect.height - box_h - margin
+            elif pos_norm == "bottom_right":
+                x0, y0 = rect.width - box_w - margin, rect.height - box_h - margin
+            elif pos_norm == "center":
+                x0, y0 = (rect.width - box_w) / 2.0, (rect.height - box_h) / 2.0
+            else:  # top_right default
+                x0, y0 = rect.width - box_w - margin, margin
+
+            outer = fitz.Rect(x0, y0, x0 + box_w, y0 + box_h)
+            inner = fitz.Rect(x0 + 3.0, y0 + 3.0, x0 + box_w - 3.0, y0 + box_h - 3.0)
+            center_pt = fitz.Point((outer.x0 + outer.x1) / 2.0, (outer.y0 + outer.y1) / 2.0)
+            morph = (center_pt, fitz.Matrix(angle))
+
+            shape = page.new_shape()
+            shape.draw_rect(outer)
+            shape.finish(color=rgb, width=1.8, stroke_opacity=opacity, morph=morph)
+            shape.draw_rect(inner)
+            shape.finish(color=rgb, width=0.7, stroke_opacity=opacity, morph=morph)
+
+            # Main badge label
+            eff_main_fs = main_fs
+            if main_w > box_w - 16.0 and main_w > 0:
+                eff_main_fs = max(8.5, main_fs * ((box_w - 16.0) / main_w))
+                main_w = _measure_text_width(main_label, eff_main_fs, fontfile=used_fontfile)
+            main_x = outer.x0 + (box_w - main_w) / 2.0
+            main_y = outer.y0 + 19.0
+            shape.insert_text(
+                fitz.Point(main_x, main_y),
+                main_label,
+                fontname=fontname,
+                fontsize=eff_main_fs,
+                color=rgb,
+                fill_opacity=opacity,
+                morph=morph,
+            )
+
+            # Date & subtitle lines
+            cur_y = main_y + 13.0
+            for ln in sub_lines:
+                lw = _measure_text_width(ln, sub_fs, fontfile=used_fontfile)
+                eff_sub_fs = sub_fs
+                if lw > box_w - 16.0 and lw > 0:
+                    eff_sub_fs = max(7.0, sub_fs * ((box_w - 16.0) / lw))
+                    lw = _measure_text_width(ln, eff_sub_fs, fontfile=used_fontfile)
+                lx = outer.x0 + (box_w - lw) / 2.0
+                shape.insert_text(
+                    fitz.Point(lx, cur_y),
+                    ln,
+                    fontname=fontname,
+                    fontsize=eff_sub_fs,
+                    color=rgb,
+                    fill_opacity=opacity,
+                    morph=morph,
+                )
+                cur_y += 12.5
+
+            shape.commit()
+            stamped_pages.append(p_idx + 1)
+
+        doc.save(dest, garbage=3, deflate=True)
+    finally:
+        doc.close()
+
+    return {
+        "success": True,
+        "output_path": dest,
+        "preset": preset_key,
+        "label": main_label,
+        "sub_lines": sub_lines,
+        "position": "custom" if (x_pct is not None and y_pct is not None) else pos_norm,
+        "x_pct": float(x_pct) if x_pct is not None else None,
+        "y_pct": float(y_pct) if y_pct is not None else None,
+        "stamped_pages": stamped_pages,
     }
 
 

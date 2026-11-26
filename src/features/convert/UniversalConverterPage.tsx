@@ -32,6 +32,8 @@ const TARGET_OPTIONS: Array<{ value: string; label: string }> = [
   { value: '.html', label: 'Web HTML5 (.html)' },
   { value: '.pptx', label: 'Slide PowerPoint 16:9 (.pptx)' },
   { value: '.xlsx', label: 'Bảng tính Excel (.xlsx)' },
+  { value: '.csv', label: 'Dữ liệu bảng CSV UTF-8 (.csv)' },
+  { value: '.json', label: 'Dữ liệu JSON (.json)' },
 ];
 
 export function UniversalConverterPage() {
@@ -61,7 +63,7 @@ export function UniversalConverterPage() {
 
   useEffect(() => {
     const hf = consumeHandoffFile();
-    if (hf && ['pdf', 'docx', 'md', 'markdown', 'html', 'htm', 'xlsx', 'xls', 'xlsm'].includes(hf.ext.toLowerCase())) {
+    if (hf && ['pdf', 'docx', 'md', 'markdown', 'html', 'htm', 'xlsx', 'xls', 'xlsm', 'pptx', 'csv', 'json'].includes(hf.ext.toLowerCase())) {
       const sel = sessionFileToSelected(hf);
       setSourceFile(sel);
       suggestDefaultTarget(sel.ext);
@@ -72,9 +74,10 @@ export function UniversalConverterPage() {
     const clean = ext.toLowerCase().replace('.', '');
     if (clean === 'pdf') setTargetExt('.docx');
     else if (clean === 'docx') setTargetExt('.pdf');
-    else if (clean === 'xls') setTargetExt('.xlsx');
+    else if (clean === 'pptx') setTargetExt('.pdf');
+    else if (clean === 'xls' || clean === 'csv' || clean === 'json') setTargetExt('.xlsx');
     else if (clean === 'xlsx' || clean === 'xlsm') setTargetExt('.docx');
-    else if (clean === 'md' || clean === 'markdown') setTargetExt('.docx');
+    else if (clean === 'md' || clean === 'markdown' || clean === 'html' || clean === 'htm') setTargetExt('.docx');
     else setTargetExt('.docx');
   };
 
@@ -278,8 +281,8 @@ export function UniversalConverterPage() {
 
       {convMode === 'single' ? (
         <FileDropZone
-          label="Tài liệu nguồn (PDF, Word DOCX, Markdown, HTML, Excel)"
-          accept=".pdf,.docx,.md,.markdown,.html,.htm,.xlsx,.xls,.xlsm"
+          label="Tài liệu nguồn (PDF, Word, PowerPoint, Markdown, HTML, Excel, CSV, JSON)"
+          accept=".pdf,.docx,.pptx,.md,.markdown,.html,.htm,.xlsx,.xls,.xlsm,.csv,.json"
           selectedFile={sourceFile}
           onFileSelected={handleSelectFile}
           onClear={() => {
@@ -300,7 +303,7 @@ export function UniversalConverterPage() {
               <input
                 type="file"
                 multiple
-                accept=".pdf,.docx,.md,.markdown,.html,.htm,.xlsx,.xls,.xlsm"
+                accept=".pdf,.docx,.pptx,.md,.markdown,.html,.htm,.xlsx,.xls,.xlsm,.csv,.json"
                 className="hidden"
                 onChange={(e) => {
                   void handleBatchUpload(e.target.files);
@@ -481,29 +484,42 @@ export function UniversalConverterPage() {
           </div>
         </div>
       ) : null}
-
-      <Button
-        variant="primary"
-        loading={running}
-        disabled={convMode === 'single' ? !sourceFile : batchFiles.length === 0}
-        icon={<ArrowRightLeft className="h-4 w-4" />}
-        onClick={handleConvert}
-        className="w-full bg-indigo-600 hover:bg-indigo-700"
-      >
-        {convMode === 'batch'
-          ? `Chuyển đổi ${batchFiles.length} tệp sang ${targetExt.toUpperCase()} (.ZIP)`
-          : `Chuyển đổi sang ${targetExt.toUpperCase()}`}
-      </Button>
     </div>
   );
+
+  const sourcePreviewTarget =
+    convMode === 'single' && sourceFile
+      ? {
+          filePath: sourceFile.filePath,
+          filename: sourceFile.filename,
+          ext: sourceFile.ext,
+          previewUrl: sourceFile.previewUrl,
+          downloadUrl: sourceFile.downloadUrl,
+        }
+      : null;
 
   return (
     <SplitWorkspace
       title="Chuyển Đổi Tài Liệu Đa Chiều (Lossless)"
-      subtitle="Chuyển đổi đa chiều PDF ↔ Word DOCX ↔ Markdown ↔ HTML ↔ PowerPoint 16:9 ↔ Excel, bảo toàn bảng biểu và phát hiện PDF Scan."
+      subtitle="Chuyển đổi đa chiều PDF ↔ Word DOCX ↔ Markdown ↔ HTML ↔ PowerPoint 16:9 ↔ Excel/CSV/JSON, bảo toàn bảng biểu."
       badgeText="Universal Engine"
       accent="studio"
       leftPanel={leftPanel}
+      stickyFooter={
+        <Button
+          variant="primary"
+          accent="studio"
+          loading={running}
+          disabled={convMode === 'single' ? !sourceFile : batchFiles.length === 0}
+          icon={<ArrowRightLeft className="h-4 w-4" />}
+          onClick={handleConvert}
+          className="w-full"
+        >
+          {convMode === 'batch'
+            ? `Chuyển đổi ${batchFiles.length} tệp sang ${targetExt.toUpperCase()} (.ZIP)`
+            : `Chuyển đổi sang ${targetExt.toUpperCase()}`}
+        </Button>
+      }
       resultPanel={
         outputSession ? (
           <ResultPreviewCard
@@ -535,6 +551,7 @@ export function UniversalConverterPage() {
         ) : undefined
       }
       previewTarget={previewTarget}
+      compareSourceTarget={sourcePreviewTarget}
       rightHeaderExtra={<Badge tone="indigo">Zero-Data-Loss AST</Badge>}
     />
   );

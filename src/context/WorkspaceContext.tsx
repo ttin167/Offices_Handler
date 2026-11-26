@@ -1,13 +1,18 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import type { SessionFile, ToolId } from '../types/workspace';
+import { getToolMeta } from '../config/navigation';
+import type { DomainGroupId, SessionFile, ToolId } from '../types/workspace';
 
 interface WorkspaceContextValue {
   activeTool: ToolId;
+  activeDomain: DomainGroupId;
+  setActiveDomain: (domain: DomainGroupId) => void;
   handoffFile: SessionFile | null;
   navigateToTool: (tool: ToolId, fileToLoad?: SessionFile | null) => void;
   consumeHandoffFile: () => SessionFile | null;
   sidebarCollapsed: boolean;
   setSidebarCollapsed: React.Dispatch<React.SetStateAction<boolean>>;
+  mobileNavOpen: boolean;
+  setMobileNavOpen: React.Dispatch<React.SetStateAction<boolean>>;
   copilotOpen: boolean;
   setCopilotOpen: React.Dispatch<React.SetStateAction<boolean>>;
   commandPaletteOpen: boolean;
@@ -28,8 +33,10 @@ const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
 export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [activeTool, setActiveTool] = useState<ToolId>('home');
+  const [activeDomain, setActiveDomainState] = useState<DomainGroupId>('home');
   const [handoffFile, setHandoffFile] = useState<SessionFile | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -38,8 +45,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [printModalOpen, setPrintModalOpen] = useState(false);
   const [printTargetFile, setPrintTargetFile] = useState<{ filePath: string; filename: string } | null>(null);
 
+  const setActiveDomain = useCallback((domain: DomainGroupId) => {
+    setActiveDomainState(domain);
+    setSidebarCollapsed(false);
+  }, []);
+
   const navigateToTool = useCallback((tool: ToolId, fileToLoad?: SessionFile | null) => {
     setActiveTool(tool);
+    setActiveDomainState(getToolMeta(tool).domain);
+    setMobileNavOpen(false);
     if (fileToLoad) {
       setHandoffFile(fileToLoad);
     }
@@ -75,11 +89,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     <WorkspaceContext.Provider
       value={{
         activeTool,
+        activeDomain,
+        setActiveDomain,
         handoffFile,
         navigateToTool,
         consumeHandoffFile,
         sidebarCollapsed,
         setSidebarCollapsed,
+        mobileNavOpen,
+        setMobileNavOpen,
         copilotOpen,
         setCopilotOpen,
         commandPaletteOpen,

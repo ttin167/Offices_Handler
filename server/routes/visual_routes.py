@@ -470,3 +470,189 @@ def handle_math_parse(handler: Any) -> None:
             for t in tokens
         ],
     })
+
+
+@router.post("/api/pptx/inspect-tokens")
+def handle_pptx_inspect_tokens(handler: Any) -> None:
+    """Discover {{KEY}} and {{IMAGE:key}} tokens inside a PowerPoint template."""
+    try:
+        from core.pptx.toolkit import inspect_pptx_tokens
+
+        body = read_json_body(handler)
+        raw_src, src = resolve_body_file(body, ("file_path", "pptx_path", "template", "filepath", "filename"))
+        if not src:
+            send_json(handler, {"success": False, "error": f"Không tìm thấy tệp PowerPoint: {raw_src}"}, status=400)
+            return
+        res = inspect_pptx_tokens(src)
+        send_json(handler, {"success": True, **res})
+    except Exception as exc:
+        send_json(handler, {"success": False, "error": f"Lỗi quét biến PowerPoint: {exc}"}, status=500)
+
+
+@router.post("/api/pptx/patch")
+def handle_pptx_patch(handler: Any) -> None:
+    """Fill {{KEY}} / {{IMAGE:key}} placeholders inside a PowerPoint template."""
+    try:
+        from core.pptx.toolkit import patch_pptx_template
+
+        body = read_json_body(handler)
+        raw_src, src = resolve_body_file(body, ("file_path", "pptx_path", "template", "filepath", "filename"))
+        if not src:
+            send_json(handler, {"success": False, "error": f"Không tìm thấy tệp PowerPoint: {raw_src}"}, status=400)
+            return
+        replacements = body.get("replacements") or body.get("data") or {}
+        raw_imgs = body.get("image_replacements") or body.get("images") or {}
+        resolved_imgs = {}
+        if isinstance(raw_imgs, dict):
+            for k, v in raw_imgs.items():
+                rp = resolve_workspace_file(str(v))
+                if rp:
+                    resolved_imgs[str(k)] = rp
+
+        base_name = os.path.splitext(os.path.basename(src))[0]
+        out_name = f"{base_name}_patched.pptx"
+        out_path = os.path.join(get_output_dir(), out_name)
+        res = patch_pptx_template(src, out_path, replacements=replacements, image_replacements=resolved_imgs or None)
+        _record_safe("pptx_patch", os.path.basename(src), out_name, res["output_path"])
+        send_json(handler, {"success": True, "filename": out_name, "download_url": download_url_for(out_name), **res})
+    except Exception as exc:
+        send_json(handler, {"success": False, "error": f"Lỗi điền mẫu PowerPoint: {exc}"}, status=500)
+
+
+@router.post("/api/pptx/mail-merge")
+def handle_pptx_mail_merge(handler: Any) -> None:
+    """Batch mail merge a PowerPoint template against Excel/CSV/JSON data into a ZIP."""
+    try:
+        from core.pptx.toolkit import batch_mail_merge_pptx
+
+        body = read_json_body(handler)
+        raw_tpl, tpl = resolve_body_file(body, ("template", "template_path", "file_path", "pptx_path"))
+        if not tpl:
+            send_json(handler, {"success": False, "error": f"Không tìm thấy mẫu PowerPoint: {raw_tpl}"}, status=400)
+            return
+
+        data_param = body.get("data_source") or body.get("data")
+        if isinstance(data_param, str):
+            data_source = resolve_workspace_file(data_param)
+            if not data_source:
+                send_json(handler, {"success": False, "error": f"Không tìm thấy tệp dữ liệu: {data_param}"}, status=400)
+                return
+        elif isinstance(data_param, list):
+            data_source = data_param
+        else:
+            send_json(handler, {"success": False, "error": "Cần cung cấp nguồn dữ liệu (.xlsx/.csv/.json hoặc danh sách bản ghi)."}, status=400)
+            return
+
+        base_name = os.path.splitext(os.path.basename(tpl))[0]
+        out_name = f"{base_name}_merged_slides.zip"
+        out_path = os.path.join(get_output_dir(), out_name)
+        res = batch_mail_merge_pptx(
+            tpl,
+            data_source,
+            out_path,
+            filename_pattern=str(body.get("filename_pattern") or body.get("pattern") or "slide_{index}"),
+        )
+        _record_safe("pptx_mail_merge", os.path.basename(tpl), out_name, out_path)
+        send_json(handler, {"success": True, "filename": out_name, "download_url": download_url_for(out_name), **res})
+    except Exception as exc:
+        send_json(handler, {"success": False, "error": f"Lỗi trộn hàng loạt PowerPoint: {exc}"}, status=500)
+
+
+@router.post("/api/pptx/compress")
+def handle_pptx_compress(handler: Any) -> None:
+    """Compress embedded raster images inside a PowerPoint deck."""
+    try:
+        from core.pptx.toolkit import compress_pptx_images
+
+        body = read_json_body(handler)
+        raw_src, src = resolve_body_file(body, ("file_path", "pptx_path", "filepath", "filename"))
+        if not src:
+            send_json(handler, {"success": False, "error": f"Không tìm thấy tệp PowerPoint: {raw_src}"}, status=400)
+            return
+
+        base_name = os.path.splitext(os.path.basename(src))[0]
+        out_name = f"{base_name}_compressed.pptx"
+        out_path = os.path.join(get_output_dir(), out_name)
+        res = compress_pptx_images(
+            src,
+            output_path=out_path,
+            max_dimension=int(body.get("max_dimension", 1600)),
+            jpeg_quality=int(body.get("jpeg_quality", 80)),
+        )
+        _record_safe("pptx_compress", os.path.basename(src), out_name, out_path)
+        send_json(handler, {"success": True, "filename": out_name, "download_url": download_url_for(out_name), **res})
+    except Exception as exc:
+        send_json(handler, {"success": False, "error": f"Lỗi nén ảnh PowerPoint: {exc}"}, status=500)
+
+
+@router.post("/api/pptx/merge")
+def handle_pptx_merge(handler: Any) -> None:
+    """Merge multiple PowerPoint presentations into one deck."""
+    try:
+        from core.pptx.toolkit import merge_pptx_files
+
+        body = read_json_body(handler)
+        raw_files = body.get("file_paths") or body.get("files") or body.get("inputs") or []
+        resolved = [rf for item in raw_files if (rf := resolve_workspace_file(str(item))) is not None]
+        if len(resolved) < 2:
+            send_json(handler, {"success": False, "error": "Cần chọn ít nhất 2 tệp PowerPoint (.pptx) để gộp."}, status=400)
+            return
+
+        out_name = str(body.get("output_name") or f"merged_slides_{int(time.time())}.pptx")
+        if not out_name.lower().endswith(".pptx"):
+            out_name += ".pptx"
+        out_path = os.path.join(get_output_dir(), out_name)
+        res = merge_pptx_files(resolved, out_path)
+        _record_safe("pptx_merge", f"{len(resolved)} decks", out_name, res["output_path"])
+        send_json(handler, {"success": True, "filename": out_name, "download_url": download_url_for(out_name), **res})
+    except Exception as exc:
+        send_json(handler, {"success": False, "error": f"Lỗi gộp PowerPoint: {exc}"}, status=500)
+
+
+@router.post("/api/pptx/split")
+def handle_pptx_split(handler: Any) -> None:
+    """Extract a subset of slides from a PowerPoint deck."""
+    try:
+        from core.pptx.toolkit import split_pptx_slides
+
+        body = read_json_body(handler)
+        raw_src, src = resolve_body_file(body, ("file_path", "pptx_path", "filepath", "filename"))
+        if not src:
+            send_json(handler, {"success": False, "error": f"Không tìm thấy tệp PowerPoint: {raw_src}"}, status=400)
+            return
+        ranges_str = str(body.get("slide_ranges") or body.get("ranges") or "").strip()
+        if not ranges_str:
+            send_json(handler, {"success": False, "error": "Cần nhập khoảng slide cần tách (VD: '1-3, 5')."}, status=400)
+            return
+
+        base_name = os.path.splitext(os.path.basename(src))[0]
+        out_name = f"{base_name}_slides_subset.pptx"
+        out_path = os.path.join(get_output_dir(), out_name)
+        res = split_pptx_slides(src, ranges_str, out_path)
+        _record_safe("pptx_split", os.path.basename(src), out_name, res["output_path"])
+        send_json(handler, {"success": True, "filename": out_name, "download_url": download_url_for(out_name), **res})
+    except Exception as exc:
+        send_json(handler, {"success": False, "error": f"Lỗi tách slide PowerPoint: {exc}"}, status=500)
+
+
+@router.post("/api/pptx/extract-notes")
+def handle_pptx_extract_notes(handler: Any) -> None:
+    """Extract PowerPoint slide text and Speaker Notes to Markdown or Word DOCX."""
+    try:
+        from core.pptx.toolkit import extract_pptx_notes_and_text
+
+        body = read_json_body(handler)
+        raw_src, src = resolve_body_file(body, ("file_path", "pptx_path", "filepath", "filename"))
+        if not src:
+            send_json(handler, {"success": False, "error": f"Không tìm thấy tệp PowerPoint: {raw_src}"}, status=400)
+            return
+        fmt = str(body.get("format") or body.get("target_format") or "md").strip().lower().lstrip(".")
+        ext = ".docx" if fmt == "docx" else ".md"
+        base_name = os.path.splitext(os.path.basename(src))[0]
+        out_name = f"{base_name}_notes{ext}"
+        out_path = os.path.join(get_output_dir(), out_name)
+        res = extract_pptx_notes_and_text(src, out_path, target_format=fmt)
+        _record_safe("pptx_extract_notes", os.path.basename(src), out_name, out_path)
+        send_json(handler, {"success": True, "filename": out_name, "download_url": download_url_for(out_name), **res})
+    except Exception as exc:
+        send_json(handler, {"success": False, "error": f"Lỗi trích xuất kịch bản PowerPoint: {exc}"}, status=500)

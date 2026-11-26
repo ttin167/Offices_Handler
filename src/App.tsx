@@ -11,6 +11,7 @@ import { SystemDiagnosticsModal } from './components/modals/SystemDiagnosticsMod
 import { QuickGuideModal } from './components/modals/QuickGuideModal';
 import { useWorkspace } from './context/WorkspaceContext';
 import { HomeLauncherPage } from './features/home/HomeLauncherPage';
+import { TemplateLibraryPage } from './features/templates/TemplateLibraryPage';
 import { WordPolishPage } from './features/word/WordPolishPage';
 import { WordMergeSplitWatermarkPage } from './features/word/WordMergeSplitWatermarkPage';
 import { MailMergePage } from './features/word/MailMergePage';
@@ -26,10 +27,13 @@ import { ExcelTemplatePage } from './features/excel/ExcelTemplatePage';
 import { UniversalConverterPage } from './features/convert/UniversalConverterPage';
 import { WorkflowPipelinePage } from './features/convert/WorkflowPipelinePage';
 import { OcrVietnamesePage } from './features/convert/OcrVietnamesePage';
+import { ImageEnhancePage } from './features/convert/ImageEnhancePage';
 import { QaSecurityPage } from './features/convert/QaSecurityPage';
 import { PresentationStudioPage } from './features/visual/PresentationStudioPage';
 import { DiagramStudioPage } from './features/visual/DiagramStudioPage';
 import type { ToolId } from './types/workspace';
+
+const APP_VER = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '5.2.0';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -74,6 +78,8 @@ function renderActivePage(tool: ToolId): React.ReactNode {
   switch (tool) {
     case 'home':
       return <HomeLauncherPage />;
+    case 'template-library':
+      return <TemplateLibraryPage />;
     case 'word-polish':
       return <WordPolishPage />;
     case 'word-merge-split':
@@ -104,6 +110,8 @@ function renderActivePage(tool: ToolId): React.ReactNode {
       return <WorkflowPipelinePage />;
     case 'ocr-vietnamese':
       return <OcrVietnamesePage />;
+    case 'scan-enhance':
+      return <ImageEnhancePage />;
     case 'qa-security':
       return <QaSecurityPage />;
     case 'presentation-studio':
@@ -117,27 +125,27 @@ export function App() {
   const { activeTool } = useWorkspace();
 
   return (
-    <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100">
+    <div className="flex min-h-screen flex-col bg-[#F4F6F9] text-slate-900 antialiased lg:h-screen lg:overflow-hidden dark:bg-[#0B1120] dark:text-slate-100">
       <HeaderBar />
 
-      <div className="flex flex-1 min-h-0">
+      <div className="flex min-h-0 flex-1">
         <LeftSidebar />
 
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex min-w-0 flex-1 flex-col lg:overflow-y-auto">
           <SessionFileTray />
 
-          <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-5 sm:px-6">
+          <main className="mx-auto w-full max-w-[1640px] flex-1 px-4 py-5 sm:px-6">
             <StudioErrorBoundary key={activeTool}>
               {renderActivePage(activeTool)}
             </StudioErrorBoundary>
           </main>
 
-          <footer className="border-t border-slate-200 bg-white/80 px-4 py-2.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400">
-            <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2">
+          <footer className="border-t border-slate-200/80 bg-white/80 px-4 py-2 text-[11px] text-slate-500 dark:border-slate-800/80 dark:bg-slate-900/70 dark:text-slate-400">
+            <div className="mx-auto flex max-w-[1640px] flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Lock className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                 <span>
-                  Antigravity Pure Office Studio v5.0.0 · Bảo mật Thuần Local (<code>127.0.0.1</code>) · Zero Cloud Leakage
+                  Antigravity Pure Office Studio v{APP_VER} · Bảo mật Thuần Local (<code>127.0.0.1</code>) · Zero Cloud Leakage
                 </span>
               </div>
               <span>Nhấn Ctrl+K để mở Bảng Lệnh Nhanh</span>

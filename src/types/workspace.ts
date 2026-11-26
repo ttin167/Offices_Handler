@@ -1,5 +1,6 @@
 export type ToolId =
   | 'home'
+  | 'template-library'
   | 'word-polish'
   | 'word-merge-split'
   | 'word-mail-merge'
@@ -15,9 +16,12 @@ export type ToolId =
   | 'convert-universal'
   | 'workflow-pipeline'
   | 'ocr-vietnamese'
+  | 'scan-enhance'
   | 'qa-security'
   | 'presentation-studio'
   | 'diagram-studio';
+
+export type DomainGroupId = 'home' | 'word' | 'excel' | 'pdf' | 'visual' | 'convert';
 
 export type DomainAccent = 'neutral' | 'word' | 'excel' | 'pdf' | 'slide' | 'studio';
 
@@ -25,7 +29,7 @@ export interface ToolNavItem {
   id: ToolId;
   label: string;
   shortDesc: string;
-  domain: 'home' | 'word' | 'pdf' | 'excel' | 'convert' | 'visual';
+  domain: DomainGroupId;
   accent: DomainAccent;
   keywords: string[];
   supportedExts: string[];

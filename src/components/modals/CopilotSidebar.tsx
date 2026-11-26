@@ -46,6 +46,7 @@ interface ChatMessage {
 
 const VALID_TOOL_IDS: ReadonlySet<string> = new Set<ToolId>([
   'home',
+  'template-library',
   'word-polish',
   'word-merge-split',
   'word-mail-merge',

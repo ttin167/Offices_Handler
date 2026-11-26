@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
+  HardDrive,
   HelpCircle,
   History,
   Menu,
@@ -10,20 +11,23 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
-  Trash2,
 } from 'lucide-react';
 import { useTheme } from '../../context/ThemeContext';
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useSessionFiles } from '../../context/SessionFilesContext';
 import { useToast } from '../../context/ToastContext';
+import { getSessionStorageStats } from '../../services/api';
 import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
+
+const APP_VER = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '5.2.0';
 
 export function HeaderBar() {
   const { theme, toggleTheme } = useTheme();
   const {
     navigateToTool,
     setSidebarCollapsed,
+    setMobileNavOpen,
     setCommandPaletteOpen,
     setHistoryOpen,
     openPrintModal,
@@ -32,10 +36,35 @@ export function HeaderBar() {
     copilotOpen,
     setCopilotOpen,
   } = useWorkspace();
-  const { purgeAllTraces, isPurging } = useSessionFiles();
+  const { sessionFiles, purgeAllTraces, isPurging } = useSessionFiles();
   const toast = useToast();
   const [confirmPurgeOpen, setConfirmPurgeOpen] = useState(false);
   const [alsoClearHistory, setAlsoClearHistory] = useState(false);
+  const [storageStats, setStorageStats] = useState<{ mb: number; files: number }>({ mb: 0, files: 0 });
+
+  useEffect(() => {
+    let active = true;
+    getSessionStorageStats()
+      .then((res) => {
+        if (active && res.success) {
+          setStorageStats({ mb: res.mb_used, files: res.file_count });
+        }
+      })
+      .catch(() => {
+        // non-blocking indicator
+      });
+    return () => {
+      active = false;
+    };
+  }, [sessionFiles.length, confirmPurgeOpen]);
+
+  const handleMenuToggle = () => {
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setMobileNavOpen((o) => !o);
+    } else {
+      setSidebarCollapsed((c) => !c);
+    }
+  };
 
   const handleConfirmPurge = async () => {
     try {
@@ -44,6 +73,7 @@ export function HeaderBar() {
         'Đã xóa sạch dấu vết phiên làm việc',
         `Đã gỡ ${res.removedFiles} tệp tạm (${res.mbFreed} MB).`
       );
+      setStorageStats({ mb: 0, files: 0 });
       setConfirmPurgeOpen(false);
       setAlsoClearHistory(false);
     } catch (err) {
@@ -51,15 +81,17 @@ export function HeaderBar() {
     }
   };
 
+  const isHeavyStorage = storageStats.mb >= 50;
+
   return (
     <>
-      <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-slate-200 bg-white/95 px-4 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
+      <header className="sticky top-0 z-30 flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-slate-200/85 bg-white/95 px-3.5 backdrop-blur dark:border-slate-800/90 dark:bg-slate-900/95">
         <div className="flex items-center gap-2.5">
           <button
             type="button"
-            onClick={() => setSidebarCollapsed((c) => !c)}
+            onClick={handleMenuToggle}
             className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-            title="Thu gọn / Mở rộng thanh công cụ"
+            title="Thu gọn / Mở rộng thanh điều hướng"
           >
             <Menu className="h-4 w-4" />
           </button>
@@ -69,18 +101,20 @@ export function HeaderBar() {
             onClick={() => navigateToTool('home')}
             className="flex items-center gap-2.5 text-left"
           >
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-900 text-xs font-bold text-white dark:bg-indigo-600">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-slate-900 to-indigo-700 text-xs font-bold tracking-tight text-white shadow-subtle dark:from-indigo-500 dark:to-indigo-700">
               AO
             </div>
             <div className="hidden sm:block">
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[13.5px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">
                   Antigravity Office
                 </span>
-                <span className="text-[11px] font-medium text-slate-400">v5.0.0</span>
+                <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                  v{APP_VER}
+                </span>
               </div>
               <div
-                className="flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400"
+                className="flex items-center gap-1 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400"
                 title="Máy chủ API chỉ lắng nghe nội bộ 127.0.0.1:8000, chặn CORS từ trang web ngoài và khóa AI Copilot ở chế độ Offline/Local."
               >
                 <ShieldCheck className="h-3 w-3" />
@@ -93,11 +127,11 @@ export function HeaderBar() {
         <button
           type="button"
           onClick={() => setCommandPaletteOpen(true)}
-          className="hidden md:flex w-72 lg:w-96 items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-500 hover:border-slate-300 hover:bg-white dark:border-slate-700 dark:bg-slate-950 dark:text-slate-400 dark:hover:border-slate-600"
+          className="hidden md:flex w-72 lg:w-[400px] items-center justify-between rounded-xl border border-slate-200/90 bg-slate-50/90 px-3 py-1.5 text-[12.5px] text-slate-500 shadow-subtle transition-all hover:border-slate-300 hover:bg-white dark:border-slate-700/90 dark:bg-slate-950/90 dark:text-slate-400 dark:hover:border-slate-600"
         >
           <span className="inline-flex items-center gap-2">
             <Search className="h-3.5 w-3.5 text-slate-400" />
-            <span>Tìm nhanh công cụ Word, Excel, PDF...</span>
+            <span>Tìm nhanh công cụ Word, Excel, PDF, Mẫu...</span>
           </span>
           <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:border-slate-700 dark:bg-slate-800">
             Ctrl+K
@@ -108,11 +142,16 @@ export function HeaderBar() {
           <button
             type="button"
             onClick={() => setConfirmPurgeOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50/80 px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300 dark:hover:bg-red-950/70"
-            title="Xóa ngay toàn bộ tệp tạm đã upload và xuất ra trong .web_uploads / .web_outputs"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              isHeavyStorage
+                ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                : 'border-slate-200/80 bg-slate-50/80 text-slate-600 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+            title={`Bộ nhớ phiên tạm: ${storageStats.files} tệp (${storageStats.mb} MB). Nhấn để dọn sạch dấu vết phiên.`}
           >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">Xóa dấu vết phiên</span>
+            <HardDrive className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+            <span className="hidden xl:inline">Phiên tạm:</span>
+            <span className="font-mono text-[11px] font-semibold">{storageStats.mb.toFixed(1)} MB</span>
           </button>
 
           <button
@@ -163,10 +202,10 @@ export function HeaderBar() {
           <button
             type="button"
             onClick={() => setCopilotOpen((prev) => !prev)}
-            className={`ml-1 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`ml-1 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
               copilotOpen
-                ? 'border-indigo-500 bg-indigo-600 text-white'
-                : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                ? 'border-indigo-600 bg-indigo-600 text-white shadow-subtle'
+                : 'border-indigo-200 bg-indigo-50/90 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
             }`}
             title="Mở Trợ lý AI Copilot (Chế độ Local / Offline RAG)"
           >
@@ -179,13 +218,13 @@ export function HeaderBar() {
       <Modal
         open={confirmPurgeOpen}
         onClose={() => setConfirmPurgeOpen(false)}
-        title="Xóa sạch dấu vết phiên làm việc"
-        subtitle="Bảo mật dữ liệu cục bộ ngay sau khi hoàn tất công việc"
+        title="Dọn sạch bộ nhớ phiên làm việc"
+        subtitle={`Hiện có ${storageStats.files} tệp tạm đang chiếm ${storageStats.mb.toFixed(2)} MB (Thư viện Mẫu cá nhân được giữ an toàn)`}
         size="md"
         footer={
           <>
             <Button variant="ghost" onClick={() => setConfirmPurgeOpen(false)}>
-              Hủy
+              Đóng
             </Button>
             <Button variant="danger" loading={isPurging} onClick={handleConfirmPurge}>
               Xóa ngay tất cả tệp tạm

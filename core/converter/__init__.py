@@ -46,6 +46,11 @@ from .pdf_renderer import (
     convert_document_to_pdf,
     find_libreoffice_binary,
 )
+from .image_enhancer import (
+    detect_document_corners,
+    deringed_richardson_lucy,
+    enhance_document_or_photo,
+)
 
 __all__ = [
     "convert_file",
@@ -84,4 +89,7 @@ __all__ = [
     "UniversalPdfRenderer",
     "convert_document_to_pdf",
     "find_libreoffice_binary",
+    "detect_document_corners",
+    "deringed_richardson_lucy",
+    "enhance_document_or_photo",
 ]

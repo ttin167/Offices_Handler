@@ -74,7 +74,7 @@ if sys.platform == "win32":
 
 
 
-APP_VERSION = "5.0.0"
+APP_VERSION = "5.2.0"
 
 
 
@@ -1722,7 +1722,12 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
                 deskew_flag = bool(payload.get("deskew", True))
                 out_format = str(payload.get("format", "md")).lower()
                 base_name = os.path.splitext(os.path.basename(src))[0]
-                out_ext = ".docx" if out_format == "docx" else ".md"
+                if out_format == "docx":
+                    out_ext = ".docx"
+                elif out_format == "pdf":
+                    out_ext = ".pdf"
+                else:
+                    out_ext = ".md"
                 out_name = f"{base_name}_ocr{out_ext}"
                 out_path = os.path.join(OUTPUT_DIR, out_name)
 
@@ -1735,6 +1740,50 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
                 summary["filename"] = out_name
                 summary["download_url"] = f"/api/download/{urllib.parse.quote(out_name)}"
                 return summary
+
+            elif act in ("image-enhance", "image_enhance"):
+                from core.converter.image_enhancer import enhance_document_or_photo
+
+                src_param = (
+                    payload.get("file_path")
+                    or payload.get("filepath")
+                    or payload.get("input_path")
+                    or payload.get("filename")
+                )
+                src = resolve_file_path(src_param)
+                if not src:
+                    raise FileNotFoundError(f"Input file not found: {src_param}")
+
+                cb(20.0, "Đang nắn phẳng phối cảnh & khử nhiễu ảnh...")
+                mode = str(payload.get("mode", "natural")).strip().lower()
+                scale = int(payload.get("scale", 2))
+                out_fmt = str(payload.get("output_format", "png")).strip().lower().lstrip(".")
+                ext = "jpg" if out_fmt in ("jpg", "jpeg") else "png"
+                base_name = os.path.splitext(os.path.basename(src))[0]
+                out_name = f"{base_name}_enhanced_{mode}_{scale}x.{ext}"
+                out_path = os.path.join(OUTPUT_DIR, out_name)
+
+                cb(60.0, "Đang khử nhòe quang học Richardson-Lucy & nâng độ phân giải...")
+                res = enhance_document_or_photo(
+                    input_path=src,
+                    output_path=out_path,
+                    mode=mode,
+                    scale=scale,
+                    auto_crop_perspective=bool(payload.get("auto_crop_perspective", True)),
+                    corners=payload.get("corners"),
+                    deblur_strength=float(payload.get("deblur_strength", 0.55)),
+                    add_film_grain=bool(payload.get("add_film_grain", True)),
+                    filter_red_stamp=bool(payload.get("filter_red_stamp", False)),
+                    output_format=ext,
+                    cloud_api_key=payload.get("cloud_api_key"),
+                    cloud_prompt=payload.get("cloud_prompt"),
+                )
+                file_sz = os.path.getsize(out_path) if os.path.isfile(out_path) else 0
+                record_history("image_enhance", os.path.basename(src), out_name, out_path, file_sz)
+                res["filename"] = out_name
+                res["download_url"] = f"/api/download/{urllib.parse.quote(out_name)}"
+                res["preview_url"] = f"/api/preview/{urllib.parse.quote(out_name)}"
+                return res
 
             elif act in ("mail-merge", "mail_merge"):
                 from core.docx.mail_merge import execute_mail_merge
@@ -1793,6 +1842,65 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
                 res["filename"] = out_name
                 res["download_url"] = f"/api/download/{urllib.parse.quote(out_name)}"
                 return res
+
+            elif act in ("pipeline-batch", "pipeline_batch"):
+                import tempfile
+                import zipfile
+                from core.pipeline import run_pipeline
+
+                raw_inputs = payload.get("file_paths") or payload.get("files") or payload.get("inputs") or []
+                resolved_files = [rf for item in raw_inputs if (rf := resolve_file_path(str(item))) is not None]
+                if not resolved_files:
+                    raise ValueError("No valid input files found for batch pipeline")
+                spec = payload.get("pipeline_spec") or payload.get("spec")
+                if not spec:
+                    raise ValueError("pipeline_spec is required")
+
+                zip_name = str(payload.get("output_name") or f"pipeline_batch_{int(time.time())}.zip")
+                if not zip_name.lower().endswith(".zip"):
+                    zip_name += ".zip"
+                zip_path = os.path.join(OUTPUT_DIR, zip_name)
+                results = []
+                produced_files = []
+                total = len(resolved_files)
+                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+                    for idx, src in enumerate(resolved_files, start=1):
+                        cb(10.0 + (80.0 * idx / total), f"Đang chạy Pipeline ({idx}/{total}): {os.path.basename(src)}")
+                        try:
+                            sub_dir = os.path.join(tmp_dir, f"item_{idx}")
+                            os.makedirs(sub_dir, exist_ok=True)
+                            r_one = run_pipeline(src, spec, work_dir=sub_dir)
+                            out_f = r_one.get("output_file", "")
+                            if out_f and os.path.isfile(out_f):
+                                produced_files.append(out_f)
+                                results.append({"source": os.path.basename(src), "success": True, "output_file": os.path.basename(out_f)})
+                            else:
+                                results.append({"source": os.path.basename(src), "success": False, "error": "Không có tệp kết quả"})
+                        except Exception as exc:
+                            results.append({"source": os.path.basename(src), "success": False, "error": str(exc)})
+
+                    if not produced_files:
+                        raise RuntimeError("Không có tệp nào hoàn thành Pipeline hàng loạt.")
+                    used_names: Dict[str, int] = {}
+                    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                        for fp in produced_files:
+                            base = os.path.basename(fp)
+                            cnt = used_names.get(base, 0)
+                            used_names[base] = cnt + 1
+                            arcname = base if cnt == 0 else f"{os.path.splitext(base)[0]}_{cnt}{os.path.splitext(base)[1]}"
+                            zf.write(fp, arcname=arcname)
+
+                record_history("pipeline_batch", f"{len(resolved_files)} files", zip_name, zip_path)
+                return {
+                    "success": True,
+                    "filename": zip_name,
+                    "output_path": zip_path,
+                    "download_url": f"/api/download/{urllib.parse.quote(zip_name)}",
+                    "total_files": len(resolved_files),
+                    "succeeded_count": len(produced_files),
+                    "failed_count": len(resolved_files) - len(produced_files),
+                    "results": results,
+                }
 
             elif act in ("batch-convert", "batch_convert"):
                 import tempfile

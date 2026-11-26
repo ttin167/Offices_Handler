@@ -60,6 +60,7 @@ tools/enable_mpo.reg
 output/
 .web_uploads/
 .web_outputs/
+.web_templates/
 preview_slides/
 
 # Scratch & temporary artifacts

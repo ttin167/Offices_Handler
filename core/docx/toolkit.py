@@ -40,7 +40,11 @@ from .advanced_engine import (
     sanitize_vietnamese_typography,
 )
 from .design_system import apply_run_font, resolve_document_font
-from .presets import apply_preset_to_document, build_administrative_header
+from .presets import (
+    apply_preset_to_document,
+    build_administrative_header,
+    build_administrative_signature_block,
+)
 
 _R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _IMAGE_RELTYPE = (
@@ -310,14 +314,18 @@ def polish_docx_document(
     writing_style: Optional[str] = None,
     writing_style_mode: str = "safe",
     normalize_existing_runs: bool = True,
+    hide_first_page_number: Optional[bool] = None,
+    admin_footer: Optional[Dict[str, Any]] = None,
+    clean_revisions_comments: bool = False,
 ) -> Dict[str, Any]:
     """
     Apply full Vietnamese administrative / executive Word formatting & OpenXML cleanup:
+    - Optionally accept all Track Changes & strip Comments before polishing.
     - Apply preset (`nd30`, `modern_tech`, `corporate_report`, `executive_classic`, `academic_thesis`) via `core.docx.presets`.
-    - Optionally prepend Vietnamese Decree 30/2020/NĐ-CP administrative header block.
+    - Optionally prepend Vietnamese Decree 30/2020/NĐ-CP administrative header block and append 2-column Nơi nhận / Signature block.
     - Clean quotes, dashes, emojis, enforce cantSplit/tblHeader/trailing <w:p>, clamp images.
     - Optionally apply deterministic prose/writing-style normalization (`writing_style`).
-    - Inject bottom-right / top-center dynamic `Trang X / Y` footer/header numbering.
+    - Inject bottom-right / top-center dynamic `Trang X / Y` numbering (hiding page 1 by default for NĐ30).
     """
     src = Path(input_path)
     if not src.is_file():
@@ -326,62 +334,101 @@ def polish_docx_document(
     dst = Path(output_path) if output_path else src.with_name(f"{src.stem}_polished.docx")
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    doc = Document(str(src))
-    preset_res = apply_preset_to_document(
-        doc,
-        preset=preset,
-        normalize_existing_runs=normalize_existing_runs,
-    )
+    revisions_report: Optional[Dict[str, Any]] = None
+    load_path = str(src)
+    tmp_clean_dir: Optional[str] = None
+    if clean_revisions_comments:
+        tmp_clean_dir = tempfile.mkdtemp(prefix="ag_docx_rev_")
+        cleaned_tmp = os.path.join(tmp_clean_dir, src.name)
+        revisions_report = accept_revisions_and_clean_comments(
+            input_path=str(src),
+            output_path=cleaned_tmp,
+            accept_track_changes=True,
+            strip_comments=True,
+        )
+        load_path = cleaned_tmp
 
-    if admin_header and any(str(v).strip() for v in admin_header.values()):
-        build_administrative_header(
+    try:
+        doc = Document(load_path)
+        preset_res = apply_preset_to_document(
             doc,
-            agency_parent=str(admin_header.get("agency_parent") or "ỦY BAN NHÂN DÂN / TẬP ĐOÀN"),
-            agency_name=str(admin_header.get("agency_name") or "VĂN PHÒNG / PHÒNG HÀNH CHÍNH"),
-            document_no=str(admin_header.get("document_no") or "Số: .../CV-VP"),
-            location_date=str(admin_header.get("location_date") or "Hà Nội, ngày ... tháng ... năm 2026"),
-            insert_at_top=True,
+            preset=preset,
+            normalize_existing_runs=normalize_existing_runs,
         )
 
-    typo_changes = 0
-    emoji_changes = 0
-    if sanitize_typography:
-        typo_changes = sanitize_vietnamese_typography(doc)
-        emoji_changes = sanitize_emojis_and_symbols(doc)
+        if admin_header and any(str(v).strip() for v in admin_header.values()):
+            build_administrative_header(
+                doc,
+                agency_parent=str(admin_header.get("agency_parent") or "ỦY BAN NHÂN DÂN / TẬP ĐOÀN"),
+                agency_name=str(admin_header.get("agency_name") or "VĂN PHÒNG / PHÒNG HÀNH CHÍNH"),
+                document_no=str(admin_header.get("document_no") or "Số: .../CV-VP"),
+                location_date=str(admin_header.get("location_date") or "Hà Nội, ngày ... tháng ... năm 2026"),
+                insert_at_top=True,
+            )
 
-    writing_style_report: Optional[Dict[str, Any]] = None
-    if writing_style and str(writing_style).strip():
-        from core.writing_style import apply_writing_style_to_document
+        footer_added = False
+        if admin_footer and any(
+            str(v).strip() for k, v in admin_footer.items() if k != "enabled" and v is not None
+        ):
+            build_administrative_signature_block(
+                doc,
+                recipients=admin_footer.get("recipients"),
+                signer_authority=str(admin_footer.get("signer_authority") or ""),
+                signer_title=str(admin_footer.get("signer_title") or "GIÁM ĐỐC"),
+                signer_name=str(admin_footer.get("signer_name") or ""),
+                font_name=str(preset_res.get("font_family") or "Times New Roman"),
+            )
+            footer_added = True
 
-        writing_style_report = apply_writing_style_to_document(
-            doc,
-            style_id=str(writing_style).strip(),
-            mode=writing_style_mode,
+        typo_changes = 0
+        emoji_changes = 0
+        if sanitize_typography:
+            typo_changes = sanitize_vietnamese_typography(doc)
+            emoji_changes = sanitize_emojis_and_symbols(doc)
+
+        writing_style_report: Optional[Dict[str, Any]] = None
+        if writing_style and str(writing_style).strip():
+            from core.writing_style import apply_writing_style_to_document
+
+            writing_style_report = apply_writing_style_to_document(
+                doc,
+                style_id=str(writing_style).strip(),
+                mode=writing_style_mode,
+            )
+
+        captions_formatted = 0
+        if normalize_captions:
+            captions_formatted = format_figure_captions(
+                doc,
+                font_name=preset_res.get("font_family"),
+            )
+
+        inv_stats = {"tables_fixed": 0, "images_clamped": 0}
+        if fix_tables:
+            inv_stats = _enforce_docx_table_and_image_invariants(doc)
+
+        eff_hide_first = (
+            (preset or "nd30").strip().lower() == "nd30"
+            if hide_first_page_number is None
+            else bool(hide_first_page_number)
         )
+        if add_page_numbers:
+            pn_pos = str(preset_res.get("page_number_position") or "bottom_right")
+            pn_font = preset_res.get("font_family")
+            inject_dynamic_page_numbers(
+                doc,
+                font_name=pn_font,
+                font_size_pt=11.0 if pn_pos == "top_center" else 9.5,
+                position=pn_pos,
+                show_total_pages=(pn_pos != "top_center"),
+                hide_first_page=eff_hide_first,
+            )
 
-    captions_formatted = 0
-    if normalize_captions:
-        captions_formatted = format_figure_captions(
-            doc,
-            font_name=preset_res.get("font_family"),
-        )
+        saved_path = safe_save_docx(doc, str(dst))
+    finally:
+        if tmp_clean_dir:
+            shutil.rmtree(tmp_clean_dir, ignore_errors=True)
 
-    inv_stats = {"tables_fixed": 0, "images_clamped": 0}
-    if fix_tables:
-        inv_stats = _enforce_docx_table_and_image_invariants(doc)
-
-    if add_page_numbers:
-        pn_pos = str(preset_res.get("page_number_position") or "bottom_right")
-        pn_font = preset_res.get("font_family")
-        inject_dynamic_page_numbers(
-            doc,
-            font_name=pn_font,
-            font_size_pt=11.0 if pn_pos == "top_center" else 9.5,
-            position=pn_pos,
-            show_total_pages=(pn_pos != "top_center"),
-        )
-
-    saved_path = safe_save_docx(doc, str(dst))
     res: Dict[str, Any] = {
         "ok": True,
         "input_path": str(src),
@@ -391,10 +438,14 @@ def polish_docx_document(
         "emoji_changes": emoji_changes,
         "captions_formatted": captions_formatted,
         "page_numbers_added": add_page_numbers,
+        "hide_first_page_number": eff_hide_first if add_page_numbers else False,
+        "admin_footer_added": footer_added,
         **inv_stats,
     }
     if writing_style_report is not None:
         res["writing_style_report"] = writing_style_report
+    if revisions_report is not None:
+        res["revisions_cleaned"] = revisions_report
     return res
 
 
@@ -778,4 +829,176 @@ def apply_docx_watermark_and_hf(
         "header_text": header_text or "",
         "footer_text": footer_text or "",
         "page_numbers_added": add_page_numbers,
+    }
+
+
+def accept_revisions_and_clean_comments(
+    input_path: str,
+    output_path: Optional[str] = None,
+    accept_track_changes: bool = True,
+    strip_comments: bool = True,
+) -> Dict[str, Any]:
+    """
+    Finalize a Word `.docx` document before external delivery or stamping:
+    - Accept all Track Changes (`<w:ins>`, `<w:moveTo>` unwrapped to keep added content;
+      `<w:del>`, `<w:moveFrom>`, and property change histories removed).
+    - Strip all comments (`<w:commentRangeStart>`, `<w:commentRangeEnd>`, `<w:commentReference>`,
+      `word/comments*.xml`, and orphaned entries in `[Content_Types].xml` & `*.rels`).
+    Uses `lxml.etree` directly so OpenXML namespaces remain 100% valid in Microsoft Word.
+    """
+    from lxml import etree
+
+    src = Path(input_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"DOCX file not found: {input_path}")
+
+    dst = Path(output_path) if output_path else src.with_name(f"{src.stem}_clean_final.docx")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    unwrap_tags = {f"{{{w_ns}}}ins", f"{{{w_ns}}}moveTo"}
+    remove_rev_tags = {
+        f"{{{w_ns}}}del",
+        f"{{{w_ns}}}moveFrom",
+        f"{{{w_ns}}}rPrChange",
+        f"{{{w_ns}}}pPrChange",
+        f"{{{w_ns}}}tblPrChange",
+        f"{{{w_ns}}}trPrChange",
+        f"{{{w_ns}}}tcPrChange",
+        f"{{{w_ns}}}sectPrChange",
+        f"{{{w_ns}}}tblGridChange",
+        f"{{{w_ns}}}numberingChange",
+    }
+    comment_marker_tags = {
+        f"{{{w_ns}}}commentRangeStart",
+        f"{{{w_ns}}}commentRangeEnd",
+        f"{{{w_ns}}}commentReference",
+    }
+
+    insertions_accepted = 0
+    deletions_removed = 0
+    prop_changes_removed = 0
+    comment_markers_removed = 0
+    comment_parts_removed = 0
+
+    def _clean_xml_tree(xml_bytes: bytes) -> bytes:
+        nonlocal insertions_accepted, deletions_removed, prop_changes_removed, comment_markers_removed
+        parser = etree.XMLParser(resolve_entities=False, no_network=True, remove_blank_text=False)
+        root = etree.fromstring(xml_bytes, parser=parser)
+
+        if accept_track_changes:
+            # Remove deletions & property history elements first
+            for tag in remove_rev_tags:
+                for el in list(root.iter(tag)):
+                    parent = el.getparent()
+                    if parent is not None:
+                        parent.remove(el)
+                        if tag in (f"{{{w_ns}}}del", f"{{{w_ns}}}moveFrom"):
+                            deletions_removed += 1
+                        else:
+                            prop_changes_removed += 1
+
+            # Unwrap insertions from deepest level upward so nested <w:ins> work cleanly
+            changed = True
+            while changed:
+                changed = False
+                for tag in unwrap_tags:
+                    nodes = list(root.iter(tag))
+                    if not nodes:
+                        continue
+                    for el in reversed(nodes):
+                        parent = el.getparent()
+                        if parent is None:
+                            continue
+                        idx = list(parent).index(el)
+                        children = list(el)
+                        for offset, child in enumerate(children):
+                            parent.insert(idx + offset, child)
+                        parent.remove(el)
+                        insertions_accepted += 1
+                        changed = True
+
+        if strip_comments:
+            for tag in comment_marker_tags:
+                for el in list(root.iter(tag)):
+                    parent = el.getparent()
+                    if parent is None:
+                        continue
+                    # If <w:commentReference> is the only payload in a <w:r>, remove the empty run
+                    if tag == f"{{{w_ns}}}commentReference" and parent.tag == f"{{{w_ns}}}r":
+                        non_rpr = [c for c in parent if c.tag != f"{{{w_ns}}}rPr"]
+                        if len(non_rpr) == 1 and non_rpr[0] is el:
+                            grandparent = parent.getparent()
+                            if grandparent is not None:
+                                grandparent.remove(parent)
+                                comment_markers_removed += 1
+                                continue
+                    parent.remove(el)
+                    comment_markers_removed += 1
+
+        return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+    def _clean_content_types(xml_bytes: bytes) -> bytes:
+        parser = etree.XMLParser(resolve_entities=False, no_network=True)
+        root = etree.fromstring(xml_bytes, parser=parser)
+        for el in list(root):
+            part_name = (el.get("PartName") or "").lower()
+            if "/word/comments" in part_name:
+                root.remove(el)
+        return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+    def _clean_rels(xml_bytes: bytes) -> bytes:
+        parser = etree.XMLParser(resolve_entities=False, no_network=True)
+        root = etree.fromstring(xml_bytes, parser=parser)
+        for el in list(root):
+            rel_type = (el.get("Type") or "").lower()
+            target = (el.get("Target") or "").lower()
+            if "comments" in rel_type or "comments" in target:
+                root.remove(el)
+        return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+    tmp_fd, tmp_zip = tempfile.mkstemp(prefix=".ag_rev_", suffix=".docx", dir=str(dst.parent))
+    os.close(tmp_fd)
+    try:
+        with zipfile.ZipFile(str(src), "r") as zin, zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                name_low = item.filename.lower()
+                if strip_comments and name_low.startswith("word/comments") and name_low.endswith(".xml"):
+                    comment_parts_removed += 1
+                    continue
+
+                raw = zin.read(item.filename)
+                if name_low == "[content_types].xml" and strip_comments:
+                    raw = _clean_content_types(raw)
+                elif name_low.endswith(".rels") and strip_comments:
+                    raw = _clean_rels(raw)
+                elif name_low.startswith("word/") and name_low.endswith(".xml") and (
+                    name_low == "word/document.xml"
+                    or "header" in name_low
+                    or "footer" in name_low
+                    or "footnotes" in name_low
+                    or "endnotes" in name_low
+                ):
+                    raw = _clean_xml_tree(raw)
+
+                zout.writestr(item, raw)
+
+        shutil.move(tmp_zip, str(dst))
+    except Exception:
+        if os.path.exists(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except OSError:
+                pass
+        raise
+
+    return {
+        "ok": True,
+        "input_path": str(src),
+        "output_path": str(dst),
+        "insertions_accepted": insertions_accepted,
+        "deletions_removed": deletions_removed,
+        "property_changes_removed": prop_changes_removed,
+        "comment_markers_removed": comment_markers_removed,
+        "comment_parts_removed": comment_parts_removed,
     }

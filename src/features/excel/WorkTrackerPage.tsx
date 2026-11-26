@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { CalendarCheck2, CheckSquare, FileSpreadsheet, PlusCircle, RefreshCw } from 'lucide-react';
+import { CalendarCheck2, CheckSquare, FileSpreadsheet, Pencil, PlusCircle, RefreshCw, Trash2, X } from 'lucide-react';
 import { SplitWorkspace } from '../../components/layout/SplitWorkspace';
 import {
   Badge,
@@ -75,6 +75,7 @@ export function WorkTrackerPage() {
   const [uiText, setUiText] = useState('');
   const [notes, setNotes] = useState('');
   const [dateStr, setDateStr] = useState('');
+  const [editingRow, setEditingRow] = useState<number | null>(null);
 
   // Sync daily
   const [syncDate, setSyncDate] = useState('');
@@ -122,25 +123,78 @@ export function WorkTrackerPage() {
     }
     setSubmitting(true);
     try {
-      await apiPost('/api/xlsx/tracker/add', {
-        module: moduleName.trim(),
-        code: code.trim(),
-        name: name.trim(),
-        change_type: changeType,
-        rules: rules.trim(),
-        ui: uiText.trim(),
-        status: statusVal,
-        notes: notes.trim(),
-        date_str: dateStr.trim() || undefined,
-      });
-      toast.success('Đã ghi đầu việc vào project_tracking.xlsx', `${code} — ${name}`);
+      if (editingRow !== null) {
+        await apiPost('/api/xlsx/tracker/update', {
+          row: editingRow,
+          module: moduleName.trim(),
+          new_code: code.trim(),
+          name: name.trim(),
+          change_type: changeType,
+          rules: rules.trim(),
+          ui: uiText.trim(),
+          status: statusVal,
+          notes: notes.trim(),
+          date_str: dateStr.trim() || undefined,
+        });
+        toast.success('Đã cập nhật đầu việc trong project_tracking.xlsx', `${code} — ${name}`);
+        setEditingRow(null);
+      } else {
+        await apiPost('/api/xlsx/tracker/add', {
+          module: moduleName.trim(),
+          code: code.trim(),
+          name: name.trim(),
+          change_type: changeType,
+          rules: rules.trim(),
+          ui: uiText.trim(),
+          status: statusVal,
+          notes: notes.trim(),
+          date_str: dateStr.trim() || undefined,
+        });
+        toast.success('Đã ghi đầu việc vào project_tracking.xlsx', `${code} — ${name}`);
+      }
       setName('');
       setRules('');
       setUiText('');
       setNotes('');
       await loadStatus();
     } catch (err) {
-      toast.error('Lỗi ghi đầu việc', err instanceof Error ? err.message : String(err));
+      toast.error(editingRow !== null ? 'Lỗi cập nhật đầu việc' : 'Lỗi ghi đầu việc', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleStartEdit = (entry: TrackerEntry) => {
+    setTab('add');
+    setEditingRow(entry.row);
+    setModuleName(entry.module || MODULES[0]);
+    setCode(entry.code || '');
+    setName(entry.name || '');
+    setChangeType(entry.type || CHANGE_TYPES[0]);
+    setRules(entry.rules || '');
+    setUiText(entry.ui || '');
+    setStatusVal(entry.status || STATUSES[0]);
+    setNotes(entry.notes || '');
+    setDateStr(entry.date || '');
+  };
+
+  const handleCancelEdit = () => {
+    setEditingRow(null);
+    setName('');
+    setRules('');
+    setUiText('');
+    setNotes('');
+  };
+
+  const handleDeleteEntry = async (entry: TrackerEntry) => {
+    setSubmitting(true);
+    try {
+      await apiPost('/api/xlsx/tracker/delete', { row: entry.row, code: entry.code });
+      if (editingRow === entry.row) handleCancelEdit();
+      toast.success(`Đã xóa đầu việc [${entry.code}]`);
+      await loadStatus();
+    } catch (err) {
+      toast.error('Lỗi xóa đầu việc', err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
@@ -314,15 +368,22 @@ export function WorkTrackerPage() {
             </div>
           </CollapsibleSection>
 
-          <Button
-            variant="primary"
-            loading={submitting}
-            icon={<PlusCircle className="h-4 w-4" />}
-            onClick={handleAddEntry}
-            className="w-full bg-emerald-600 hover:bg-emerald-700"
-          >
-            Lưu đầu việc vào Excel
-          </Button>
+          <div className="flex gap-2">
+            <Button
+              variant="primary"
+              loading={submitting}
+              icon={editingRow !== null ? <Pencil className="h-4 w-4" /> : <PlusCircle className="h-4 w-4" />}
+              onClick={handleAddEntry}
+              className="flex-1 bg-emerald-600 hover:bg-emerald-700"
+            >
+              {editingRow !== null ? `Cập nhật hàng #${editingRow}` : 'Lưu đầu việc vào Excel'}
+            </Button>
+            {editingRow !== null ? (
+              <Button variant="outline" icon={<X className="h-4 w-4" />} onClick={handleCancelEdit}>
+                Hủy sửa
+              </Button>
+            ) : null}
+          </div>
         </div>
       ) : (
         <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 dark:border-slate-800 dark:bg-slate-950/50">
@@ -435,6 +496,7 @@ export function WorkTrackerPage() {
                   <th className="px-3 py-2">Mã</th>
                   <th className="px-3 py-2">Đầu việc & Bộ phận</th>
                   <th className="px-3 py-2">Trạng thái</th>
+                  <th className="px-3 py-2 text-right">Thao tác</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -462,6 +524,26 @@ export function WorkTrackerPage() {
                       >
                         {entry.status}
                       </Badge>
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-2 text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleStartEdit(entry)}
+                          className="rounded p-1 text-slate-500 hover:bg-emerald-50 hover:text-emerald-700 dark:hover:bg-emerald-950/40"
+                          title="Sửa đầu việc"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteEntry(entry)}
+                          className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                          title="Xóa đầu việc"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}

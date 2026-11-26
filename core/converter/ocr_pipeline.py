@@ -327,6 +327,186 @@ def run_tesseract_ocr(
     return result
 
 
+def extract_tesseract_boxes(
+    image: Any,
+    lang: str = "vie+eng",
+    tesseract_cmd: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Run Tesseract in TSV mode (`--psm 3 tsv`) to capture word-level bounding boxes
+    `(left, top, width, height, text)` for accurate Searchable PDF invisible text placement.
+    Returns empty list gracefully if Tesseract is unavailable.
+    """
+    binary = tesseract_cmd or find_tesseract_binary()
+    if not binary or (not os.path.isfile(binary) and not shutil.which(binary)):
+        return []
+
+    if not isinstance(image, Image.Image):
+        image = Image.fromarray(image)
+
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp_img:
+        tmp_img_path = tmp_img.name
+    with tempfile.NamedTemporaryFile(suffix=".tsv", delete=False) as tmp_out:
+        tmp_out_base = tmp_out.name[:-4]
+        tmp_tsv_path = tmp_out_base + ".tsv"
+
+    boxes: List[Dict[str, Any]] = []
+    try:
+        image.save(tmp_img_path, format="PNG")
+        cmd = [binary, tmp_img_path, tmp_out_base, "-l", lang, "--psm", "3", "tsv"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0 and "vie" in lang:
+            cmd = [binary, tmp_img_path, tmp_out_base, "-l", "eng", "--psm", "3", "tsv"]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+
+        if proc.returncode == 0 and os.path.isfile(tmp_tsv_path):
+            with open(tmp_tsv_path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+            for row in lines[1:]:
+                cols = row.split("\t")
+                if len(cols) < 12:
+                    continue
+                word = cols[11].strip()
+                if not word:
+                    continue
+                try:
+                    left = int(cols[6])
+                    top = int(cols[7])
+                    width = int(cols[8])
+                    height = int(cols[9])
+                    conf = float(cols[10])
+                except ValueError:
+                    continue
+                if width <= 0 or height <= 0 or conf < 0:
+                    continue
+                boxes.append(
+                    {
+                        "left": left,
+                        "top": top,
+                        "width": width,
+                        "height": height,
+                        "text": word,
+                    }
+                )
+    except Exception:
+        return []
+    finally:
+        for p in (tmp_img_path, tmp_tsv_path):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    return boxes
+
+
+def _build_searchable_pdf(
+    page_images: List[Any],
+    pages_results: List[Dict[str, Any]],
+    output_path: str,
+    dpi: int = 300,
+) -> Dict[str, Any]:
+    """
+    Create a 2-layer Searchable PDF preserving the original scanned image on top
+    and embedding an invisible Unicode text layer (`render_mode=3`) underneath so
+    Ctrl+F search and copy-paste work natively in any PDF viewer.
+    """
+    if not HAS_PYMUPDF:
+        raise RuntimeError("PyMuPDF is required to build a Searchable PDF.")
+
+    import io
+    from core.converter.pdf_toolkit import _find_system_font
+
+    fontfile = _find_system_font(prefer_serif=False)
+    fontname = "vnocr" if fontfile else "helv"
+    scale = 72.0 / float(max(72, dpi))
+
+    out_doc = pymupdf.open()
+    total_text_items = 0
+    try:
+        for idx, img in enumerate(page_images):
+            pil_img = img if isinstance(img, Image.Image) else Image.fromarray(img)
+            if pil_img.mode != "RGB":
+                pil_img = pil_img.convert("RGB")
+            img_w, img_h = pil_img.size
+            page_w = max(72.0, img_w * scale)
+            page_h = max(72.0, img_h * scale)
+
+            page = out_doc.new_page(width=page_w, height=page_h)
+            if fontfile:
+                try:
+                    page.insert_font(fontname=fontname, fontfile=fontfile)
+                except Exception:
+                    fontfile = None
+                    fontname = "helv"
+
+            # Layer 1: Original scan image
+            buf = io.BytesIO()
+            pil_img.save(buf, format="JPEG", quality=88, optimize=True)
+            page.insert_image(pymupdf.Rect(0, 0, page_w, page_h), stream=buf.getvalue())
+
+            # Layer 2: Invisible searchable Unicode text (`render_mode=3`)
+            pr = pages_results[idx] if idx < len(pages_results) else {}
+            boxes = pr.get("boxes") or []
+            if boxes:
+                for b in boxes:
+                    txt = str(b.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    x_pt = max(2.0, float(b["left"]) * scale)
+                    h_pt = max(6.0, float(b["height"]) * scale)
+                    y_pt = min(page_h - 2.0, max(h_pt, (float(b["top"]) + float(b["height"])) * scale))
+                    fontsize = max(6.0, min(48.0, h_pt * 0.85))
+                    try:
+                        page.insert_text(
+                            pymupdf.Point(x_pt, y_pt),
+                            txt,
+                            fontsize=fontsize,
+                            fontname=fontname,
+                            render_mode=3,
+                        )
+                        total_text_items += 1
+                    except Exception:
+                        continue
+            else:
+                raw_txt = str(pr.get("text") or "").strip()
+                if raw_txt:
+                    text_lines = [ln.strip() for ln in raw_txt.splitlines() if ln.strip()]
+                    margin_x = 24.0
+                    margin_y = 28.0
+                    usable_h = max(40.0, page_h - 2 * margin_y)
+                    line_step = min(16.0, usable_h / max(1, len(text_lines)))
+                    fontsize = max(6.5, min(11.5, line_step * 0.8))
+                    for l_idx, ln in enumerate(text_lines):
+                        y_pt = margin_y + (l_idx + 1) * line_step
+                        if y_pt > page_h - 6.0:
+                            break
+                        try:
+                            page.insert_text(
+                                pymupdf.Point(margin_x, y_pt),
+                                ln,
+                                fontsize=fontsize,
+                                fontname=fontname,
+                                render_mode=3,
+                            )
+                            total_text_items += 1
+                        except Exception:
+                            continue
+
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        out_doc.save(output_path, garbage=3, deflate=True)
+    finally:
+        out_doc.close()
+
+    return {
+        "searchable_pdf": True,
+        "pages_written": len(page_images),
+        "text_items_embedded": total_text_items,
+    }
+
+
 def _run_rapidocr_fallback(image: Any) -> Dict[str, Any]:
     """Optional zero-external-binary OCR via `rapidocr_onnxruntime` when installed."""
     res: Dict[str, Any] = {
@@ -580,7 +760,10 @@ class VietnameseOcrPipeline:
         Process a PDF or image document and optionally save output as Markdown or DOCX.
         """
         ext = os.path.splitext(input_path)[1].lower()
+        out_ext = os.path.splitext(output_path)[1].lower() if output_path else ""
+        want_searchable_pdf = out_ext == ".pdf"
         pages_results: List[Dict[str, Any]] = []
+        page_images: List[Any] = []
 
         if ext == ".pdf":
             if not HAS_PYMUPDF:
@@ -605,6 +788,13 @@ class VietnameseOcrPipeline:
                             page_res["success"] = True
                             page_res["backend"] = "pdf_text_layer"
                             page_res["error"] = None
+                    if want_searchable_pdf:
+                        deskewed_for_pdf = deskew_image(img)[0] if self.deskew else img
+                        page_images.append(deskewed_for_pdf)
+                        if self.tesseract_cmd and page_res.get("backend") == "tesseract":
+                            page_res["boxes"] = extract_tesseract_boxes(
+                                deskewed_for_pdf, lang=self.lang, tesseract_cmd=self.tesseract_cmd
+                            )
                     page_res["page_index"] = p_idx + 1
                     pages_results.append(page_res)
             finally:
@@ -615,7 +805,15 @@ class VietnameseOcrPipeline:
                 raise RuntimeError("Pillow is required to open image files.")
 
             with Image.open(input_path) as img:
-                page_res = self.process_image(img.copy())
+                raw_copy = img.copy()
+                page_res = self.process_image(raw_copy)
+                if want_searchable_pdf:
+                    deskewed_for_pdf = deskew_image(raw_copy)[0] if self.deskew else raw_copy
+                    page_images.append(deskewed_for_pdf)
+                    if self.tesseract_cmd and page_res.get("backend") == "tesseract":
+                        page_res["boxes"] = extract_tesseract_boxes(
+                            deskewed_for_pdf, lang=self.lang, tesseract_cmd=self.tesseract_cmd
+                        )
                 page_res["page_index"] = 1
                 pages_results.append(page_res)
         else:
@@ -645,7 +843,10 @@ class VietnameseOcrPipeline:
         if output_path:
             os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
             out_ext = os.path.splitext(output_path)[1].lower()
-            if out_ext == ".docx":
+            if out_ext == ".pdf":
+                pdf_meta = _build_searchable_pdf(page_images, pages_results, output_path, dpi=300)
+                result_summary.update(pdf_meta)
+            elif out_ext == ".docx":
                 try:
                     from docx import Document
                     from core.docx.design_system import (

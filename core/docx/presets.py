@@ -567,3 +567,126 @@ def build_administrative_header(
         doc._body._element.insert(0, table._tbl)
 
     return table
+
+
+def build_administrative_signature_block(
+    doc: docx.Document,
+    recipients: Optional[Union[List[str], str]] = None,
+    signer_authority: str = "",
+    signer_title: str = "GIÁM ĐỐC",
+    signer_name: str = "",
+    font_name: str = "Times New Roman",
+) -> Any:
+    """
+    Append a Decree 30/2020/ND-CP compliant two-column footer block at the end of `doc`:
+    - Left column (45%): `Nơi nhận:` (12pt italic bold) + bullet lines (11pt regular)
+    - Right column (55%): Optional authority (`TM./KT.`), Title (13pt bold uppercase),
+      4-line signature space, and Signer full name (13pt bold).
+    - Enforces invisible borders, cantSplit (ERR_DOCX_003), and trailing <w:p> (ERR_DOCX_001).
+    """
+    spacer = doc.add_paragraph()
+    spacer.paragraph_format.space_before = Pt(6)
+    spacer.paragraph_format.space_after = Pt(2)
+
+    table = doc.add_table(rows=1, cols=2)
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+    tblPr = table._tbl.tblPr
+    tblBorders = parse_xml(
+        f'<w:tblBorders {nsdecls("w")}>\n'
+        f'  <w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>\n'
+        f'  <w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>\n'
+        f'  <w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/>\n'
+        f'  <w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>\n'
+        f'  <w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>\n'
+        f'  <w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>\n'
+        f'</w:tblBorders>'
+    )
+    tblPr.append(tblBorders)
+
+    row = table.rows[0]
+    trPr = row._tr.get_or_add_trPr()
+    trPr.append(OxmlElement("w:cantSplit"))
+
+    row.cells[0].width = Mm(75)
+    row.cells[1].width = Mm(90)
+
+    # Normalize recipients list
+    if isinstance(recipients, str):
+        rec_lines = [ln.strip() for ln in re.split(r"[\r\n;]+", recipients) if ln.strip()]
+    elif isinstance(recipients, list):
+        rec_lines = [str(ln).strip() for ln in recipients if str(ln).strip()]
+    else:
+        rec_lines = ["Như trên;", "Lưu: VT, HC."]
+
+    if not rec_lines:
+        rec_lines = ["Như trên;", "Lưu: VT, HC."]
+
+    # Left Column: Nơi nhận
+    c_left = row.cells[0]
+    c_left.vertical_alignment = WD_ALIGN_VERTICAL.TOP
+    p_hdr = c_left.paragraphs[0]
+    p_hdr.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    p_hdr.paragraph_format.line_spacing = 1.15
+    p_hdr.paragraph_format.space_before = Pt(0)
+    p_hdr.paragraph_format.space_after = Pt(2)
+    p_hdr.paragraph_format.first_line_indent = Pt(0)
+    r_hdr = p_hdr.add_run("Nơi nhận:")
+    apply_run_font(r_hdr, font_name, 12.0, bold=True, italic=True)
+
+    for line in rec_lines:
+        clean_line = line if line.startswith("-") else f"- {line}"
+        p_rec = c_left.add_paragraph()
+        p_rec.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        p_rec.paragraph_format.line_spacing = 1.1
+        p_rec.paragraph_format.space_before = Pt(0)
+        p_rec.paragraph_format.space_after = Pt(1)
+        p_rec.paragraph_format.first_line_indent = Pt(0)
+        r_rec = p_rec.add_run(clean_line)
+        apply_run_font(r_rec, font_name, 11.0)
+
+    # Right Column: Authority + Title + Signature Space + Full Name
+    c_right = row.cells[1]
+    c_right.vertical_alignment = WD_ALIGN_VERTICAL.TOP
+    first_para_used = False
+
+    auth_clean = (signer_authority or "").strip()
+    if auth_clean:
+        p_auth = c_right.paragraphs[0]
+        first_para_used = True
+        p_auth.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p_auth.paragraph_format.line_spacing = 1.15
+        p_auth.paragraph_format.space_before = Pt(0)
+        p_auth.paragraph_format.space_after = Pt(2)
+        p_auth.paragraph_format.first_line_indent = Pt(0)
+        r_auth = p_auth.add_run(auth_clean.upper())
+        apply_run_font(r_auth, font_name, 13.0, bold=True)
+
+    p_title = c_right.add_paragraph() if first_para_used else c_right.paragraphs[0]
+    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_title.paragraph_format.line_spacing = 1.15
+    p_title.paragraph_format.space_before = Pt(0)
+    p_title.paragraph_format.space_after = Pt(2)
+    p_title.paragraph_format.first_line_indent = Pt(0)
+    r_title = p_title.add_run((signer_title or "GIÁM ĐỐC").strip().upper())
+    apply_run_font(r_title, font_name, 13.0, bold=True)
+
+    p_note = c_right.add_paragraph()
+    p_note.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_note.paragraph_format.line_spacing = 1.0
+    p_note.paragraph_format.space_before = Pt(0)
+    p_note.paragraph_format.space_after = Pt(36)
+    p_note.paragraph_format.first_line_indent = Pt(0)
+    r_note = p_note.add_run("(Ký, ghi rõ họ tên và đóng dấu)")
+    apply_run_font(r_note, font_name, 11.0, italic=True)
+
+    p_name = c_right.add_paragraph()
+    p_name.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_name.paragraph_format.line_spacing = 1.15
+    p_name.paragraph_format.space_before = Pt(18)
+    p_name.paragraph_format.space_after = Pt(0)
+    p_name.paragraph_format.first_line_indent = Pt(0)
+    r_name = p_name.add_run((signer_name or "").strip() or "....................................")
+    apply_run_font(r_name, font_name, 13.0, bold=True)
+
+    return table

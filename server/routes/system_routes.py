@@ -17,14 +17,60 @@ from .base import router, send_json, send_error, read_json_body
 @router.get("/api/health")
 def handle_health(handler: Any) -> None:
     """Lightweight local health check endpoint."""
+    try:
+        from server.app import APP_VERSION
+    except Exception:
+        APP_VERSION = "5.2.0"
+
     send_json(handler, {
         "status": "healthy",
         "service": "antigravity-doc-handler",
-        "version": "5.0.0",
+        "version": APP_VERSION,
         "local_only": os.environ.get("ANTIGRAVITY_LOCAL_ONLY", "1").strip().lower() not in ("0", "false", "no"),
         "host": os.environ.get("HOST", "127.0.0.1"),
         "timestamp": int(time.time()),
     })
+
+
+@router.get("/api/session/storage-stats")
+def handle_session_storage_stats(handler: Any) -> None:
+    """Returns temporary file counts and disk usage in .web_uploads and .web_outputs."""
+    try:
+        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        uploads_dir = os.path.join(base_dir, ".web_uploads")
+        outputs_dir = os.path.join(base_dir, ".web_outputs")
+
+        def _scan_bytes(folder: str) -> tuple[int, int]:
+            if not os.path.isdir(folder):
+                return 0, 0
+            count = 0
+            total = 0
+            for root, _, files in os.walk(folder):
+                for fn in files:
+                    lower = fn.lower()
+                    if lower.endswith((".db", ".db-wal", ".db-shm", ".db-journal")):
+                        continue
+                    fp = os.path.join(root, fn)
+                    try:
+                        total += os.path.getsize(fp)
+                        count += 1
+                    except OSError:
+                        pass
+            return count, total
+
+        up_cnt, up_bytes = _scan_bytes(uploads_dir)
+        out_cnt, out_bytes = _scan_bytes(outputs_dir)
+        total_bytes = up_bytes + out_bytes
+        send_json(handler, {
+            "success": True,
+            "file_count": up_cnt + out_cnt,
+            "bytes_used": total_bytes,
+            "mb_used": round(total_bytes / (1024 * 1024), 2),
+            "uploads_mb": round(up_bytes / (1024 * 1024), 2),
+            "outputs_mb": round(out_bytes / (1024 * 1024), 2),
+        })
+    except Exception as e:
+        send_error(handler, f"Lỗi kiểm tra dung lượng phiên: {e}", status=500)
 
 
 @router.get("/api/system/vitals")

@@ -5,10 +5,14 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['Segoe UI', 'Calibri', 'Noto Sans', 'system-ui', '-apple-system', 'sans-serif'],
+        sans: ['Segoe UI Variable', 'Segoe UI', 'Inter', 'Calibri', 'Noto Sans', 'system-ui', '-apple-system', 'sans-serif'],
         mono: ['Cascadia Code', 'Consolas', 'DejaVu Sans Mono', 'monospace'],
       },
       colors: {
+        canvas: {
+          DEFAULT: '#F4F6F9',
+          dark: '#0B1120',
+        },
         paper: {
           50: '#F8FAFC',
           100: '#F1F5F9',
@@ -41,9 +45,10 @@ export default {
         },
       },
       boxShadow: {
-        subtle: '0 1px 2px 0 rgba(15, 23, 42, 0.04)',
-        card: '0 1px 3px 0 rgba(15, 23, 42, 0.06), 0 1px 2px -1px rgba(15, 23, 42, 0.04)',
-        elevated: '0 10px 25px -5px rgba(15, 23, 42, 0.08), 0 8px 10px -6px rgba(15, 23, 42, 0.04)',
+        subtle: '0 1px 2px 0 rgba(15, 23, 42, 0.035)',
+        card: '0 1px 3px 0 rgba(15, 23, 42, 0.05), 0 1px 2px -1px rgba(15, 23, 42, 0.03)',
+        panel: '0 4px 16px -4px rgba(15, 23, 42, 0.06), 0 2px 6px -2px rgba(15, 23, 42, 0.03)',
+        elevated: '0 12px 28px -6px rgba(15, 23, 42, 0.10), 0 8px 12px -6px rgba(15, 23, 42, 0.05)',
       },
     },
   },

@@ -19,6 +19,7 @@ from .presets import (
     load_preset,
     list_available_presets,
     build_administrative_header,
+    build_administrative_signature_block,
 )
 from .advanced_engine import (
     inject_dynamic_page_numbers,
@@ -71,6 +72,7 @@ from .toolkit import (
     merge_docx_files,
     split_docx_by_heading,
     apply_docx_watermark_and_hf,
+    accept_revisions_and_clean_comments,
 )
 from core.writing_style import (
     analyze_docx_writing_style,

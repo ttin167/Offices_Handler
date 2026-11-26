@@ -200,6 +200,18 @@ def infer_action_cards(prompt: str, context_chunks: Optional[List[Dict[str, Any]
             )
         )
 
+    if any(k in q for k in ("làm nét ảnh", "tăng nét", "nâng độ phân giải", "phẳng ảnh", "phục chế ảnh", "enhance photo", "4x")):
+        cards.append(
+            CopilotActionCard(
+                action_id="act_scan_enhance",
+                title="Mở Làm Phẳng & Tăng Nét Ảnh (4x)",
+                description="Tự động bắt 4 góc nắn phẳng ảnh chụp, khử nhòe quang học Richardson-Lucy không ghép mặt giả & xuất 300 DPI.",
+                command_type="switch_tab",
+                payload={"tab": "documents", "subtab": "scanenhance", "tool_id": "scan-enhance"},
+                badge="Photo 4x",
+            )
+        )
+
     if any(k in q for k in ("chuyển đổi", "convert", "word sang pdf", "pdf sang word")):
         cards.append(
             CopilotActionCard(

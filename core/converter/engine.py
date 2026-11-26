@@ -475,6 +475,96 @@ def convert_universal(
                     except OSError:
                         pass
 
+        # Route 13b: XLSX / XLSM / XLS -> CSV / JSON
+        elif src_ext in (".xlsx", ".xlsm", ".xls") and dest_ext in (".csv", ".json"):
+            temp_xlsx = None
+            eval_src = source_path
+            try:
+                if src_ext == ".xls":
+                    import tempfile
+                    from core.converter.pdf_renderer import convert_xls_to_xlsx
+                    fd, temp_xlsx = tempfile.mkstemp(prefix=".ag_xls_", suffix=".xlsx")
+                    os.close(fd)
+                    convert_xls_to_xlsx(source_path, temp_xlsx)
+                    eval_src = temp_xlsx
+                from core.converter.html_data import xlsx_to_csv_or_json
+
+                if progress_callback:
+                    progress_callback(40.0, f"Đang xuất bảng tính sang {dest_ext.upper()}...")
+                ok, res = xlsx_to_csv_or_json(eval_src, target_path, dest_ext)
+                return ok, res, time.time() - start_time
+            finally:
+                if temp_xlsx and os.path.isfile(temp_xlsx):
+                    try:
+                        os.remove(temp_xlsx)
+                    except OSError:
+                        pass
+
+        # Route 14: PPTX -> PDF (PowerPoint COM / LibreOffice -> Pure Python fallback)
+        elif src_ext == ".pptx" and dest_ext == ".pdf":
+            if progress_callback:
+                progress_callback(30.0, "Đang chuyển đổi PowerPoint sang PDF...")
+            try:
+                from core.converter.pdf_renderer import UniversalPdfRenderer
+
+                pdf_out = UniversalPdfRenderer().convert_pptx_to_pdf(source_path, target_path)
+                if os.path.isfile(pdf_out) and os.path.getsize(pdf_out) > 0:
+                    if progress_callback:
+                        progress_callback(100.0, "Hoàn tất chuyển đổi PPTX sang PDF!")
+                    return True, pdf_out, time.time() - start_time
+            except Exception:
+                pass
+
+            # Pure-Python offline fallback via slide text/notes -> Markdown -> PDF
+            import tempfile
+            from core.pptx.toolkit import extract_pptx_notes_and_text
+
+            fd, tmp_md = tempfile.mkstemp(prefix=".ag_pptx_pdf_", suffix=".md")
+            os.close(fd)
+            try:
+                extract_pptx_notes_and_text(source_path, tmp_md, target_format="md")
+                ok, res = markdown_to_pdf(tmp_md, target_path, theme=theme or "modern_tech", page_size=page_size or "A4")
+                return ok, res, time.time() - start_time
+            finally:
+                if os.path.isfile(tmp_md):
+                    try:
+                        os.remove(tmp_md)
+                    except OSError:
+                        pass
+
+        # Route 15: PPTX -> MD / DOCX
+        elif src_ext == ".pptx" and dest_ext in (".md", ".markdown", ".docx"):
+            from core.pptx.toolkit import extract_pptx_notes_and_text
+
+            if progress_callback:
+                progress_callback(40.0, f"Đang trích xuất nội dung & Speaker Notes PPTX sang {dest_ext.upper()}...")
+            fmt = "docx" if dest_ext == ".docx" else "md"
+            res = extract_pptx_notes_and_text(source_path, target_path, target_format=fmt)
+            return True, res["output_path"], time.time() - start_time
+
+        # Route 16: HTML / HTM -> MD / DOCX / PDF
+        elif src_ext in (".html", ".htm") and dest_ext in (".md", ".markdown", ".docx", ".pdf"):
+            from core.converter.html_data import html_to_docx, html_to_markdown, html_to_pdf
+
+            if progress_callback:
+                progress_callback(35.0, f"Đang chuyển đổi HTML sang {dest_ext.upper()}...")
+            if dest_ext in (".md", ".markdown"):
+                ok, res = html_to_markdown(source_path, target_path)
+            elif dest_ext == ".docx":
+                ok, res = html_to_docx(source_path, target_path, theme=theme, page_size=page_size)
+            else:
+                ok, res = html_to_pdf(source_path, target_path, theme=theme, page_size=page_size)
+            return ok, res, time.time() - start_time
+
+        # Route 17: CSV / JSON -> XLSX
+        elif src_ext in (".csv", ".json") and dest_ext == ".xlsx":
+            from core.converter.html_data import tabular_to_xlsx
+
+            if progress_callback:
+                progress_callback(40.0, f"Đang chuyển đổi {src_ext.upper()} sang bảng tính Excel chuẩn...")
+            ok, res = tabular_to_xlsx(source_path, target_path)
+            return ok, res, time.time() - start_time
+
         # Same format or unsupported
         elif src_ext == dest_ext:
             return False, f"Định dạng nguồn và đích trùng nhau: {src_ext}", 0.0
