@@ -501,6 +501,7 @@ class SystemMaintenanceEngine:
         # Candidate DB paths
         candidates = [
             os.path.join(self.workspace_root, ".web_outputs", "studio_history.db"),
+            os.path.join(self.workspace_root, ".web_outputs", "universal_rag_fts.db"),
             os.path.join(self.workspace_root, ".universal_rag_fts.db"),
             os.path.join(self.workspace_root, "history.db"),
         ]

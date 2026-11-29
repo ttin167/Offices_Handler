@@ -40,6 +40,7 @@ from .advanced_engine import (
     sanitize_vietnamese_typography,
 )
 from .design_system import apply_run_font, resolve_document_font
+from .oxml_helpers import enforce_document_table_and_image_invariants
 from .presets import (
     apply_preset_to_document,
     build_administrative_header,
@@ -63,44 +64,11 @@ def _enforce_docx_table_and_image_invariants(doc: docx.Document) -> Dict[str, in
     Enforce ERR_DOCX_001 (last <w:p> in <w:tc>), ERR_DOCX_003 (cantSplit & tblHeader),
     and ERR_DOCX_005 (clamp inline images inside printable page width).
     """
-    tables_fixed = 0
-    images_clamped = 0
-
-    for tbl in doc.tables:
-        if not tbl.rows:
-            continue
-        tables_fixed += 1
-        for r_idx, row in enumerate(tbl.rows):
-            trPr = row._tr.get_or_add_trPr()
-            if trPr.find(qn("w:cantSplit")) is None:
-                trPr.append(OxmlElement("w:cantSplit"))
-            if r_idx == 0 and trPr.find(qn("w:tblHeader")) is None:
-                trPr.append(OxmlElement("w:tblHeader"))
-            for cell in row.cells:
-                # ERR_DOCX_001: <w:tc> must end with a <w:p>
-                tc = cell._tc
-                if len(tc) == 0 or tc[-1].tag != qn("w:p"):
-                    tc.append(OxmlElement("w:p"))
-
-    # ERR_DOCX_005: Printable body width guard
-    sec = doc.sections[0]
-    pw = int(sec.page_width or Cm(21.0))
-    lm = int(sec.left_margin or Cm(3.0))
-    rm = int(sec.right_margin or Cm(1.5))
-    max_w_emu = max(int(Cm(10.0)), min(int(Cm(14.5)), pw - lm - rm))
-
-    for shape in doc.inline_shapes:
-        try:
-            if shape.width and shape.width > max_w_emu and shape.width > 0:
-                ratio = max_w_emu / float(shape.width)
-                shape.width = max_w_emu
-                if shape.height:
-                    shape.height = int(shape.height * ratio)
-                images_clamped += 1
-        except Exception:
-            continue
-
-    return {"tables_fixed": tables_fixed, "images_clamped": images_clamped}
+    stats = enforce_document_table_and_image_invariants(doc)
+    return {
+        "tables_fixed": stats["tables_fixed"],
+        "images_clamped": stats["images_clamped"],
+    }
 
 
 def _remap_element_relationships(

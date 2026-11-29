@@ -78,16 +78,40 @@ def handle_xlsx_inspect_schema(handler: Any) -> None:
             )
             return
 
-        # Support legacy .xls by upgrading via UniversalPdfRenderer / reader if needed
+        # Support legacy .xls, binary .xlsb, or password-protected workbooks
         target_xlsx = src
+        tmp_cleanup_paths: List[str] = []
+        open_pwd = str(body.get("password") or "")
         if ext == ".xls":
             try:
                 from core.converter.pdf_renderer import convert_xls_to_xlsx
                 import tempfile
                 tmp_xlsx = os.path.join(tempfile.gettempdir(), f"inspect_{os.path.basename(src)}x")
                 target_xlsx = convert_xls_to_xlsx(src, tmp_xlsx)
+                tmp_cleanup_paths.append(target_xlsx)
             except Exception:
                 pass
+        elif ext == ".xlsb":
+            try:
+                from core.xlsx.advanced_formats import convert_xlsb_to_xlsx
+                import tempfile
+                tmp_xlsx = os.path.join(tempfile.gettempdir(), f"inspect_{os.path.splitext(os.path.basename(src))[0]}.xlsx")
+                target_xlsx = convert_xlsb_to_xlsx(src, tmp_xlsx)
+                tmp_cleanup_paths.append(target_xlsx)
+            except Exception:
+                pass
+
+        if open_pwd:
+            try:
+                from core.xlsx.advanced_formats import unlock_encrypted_xlsx
+                import tempfile
+                tmp_dec = os.path.join(tempfile.gettempdir(), f"inspect_dec_{os.path.splitext(os.path.basename(src))[0]}.xlsx")
+                dec_res = unlock_encrypted_xlsx(target_xlsx, open_pwd, output_path=tmp_dec)
+                target_xlsx = dec_res.get("output_path") or tmp_dec
+                tmp_cleanup_paths.append(target_xlsx)
+            except Exception as unlock_exc:
+                send_error(handler, f"Không thể mở file Excel mã hóa: {unlock_exc}", status=400)
+                return
 
         wb = openpyxl.load_workbook(target_xlsx, read_only=True, data_only=True)
         try:
@@ -132,6 +156,12 @@ def handle_xlsx_inspect_schema(handler: Any) -> None:
             )
         finally:
             wb.close()
+            for tmp_p in tmp_cleanup_paths:
+                try:
+                    if tmp_p and tmp_p != src and os.path.isfile(tmp_p):
+                        os.remove(tmp_p)
+                except OSError:
+                    pass
     except Exception as exc:
         send_error(handler, f"Lỗi đọc cấu trúc cột Excel: {exc}", status=500)
 
@@ -245,18 +275,88 @@ def handle_xlsx_pivot_chart(handler: Any) -> None:
             output_path=out_path,
             source_sheet=body.get("source_sheet") or None,
             summary_sheet_name=str(body.get("summary_sheet_name", "Pivot_Summary")),
+            pivot_mode=str(body.get("pivot_mode", "formula")),
         )
         send_json(
             handler,
             {
                 "success": True,
                 "filename": out_name,
+                "output_path": out_path,
                 "download_url": download_url_for(out_name),
                 **res,
             },
         )
     except Exception as exc:
         send_error(handler, f"Lỗi tạo Pivot & Biểu đồ: {exc}", status=500)
+
+
+@router.post("/api/xlsx/unlock")
+def handle_xlsx_unlock(handler: Any) -> None:
+    """Decrypt a password-protected Excel file (.xlsx/.xlsm/.xls/.xlsb) into a clean .xlsx."""
+    try:
+        from core.xlsx.advanced_formats import unlock_encrypted_xlsx
+
+        body = read_json_body(handler)
+        src = _resolve_required_input(body)
+        if not src:
+            send_error(handler, "Thiếu hoặc không tìm thấy tệp Excel nguồn hợp lệ.", status=400)
+            return
+
+        password = str(body.get("password") or "")
+        if not password:
+            send_error(handler, "Thiếu mật khẩu mở khóa tệp Excel (`password`).", status=400)
+            return
+
+        out_name, out_path = build_output_filepath(src, "unlocked", ext=".xlsx")
+        res = unlock_encrypted_xlsx(src, password=password, output_path=out_path)
+        send_json(
+            handler,
+            {
+                "success": True,
+                "filename": out_name,
+                "output_path": res.get("output_path", out_path),
+                "download_url": download_url_for(out_name),
+                "stats": {"engine": res.get("engine", "excel_com"), "unlocked": True},
+                **res,
+            },
+        )
+    except Exception as exc:
+        send_error(handler, f"Lỗi mở khóa file Excel mã hóa: {exc}", status=400)
+
+
+@router.post("/api/xlsx/protect-open")
+def handle_xlsx_protect_open(handler: Any) -> None:
+    """Encrypt an Excel file with an open-file password via isolated Windows Excel COM."""
+    try:
+        from core.xlsx.advanced_formats import lock_xlsx_with_password
+
+        body = read_json_body(handler)
+        src = _resolve_required_input(body)
+        if not src:
+            send_error(handler, "Thiếu hoặc không tìm thấy tệp Excel nguồn hợp lệ.", status=400)
+            return
+
+        password = str(body.get("password") or "")
+        if not password.strip():
+            send_error(handler, "Mật khẩu khóa mở file không được để trống (`password`).", status=400)
+            return
+
+        out_name, out_path = build_output_filepath(src, "locked", ext=".xlsx")
+        res = lock_xlsx_with_password(src, password=password, output_path=out_path)
+        send_json(
+            handler,
+            {
+                "success": True,
+                "filename": out_name,
+                "output_path": res.get("output_path", out_path),
+                "download_url": download_url_for(out_name),
+                "stats": {"engine": res.get("engine", "excel_com"), "encrypted": True},
+                **res,
+            },
+        )
+    except Exception as exc:
+        send_error(handler, f"Lỗi đặt mật khẩu mở file Excel: {exc}", status=500)
 
 
 @router.post("/api/xlsx/xlookup-join")

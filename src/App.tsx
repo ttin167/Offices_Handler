@@ -1,4 +1,4 @@
-import React, { Component, type ErrorInfo, type ReactNode } from 'react';
+import React, { Component, Suspense, lazy, type ErrorInfo, type ReactNode } from 'react';
 import { Lock, RefreshCw } from 'lucide-react';
 import { HeaderBar } from './components/layout/HeaderBar';
 import { LeftSidebar } from './components/layout/LeftSidebar';
@@ -11,27 +11,51 @@ import { SystemDiagnosticsModal } from './components/modals/SystemDiagnosticsMod
 import { QuickGuideModal } from './components/modals/QuickGuideModal';
 import { useWorkspace } from './context/WorkspaceContext';
 import { HomeLauncherPage } from './features/home/HomeLauncherPage';
-import { TemplateLibraryPage } from './features/templates/TemplateLibraryPage';
-import { WordPolishPage } from './features/word/WordPolishPage';
-import { WordMergeSplitWatermarkPage } from './features/word/WordMergeSplitWatermarkPage';
-import { MailMergePage } from './features/word/MailMergePage';
-import { QuickPatchPage } from './features/word/QuickPatchPage';
-import { WordDiffPage } from './features/word/WordDiffPage';
-import { MathStudioPage } from './features/word/MathStudioPage';
-import { PdfProHubPage } from './features/pdf/PdfProHubPage';
-import { ExcelPowerSuitePage } from './features/excel/ExcelPowerSuitePage';
-import { ExcelReportingPage } from './features/excel/ExcelReportingPage';
-import { WorkTrackerPage } from './features/excel/WorkTrackerPage';
-import { FormulaPlaybookPage } from './features/excel/FormulaPlaybookPage';
-import { ExcelTemplatePage } from './features/excel/ExcelTemplatePage';
-import { UniversalConverterPage } from './features/convert/UniversalConverterPage';
-import { WorkflowPipelinePage } from './features/convert/WorkflowPipelinePage';
-import { OcrVietnamesePage } from './features/convert/OcrVietnamesePage';
-import { ImageEnhancePage } from './features/convert/ImageEnhancePage';
-import { QaSecurityPage } from './features/convert/QaSecurityPage';
-import { PresentationStudioPage } from './features/visual/PresentationStudioPage';
-import { DiagramStudioPage } from './features/visual/DiagramStudioPage';
 import type { ToolId } from './types/workspace';
+
+function lazyPage<T extends Record<string, React.ComponentType<unknown>>, K extends keyof T>(
+  loader: () => Promise<T>,
+  exportName: K,
+) {
+  return lazy(async () => {
+    const mod = await loader();
+    return { default: mod[exportName] as React.ComponentType<unknown> };
+  });
+}
+
+const TemplateLibraryPage = lazyPage(() => import('./features/templates/TemplateLibraryPage'), 'TemplateLibraryPage');
+const WordPolishPage = lazyPage(() => import('./features/word/WordPolishPage'), 'WordPolishPage');
+const WordMergeSplitWatermarkPage = lazyPage(() => import('./features/word/WordMergeSplitWatermarkPage'), 'WordMergeSplitWatermarkPage');
+const MailMergePage = lazyPage(() => import('./features/word/MailMergePage'), 'MailMergePage');
+const QuickPatchPage = lazyPage(() => import('./features/word/QuickPatchPage'), 'QuickPatchPage');
+const WordDiffPage = lazyPage(() => import('./features/word/WordDiffPage'), 'WordDiffPage');
+const MathStudioPage = lazyPage(() => import('./features/word/MathStudioPage'), 'MathStudioPage');
+const PdfProHubPage = lazyPage(() => import('./features/pdf/PdfProHubPage'), 'PdfProHubPage');
+const ExcelPowerSuitePage = lazyPage(() => import('./features/excel/ExcelPowerSuitePage'), 'ExcelPowerSuitePage');
+const ExcelReportingPage = lazyPage(() => import('./features/excel/ExcelReportingPage'), 'ExcelReportingPage');
+const WorkTrackerPage = lazyPage(() => import('./features/excel/WorkTrackerPage'), 'WorkTrackerPage');
+const FormulaPlaybookPage = lazyPage(() => import('./features/excel/FormulaPlaybookPage'), 'FormulaPlaybookPage');
+const ExcelTemplatePage = lazyPage(() => import('./features/excel/ExcelTemplatePage'), 'ExcelTemplatePage');
+const UniversalConverterPage = lazyPage(() => import('./features/convert/UniversalConverterPage'), 'UniversalConverterPage');
+const WorkflowPipelinePage = lazyPage(() => import('./features/convert/WorkflowPipelinePage'), 'WorkflowPipelinePage');
+const OcrVietnamesePage = lazyPage(() => import('./features/convert/OcrVietnamesePage'), 'OcrVietnamesePage');
+const ImageEnhancePage = lazyPage(() => import('./features/convert/ImageEnhancePage'), 'ImageEnhancePage');
+const QaSecurityPage = lazyPage(() => import('./features/convert/QaSecurityPage'), 'QaSecurityPage');
+const PresentationStudioPage = lazyPage(() => import('./features/visual/PresentationStudioPage'), 'PresentationStudioPage');
+const DiagramStudioPage = lazyPage(() => import('./features/visual/DiagramStudioPage'), 'DiagramStudioPage');
+
+function PageChunkFallback() {
+  return (
+    <div className="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+      <div className="shimmer-bar h-6 w-60 rounded" />
+      <div className="shimmer-bar h-4 w-96 rounded" />
+      <div className="grid grid-cols-1 gap-4 pt-2 lg:grid-cols-12">
+        <div className="shimmer-bar h-64 rounded-xl lg:col-span-5" />
+        <div className="shimmer-bar h-64 rounded-xl lg:col-span-7" />
+      </div>
+    </div>
+  );
+}
 
 const APP_VER = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '5.2.0';
 
@@ -136,7 +160,9 @@ export function App() {
 
           <main className="mx-auto w-full max-w-[1640px] flex-1 px-4 py-5 sm:px-6">
             <StudioErrorBoundary key={activeTool}>
-              {renderActivePage(activeTool)}
+              <Suspense fallback={<PageChunkFallback />}>
+                {renderActivePage(activeTool)}
+              </Suspense>
             </StudioErrorBoundary>
           </main>
 

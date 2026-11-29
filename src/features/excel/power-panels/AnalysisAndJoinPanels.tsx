@@ -31,6 +31,8 @@ export interface AnalysisJoinState {
   setAggFunc: (v: string) => void;
   chartType: string;
   setChartType: (v: string) => void;
+  pivotMode: 'formula' | 'native';
+  setPivotMode: (v: 'formula' | 'native') => void;
   pivotSourceSheet: string;
   setPivotSourceSheet: (v: string) => void;
   leftKey: string;
@@ -182,6 +184,17 @@ export function AnalysisAndJoinPanels({
               <option value="pie">Biểu đồ Tròn (Pie Chart)</option>
             </select>
           </div>
+        </div>
+        <div>
+          <label className="office-label">Chế độ tạo bảng Pivot</label>
+          <select
+            value={state.pivotMode}
+            onChange={(e) => state.setPivotMode(e.target.value as 'formula' | 'native')}
+            className="office-select"
+          >
+            <option value="formula">Công thức động (SUMIFS / MAXIFS / Chart OpenXML)</option>
+            <option value="native">Microsoft Excel Native PivotTable (Tương tác kéo-thả)</option>
+          </select>
         </div>
       </div>
     );

@@ -212,14 +212,14 @@ def infer_action_cards(prompt: str, context_chunks: Optional[List[Dict[str, Any]
             )
         )
 
-    if any(k in q for k in ("chuyển đổi", "convert", "word sang pdf", "pdf sang word")):
+    if any(k in q for k in ("chuyển đổi", "convert", "word sang pdf", "pdf sang word", "email", ".eml", ".msg", "outlook")):
         cards.append(
             CopilotActionCard(
                 action_id="act_convert",
-                title="Mở Bộ Chuyển Đổi Tài Liệu Đa Năng",
-                description="Chuyển đổi qua lại PDF ↔ Word ↔ Markdown/HTML bảo toàn bố cục OpenXML.",
+                title="Mở Bộ Chuyển Đổi Tài Liệu Đa Năng & Email",
+                description="Chuyển đổi qua lại PDF ↔ Word ↔ Markdown/HTML, Excel .XLSB và Email (.EML / .MSG + tách đính kèm ZIP).",
                 command_type="switch_tab",
-                payload={"tab": "documents", "subtab": "convert", "tool_id": "convert-universal"},
+                payload={"tab": "documents", "subtab": "email" if any(m in q for m in ("email", ".eml", ".msg", "outlook")) else "convert", "tool_id": "convert-universal"},
                 badge="Converter",
             )
         )

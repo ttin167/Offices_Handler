@@ -170,14 +170,32 @@ class TestServerSecurity(unittest.TestCase):
             )
             self.assertTrue(h_xkey._check_auth("/api/info"))
 
-            # 5. /api/info with valid ?api_key= query param succeeds
+            # 5. Query string ?api_key= is STRICTLY REJECTED in v6.0 (returns 401)
             h_qkey = DummyMockHandler(
                 b"",
                 {},
                 path="/api/info?api_key=super_secret_test_token",
                 method="GET"
             )
-            self.assertTrue(h_qkey._check_auth("/api/info"))
+            self.assertFalse(h_qkey._check_auth("/api/info?api_key=super_secret_test_token"))
+            self.assertEqual(h_qkey.status_code, 401)
+
+            # 6. /api/info with X-Session-Token or SameSite cookie succeeds
+            h_stok = DummyMockHandler(
+                b"",
+                {"X-Session-Token": "super_secret_test_token"},
+                path="/api/info",
+                method="GET",
+            )
+            self.assertTrue(h_stok._check_auth("/api/info"))
+
+            h_cookie = DummyMockHandler(
+                b"",
+                {"Cookie": "ag_session=super_secret_test_token"},
+                path="/api/info",
+                method="GET",
+            )
+            self.assertTrue(h_cookie._check_auth("/api/info"))
 
         finally:
             app_mod.API_SECRET_KEY = orig_key

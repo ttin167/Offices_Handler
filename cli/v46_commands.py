@@ -306,6 +306,9 @@ def wrap_pdf_tools_handler(orig_handler: Callable[[argparse.Namespace], int]) ->
                 location=getattr(args, "location", None) or "Việt Nam",
                 pfx_path=getattr(args, "pfx", None),
                 pfx_password=getattr(args, "pfx_pwd", None),
+                cert_thumbprint=getattr(args, "thumbprint", None),
+                pkcs11_library=getattr(args, "pkcs11_lib", None),
+                pkcs11_pin=getattr(args, "pkcs11_pin", None),
                 stamp_image=getattr(args, "stamp", None) or getattr(args, "signature", None),
                 page=getattr(args, "page", "last"),
             )
@@ -422,6 +425,9 @@ def register_v46_subcommands(
     p_pdft.add_argument("--location", default="Việt Nam", help="Signing location")
     p_pdft.add_argument("--pfx", default=None, help="Optional PKCS#12 (.pfx/.p12) certificate path")
     p_pdft.add_argument("--pfx-pwd", default=None, help="Optional PKCS#12 password")
+    p_pdft.add_argument("--thumbprint", default=None, help="Windows MY Store / USB Token SHA-1 thumbprint")
+    p_pdft.add_argument("--pkcs11-lib", default=None, help="Optional PKCS#11 DLL path for hardware token")
+    p_pdft.add_argument("--pkcs11-pin", default=None, help="PIN for direct PKCS#11 token session")
     p_pdft.add_argument("--pdfa-part", type=int, default=2, choices=[1, 2, 3], help="PDF/A standard part (default: 2)")
     p_pdft.add_argument("--pdfa-conf", default="B", choices=["A", "B", "U"], help="PDF/A conformance level (default: B)")
     p_pdft.add_argument("--form-data", default=None, help="JSON string or file path containing field_name: value mapping for fill-form")

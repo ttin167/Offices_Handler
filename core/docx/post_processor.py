@@ -16,14 +16,10 @@ import time
 import zipfile
 from typing import List, Tuple, Optional, Dict, Any, Union
 
-if sys.platform == "win32":
-    try:
-        if hasattr(sys.stdout, "reconfigure"):
-            getattr(sys.stdout, "reconfigure")(encoding="utf-8", errors="replace")
-        if hasattr(sys.stderr, "reconfigure"):
-            getattr(sys.stderr, "reconfigure")(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+from core.utils.runtime import configure_utf8_stdio
+from .oxml_helpers import apply_row_pagination_flags, ensure_cell_trailing_paragraph
+
+configure_utf8_stdio()
 import docx
 import docx.text
 import docx.text.paragraph
@@ -379,20 +375,18 @@ def apply_table_pagination_rules(doc: DocumentType, table_header_bg: str = "FFE8
     - Applies authentic header cell background fill (<w:shd w:fill="{table_header_bg}"/>) and bold font.
     - Converts row height w:hRule from 'exact' to 'atLeast' to prevent clipping long text/emails.
     """
-    w_cantSplit = qn("w:cantSplit")
-    w_tblHeader = qn("w:tblHeader")
-    w_trHeight = qn("w:trHeight")
-    w_hRule = qn("w:hRule")
-
     for table in doc.tables:
         for idx, row in enumerate(table.rows):
-            trPr = row._tr.get_or_add_trPr()
-            if trPr.find(w_cantSplit) is None:
-                trPr.append(parse_xml(f'<w:cantSplit {NS_W}/>'))
-            if idx == 0 and len(table.rows) > 1:
-                if trPr.find(w_tblHeader) is None:
-                    trPr.append(parse_xml(f'<w:tblHeader {NS_W}/>'))
-                for cell in row.cells:
+            is_hdr = idx == 0 and len(table.rows) > 1
+            apply_row_pagination_flags(
+                row._tr,
+                is_header=is_hdr,
+                cant_split=True,
+                relax_exact_height=True,
+            )
+            for cell in row.cells:
+                ensure_cell_trailing_paragraph(cell._tc)
+                if is_hdr:
                     tcPr = cell._tc.get_or_add_tcPr()
                     if tcPr.find(qn("w:shd")) is None:
                         tcPr.append(parse_xml(f'<w:shd {NS_W} w:fill="{table_header_bg}"/>'))
@@ -400,13 +394,6 @@ def apply_table_pagination_rules(doc: DocumentType, table_header_bg: str = "FFE8
                         for cr in cp.runs:
                             cr.bold = True
                             cr.font.name = "Calibri"
-
-            # Convert exact row height to atLeast
-            trHeight = trPr.find(w_trHeight)
-            if trHeight is not None:
-                h_rule = trHeight.get(w_hRule)
-                if h_rule == "exact":
-                    trHeight.set(w_hRule, "atLeast")
 
 
 def extract_pdf_semantic_map(pdf_path: Optional[str] = None) -> Dict[str, Any]:

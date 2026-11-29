@@ -320,19 +320,16 @@ def _ensure_cell_has_paragraph(tc_elem) -> None:
     The Last Paragraph Rule (ERR_DOCX_001):
     OpenXML standard requires that every cell (<w:tc>) must terminate with at least one paragraph (<w:p>).
     """
-    paragraphs = tc_elem.findall(qn("w:p"))
-    if not paragraphs:
-        p = OxmlElement("w:p")
-        tc_elem.append(p)
+    from .oxml_helpers import ensure_cell_trailing_paragraph
+
+    ensure_cell_trailing_paragraph(tc_elem)
 
 
 def _set_row_flags(tr_elem, is_header: bool = False, cant_split: bool = True) -> None:
     """Set <w:tblHeader> and <w:cantSplit> in <w:trPr>."""
-    trPr = tr_elem.get_or_add_trPr()
-    if cant_split and trPr.find(qn("w:cantSplit")) is None:
-        trPr.append(OxmlElement("w:cantSplit"))
-    if is_header and trPr.find(qn("w:tblHeader")) is None:
-        trPr.append(OxmlElement("w:tblHeader"))
+    from .oxml_helpers import apply_row_pagination_flags
+
+    apply_row_pagination_flags(tr_elem, is_header=is_header, cant_split=cant_split)
 
 
 # ---------------------------------------------------------------------------

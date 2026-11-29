@@ -18,6 +18,7 @@ from .base import (
     resolve_body_file,
     resolve_workspace_file,
     router,
+    send_error,
     send_json,
 )
 
@@ -451,6 +452,18 @@ def handle_pdf_sanitize(handler: Any) -> None:
     send_json(handler, {"success": True, "filename": out_name, "download_url": download_url_for(out_name), "details": details})
 
 
+@router.get("/api/pdf/certs")
+def handle_pdf_list_certs(handler: Any) -> None:
+    """List personal X.509 certificates / USB Tokens from Windows Certificate Store (MY)."""
+    from core.security.win_cert_signer import list_windows_personal_certs
+
+    try:
+        certs = list_windows_personal_certs(require_private_key=True)
+        send_json(handler, {"success": True, "certs": certs, "count": len(certs)})
+    except Exception as exc:
+        send_error(handler, f"Không thể liệt kê chứng thư số Windows: {exc}", status=500)
+
+
 @router.post("/api/pdf/crypto-sign")
 def handle_pdf_crypto_sign(handler: Any) -> None:
     from core.converter.pdf_toolkit import crypto_sign_pdf
@@ -463,19 +476,27 @@ def handle_pdf_crypto_sign(handler: Any) -> None:
     base_name = os.path.splitext(os.path.basename(src))[0]
     out_name = f"{base_name}_crypto_signed.pdf"
     out_path = os.path.join(get_output_dir(), out_name)
-    details = crypto_sign_pdf(
-        src,
-        out_path,
-        signer_name=body.get("signer_name", "Antigravity Authority"),
-        reason=body.get("reason", "Phê duyệt & Xác thực tài liệu (PAdES/PKCS#7)"),
-        location=body.get("location", "Việt Nam"),
-        contact_info=body.get("contact_info", ""),
-        pfx_path=resolve_workspace_file(body.get("pfx_path")) if body.get("pfx_path") else None,
-        pfx_password=body.get("pfx_password"),
-        stamp_image=resolve_workspace_file(body.get("stamp_image")) if body.get("stamp_image") else None,
-        page=body.get("page", "last"),
-    )
-    send_json(handler, {"success": True, "filename": out_name, "download_url": download_url_for(out_name), "details": details})
+    try:
+        details = crypto_sign_pdf(
+            src,
+            out_path,
+            signer_name=body.get("signer_name", "Antigravity Authority"),
+            reason=body.get("reason", "Phê duyệt & Xác thực tài liệu (PAdES/PKCS#7)"),
+            location=body.get("location", "Việt Nam"),
+            contact_info=body.get("contact_info", ""),
+            pfx_path=resolve_workspace_file(body.get("pfx_path")) if body.get("pfx_path") else None,
+            pfx_password=body.get("pfx_password"),
+            cert_thumbprint=body.get("cert_thumbprint") or None,
+            pkcs11_library=body.get("pkcs11_library") or None,
+            pkcs11_pin=body.get("pkcs11_pin") or None,
+            stamp_image=resolve_workspace_file(body.get("stamp_image")) if body.get("stamp_image") else None,
+            page=body.get("page", "last"),
+        )
+        send_json(handler, {"success": True, "filename": out_name, "download_url": download_url_for(out_name), "details": details})
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        send_error(handler, str(exc), status=400)
+    except Exception as exc:
+        send_error(handler, f"Lỗi ký số PDF: {exc}", status=500)
 
 
 @router.post("/api/pdf/pdfa")

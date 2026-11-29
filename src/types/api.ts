@@ -1,3 +1,6 @@
+// AUTO-GENERATED FROM core/contracts.py - DO NOT EDIT MANUALLY
+
+
 export interface ApiResponseBase {
   success?: boolean;
   error?: string;
@@ -32,7 +35,7 @@ export interface JobSubmitResponse extends ApiResponseBase {
 export interface JobStatusResponse extends ApiResponseBase {
   job_id: string;
   action?: string;
-  status: 'pending' | 'running' | 'completed' | 'failed';
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
   progress?: number;
   message?: string;
   result?: Record<string, unknown>;
@@ -205,6 +208,16 @@ export interface XlsxRowData {
   cells?: XlsxCellData[];
 }
 
+export interface XlsxPaginationMeta {
+  total_rows: number;
+  total_cols: number;
+  row_offset: number;
+  row_limit?: number | null;
+  max_cols?: number | null;
+  returned_rows: number;
+  has_more: boolean;
+}
+
 export interface XlsxSheetSnapshot {
   name?: string;
   sheet_name?: string;
@@ -214,11 +227,17 @@ export interface XlsxSheetSnapshot {
     max_column?: number;
     max_row?: number;
   };
+  pagination?: XlsxPaginationMeta;
   cells?: XlsxCellData[];
   rows?: XlsxRowData[];
 }
 
 export interface XlsxSnapshot {
+  source_file?: string;
+  snapshot_version?: string;
+  engine_used?: 'openpyxl' | 'xlwings' | string;
+  streaming_mode?: boolean;
+  pagination?: XlsxPaginationMeta | null;
   sheets?: XlsxSheetSnapshot[];
 }
 

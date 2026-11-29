@@ -51,15 +51,27 @@ windows = [
 ]
 security = [
     "cryptography>=42.0.0",
+    "python-pkcs11>=0.7.0",
+    "asn1crypto>=1.5.1",
 ]
 legacy-xls = [
     "xlrd>=2.0.1",
     "xlwt>=1.3.0",
 ]
+office-extra = [
+    "msoffcrypto-tool>=5.4.0",
+    "pyxlsb>=1.0.10",
+    "extract-msg>=0.48.0",
+]
 full = [
     "cryptography>=42.0.0",
+    "python-pkcs11>=0.7.0",
+    "asn1crypto>=1.5.1",
     "xlrd>=2.0.1",
     "xlwt>=1.3.0",
+    "msoffcrypto-tool>=5.4.0",
+    "pyxlsb>=1.0.10",
+    "extract-msg>=0.48.0",
 ]
 
 [project.scripts]

@@ -74,6 +74,7 @@ def handle_print_job(handler: Any) -> None:
         page_range = body.get("page_range")
         page_size = body.get("page_size")
         scaling = body.get("scaling", "fit")
+        allow_offline = bool(body.get("allow_offline", False))
 
         optimizer_options = {
             "grayscale": body.get("grayscale", False),
@@ -94,7 +95,7 @@ def handle_print_job(handler: Any) -> None:
         return
 
     try:
-        from core.printing.printer_manager import PrinterManager
+        from core.printing.printer_manager import PrinterManager, PrinterUnavailableError
         res = PrinterManager.print_file(
             file_path=file_path,
             printer_name=printer_name,
@@ -107,8 +108,22 @@ def handle_print_job(handler: Any) -> None:
             page_range=page_range,
             page_size=page_size,
             scaling=scaling,
+            allow_offline=allow_offline,
         )
         send_json(handler, res)
+    except PrinterUnavailableError as pue:
+        send_json(
+            handler,
+            {
+                "success": False,
+                "error": str(pue),
+                "printer_status": pue.status,
+                "printer": pue.printer,
+                "port": pue.port,
+                "hardware_warning": pue.hardware_warning,
+            },
+            status=409,
+        )
     except Exception as e:
         send_error(handler, f"Lỗi thực hiện lệnh in: {e}", status=500)
 

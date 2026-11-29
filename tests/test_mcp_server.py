@@ -123,6 +123,9 @@ class TestMCPServer(unittest.TestCase):
             "pptx_toolkit",
             "doc_clean_before_send",
             "doc_image_enhance",
+            "email_process",
+            "xlsx_security_lock",
+            "pdf_list_win_certs",
         ]
         self.assertEqual(len(tools), len(expected_tools))
         for forbidden_prefix in ("ba_", "law_", "regulatory_"):

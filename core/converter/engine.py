@@ -422,8 +422,8 @@ def convert_universal(
                 progress_callback(100.0, f"Hoàn tất trích xuất {count} bảng sang Excel!")
             return True, res_path, time.time() - start_time
 
-        # Route 13: XLSX / XLSM / XLS -> PDF / DOCX / MD / XLSX
-        elif src_ext in (".xlsx", ".xlsm", ".xls") and dest_ext in (".docx", ".md", ".markdown", ".pdf", ".xlsx"):
+        # Route 13: XLSX / XLSM / XLS / XLSB -> PDF / DOCX / MD / XLSX
+        elif src_ext in (".xlsx", ".xlsm", ".xls", ".xlsb") and dest_ext in (".docx", ".md", ".markdown", ".pdf", ".xlsx"):
             if src_ext == ".xls" and dest_ext == ".xlsx":
                 from core.converter.pdf_renderer import convert_xls_to_xlsx
                 if progress_callback:
@@ -431,6 +431,15 @@ def convert_universal(
                 out_xlsx = convert_xls_to_xlsx(source_path, target_path)
                 if progress_callback:
                     progress_callback(100.0, "Hoàn tất nâng cấp .xls sang .xlsx!")
+                return True, out_xlsx, time.time() - start_time
+
+            if src_ext == ".xlsb" and dest_ext == ".xlsx":
+                from core.xlsx.advanced_formats import convert_xlsb_to_xlsx
+                if progress_callback:
+                    progress_callback(30.0, "Đang chuyển đổi bảng tính nhị phân .xlsb sang chuẩn .xlsx...")
+                out_xlsx = convert_xlsb_to_xlsx(source_path, target_path)
+                if progress_callback:
+                    progress_callback(100.0, "Hoàn tất chuyển đổi .xlsb sang .xlsx!")
                 return True, out_xlsx, time.time() - start_time
 
             if dest_ext == ".pdf":
@@ -449,12 +458,16 @@ def convert_universal(
             temp_xlsx: Optional[str] = None
             brief_source = source_path
             try:
-                if src_ext == ".xls":
+                if src_ext in (".xls", ".xlsb"):
                     import tempfile
-                    from core.converter.pdf_renderer import convert_xls_to_xlsx
                     fd, temp_xlsx = tempfile.mkstemp(prefix=".ag_xls_", suffix=".xlsx")
                     os.close(fd)
-                    convert_xls_to_xlsx(source_path, temp_xlsx)
+                    if src_ext == ".xls":
+                        from core.converter.pdf_renderer import convert_xls_to_xlsx
+                        convert_xls_to_xlsx(source_path, temp_xlsx)
+                    else:
+                        from core.xlsx.advanced_formats import convert_xlsb_to_xlsx
+                        convert_xlsb_to_xlsx(source_path, temp_xlsx)
                     brief_source = temp_xlsx
 
                 from core.xlsx.reporting import excel_to_brief
@@ -475,17 +488,21 @@ def convert_universal(
                     except OSError:
                         pass
 
-        # Route 13b: XLSX / XLSM / XLS -> CSV / JSON
-        elif src_ext in (".xlsx", ".xlsm", ".xls") and dest_ext in (".csv", ".json"):
+        # Route 13b: XLSX / XLSM / XLS / XLSB -> CSV / JSON
+        elif src_ext in (".xlsx", ".xlsm", ".xls", ".xlsb") and dest_ext in (".csv", ".json"):
             temp_xlsx = None
             eval_src = source_path
             try:
-                if src_ext == ".xls":
+                if src_ext in (".xls", ".xlsb"):
                     import tempfile
-                    from core.converter.pdf_renderer import convert_xls_to_xlsx
                     fd, temp_xlsx = tempfile.mkstemp(prefix=".ag_xls_", suffix=".xlsx")
                     os.close(fd)
-                    convert_xls_to_xlsx(source_path, temp_xlsx)
+                    if src_ext == ".xls":
+                        from core.converter.pdf_renderer import convert_xls_to_xlsx
+                        convert_xls_to_xlsx(source_path, temp_xlsx)
+                    else:
+                        from core.xlsx.advanced_formats import convert_xlsb_to_xlsx
+                        convert_xlsb_to_xlsx(source_path, temp_xlsx)
                     eval_src = temp_xlsx
                 from core.converter.html_data import xlsx_to_csv_or_json
 
@@ -563,6 +580,21 @@ def convert_universal(
             if progress_callback:
                 progress_callback(40.0, f"Đang chuyển đổi {src_ext.upper()} sang bảng tính Excel chuẩn...")
             ok, res = tabular_to_xlsx(source_path, target_path)
+            return ok, res, time.time() - start_time
+
+        # Route 18: Email EML / MSG -> PDF / DOCX / MD / HTML
+        elif src_ext in (".eml", ".msg") and dest_ext in (".pdf", ".docx", ".md", ".markdown", ".html", ".htm"):
+            from core.converter.email_handler import convert_email_to_document
+
+            if progress_callback:
+                progress_callback(35.0, f"Đang phân tích Email {src_ext.upper()} và chuyển sang {dest_ext.upper()}...")
+            ok, res = convert_email_to_document(
+                source_path,
+                target_path,
+                target_ext=dest_ext,
+                theme=theme,
+                page_size=page_size,
+            )
             return ok, res, time.time() - start_time
 
         # Same format or unsupported

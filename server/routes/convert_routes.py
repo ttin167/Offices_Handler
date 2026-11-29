@@ -124,10 +124,14 @@ def handle_batch_convert(handler: Any) -> None:
     results: List[Dict[str, Any]] = []
     succeeded_paths: List[str] = []
 
+    import concurrent.futures
+    max_workers = min(4, max(1, int(os.environ.get("MAX_JOB_WORKERS", "2"))))
+
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
-        for src in resolved_files:
+        def _convert_one(idx_src: tuple[int, str]) -> tuple[Dict[str, Any], Optional[str]]:
+            idx, src = idx_src
             base_name = os.path.splitext(os.path.basename(src))[0]
-            target_path = os.path.join(tmp_dir, f"{base_name}_converted{dest_ext}")
+            target_path = os.path.join(tmp_dir, f"{base_name}_converted_{idx}{dest_ext}")
             try:
                 ok, res, elap = convert_universal(
                     source_path=src,
@@ -140,25 +144,43 @@ def handle_batch_convert(handler: Any) -> None:
                     deck_scope=body.get("deck_scope"),
                 )
                 if ok and os.path.isfile(res):
-                    succeeded_paths.append(res)
-                    results.append({
-                        "source": os.path.basename(src),
-                        "success": True,
-                        "output_file": os.path.basename(res),
-                        "elapsed": elap,
-                    })
-                else:
-                    results.append({
-                        "source": os.path.basename(src),
-                        "success": False,
-                        "error": str(res),
-                    })
+                    clean_res = os.path.join(tmp_dir, f"{base_name}_converted{dest_ext}")
+                    if os.path.abspath(res) != os.path.abspath(clean_res) and not os.path.exists(clean_res):
+                        try:
+                            os.replace(res, clean_res)
+                            res = clean_res
+                        except OSError:
+                            pass
+                    return (
+                        {
+                            "source": os.path.basename(src),
+                            "success": True,
+                            "output_file": os.path.basename(res),
+                            "elapsed": elap,
+                        },
+                        res,
+                    )
+                return (
+                    {"source": os.path.basename(src), "success": False, "error": str(res)},
+                    None,
+                )
             except Exception as exc:
-                results.append({
-                    "source": os.path.basename(src),
-                    "success": False,
-                    "error": str(exc),
-                })
+                return (
+                    {"source": os.path.basename(src), "success": False, "error": str(exc)},
+                    None,
+                )
+
+        if len(resolved_files) > 1 and max_workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for item_res, out_p in pool.map(_convert_one, enumerate(resolved_files, start=1)):
+                    results.append(item_res)
+                    if out_p:
+                        succeeded_paths.append(out_p)
+        else:
+            for item_res, out_p in map(_convert_one, enumerate(resolved_files, start=1)):
+                results.append(item_res)
+                if out_p:
+                    succeeded_paths.append(out_p)
 
         if not succeeded_paths:
             send_json(
@@ -309,20 +331,40 @@ def handle_pipeline_run_batch(handler: Any) -> None:
 
     results: List[Dict[str, Any]] = []
     produced_files: List[str] = []
+    import concurrent.futures
+    max_workers = min(4, max(1, int(os.environ.get("MAX_JOB_WORKERS", "2"))))
+
     with tempfile.TemporaryDirectory(prefix="ag_pipe_batch_") as tmp_dir:
-        for idx, src in enumerate(resolved_files, start=1):
+        def _run_one(idx_src: tuple[int, str]) -> tuple[Dict[str, Any], Optional[str]]:
+            idx, src = idx_src
             try:
                 sub_dir = os.path.join(tmp_dir, f"item_{idx}")
                 os.makedirs(sub_dir, exist_ok=True)
                 res = run_pipeline(src, spec, work_dir=sub_dir)
                 out_f = res.get("output_file", "")
                 if out_f and os.path.isfile(out_f):
-                    produced_files.append(out_f)
-                    results.append({"source": os.path.basename(src), "success": True, "output_file": os.path.basename(out_f)})
-                else:
-                    results.append({"source": os.path.basename(src), "success": False, "error": "Không tạo được tệp đầu ra"})
+                    return (
+                        {"source": os.path.basename(src), "success": True, "output_file": os.path.basename(out_f)},
+                        out_f,
+                    )
+                return (
+                    {"source": os.path.basename(src), "success": False, "error": "Không tạo được tệp đầu ra"},
+                    None,
+                )
             except Exception as exc:
-                results.append({"source": os.path.basename(src), "success": False, "error": str(exc)})
+                return ({"source": os.path.basename(src), "success": False, "error": str(exc)}, None)
+
+        if len(resolved_files) > 1 and max_workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for item_res, out_f in pool.map(_run_one, enumerate(resolved_files, start=1)):
+                    results.append(item_res)
+                    if out_f:
+                        produced_files.append(out_f)
+        else:
+            for item_res, out_f in map(_run_one, enumerate(resolved_files, start=1)):
+                results.append(item_res)
+                if out_f:
+                    produced_files.append(out_f)
 
         if not produced_files:
             send_json(handler, {"success": False, "error": "Không có tệp nào hoàn thành Pipeline.", "results": results}, status=500)
@@ -419,3 +461,62 @@ def handle_image_enhance(handler: Any) -> None:
     res["preview_url"] = f"/api/preview/{urllib.parse.quote(out_name)}"
     _record_safe("image_enhance", os.path.basename(src), out_name, out_path)
     send_json(handler, res)
+
+
+@router.post("/api/email/inspect")
+def handle_email_inspect(handler: Any) -> None:
+    """Parse `.eml` / `.msg` metadata, body summary, and attachment descriptors."""
+    from core.converter.email_handler import parse_email_file
+
+    body = read_json_body(handler)
+    raw_src, src = resolve_body_file(
+        body, ("file_path", "filepath", "input_path", "source_path", "filename")
+    )
+    if not src:
+        send_error(handler, f"Không tìm thấy tệp Email: {raw_src}", status=400)
+        return
+    try:
+        info = parse_email_file(src)
+        send_json(handler, {"success": True, **info})
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
+    except Exception as exc:
+        send_error(handler, f"Lỗi đọc tệp Email: {exc}", status=500)
+
+
+@router.post("/api/email/extract-attachments")
+def handle_email_extract_attachments(handler: Any) -> None:
+    """Extract all safe attachments from an `.eml` / `.msg` email into a .ZIP bundle."""
+    from .base import build_output_filepath
+    from core.converter.email_handler import extract_email_attachments, parse_email_file
+
+    body = read_json_body(handler)
+    raw_src, src = resolve_body_file(
+        body, ("file_path", "filepath", "input_path", "source_path", "filename")
+    )
+    if not src:
+        send_error(handler, f"Không tìm thấy tệp Email: {raw_src}", status=400)
+        return
+    try:
+        meta = parse_email_file(src)
+        if not meta.get("attachment_count"):
+            send_error(handler, "Email này không chứa tệp đính kèm nào.", status=400)
+            return
+
+        zip_name, zip_path = build_output_filepath(src, "attachments", ext=".zip")
+        res = extract_email_attachments(src, output_zip_path=zip_path)
+        _record_safe("email_attachments", os.path.basename(src), zip_name, zip_path)
+        send_json(
+            handler,
+            {
+                "success": True,
+                "filename": zip_name,
+                "output_path": zip_path,
+                "download_url": download_url_for(zip_name),
+                **res,
+            },
+        )
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
+    except Exception as exc:
+        send_error(handler, f"Lỗi tách tệp đính kèm Email: {exc}", status=500)

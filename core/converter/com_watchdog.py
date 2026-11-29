@@ -77,6 +77,111 @@ class ComProcessWatchdog:
         return any(flag in low for flag in cls.AUTOMATION_FLAGS)
 
     @classmethod
+    def _query_process_cmdline_win32(cls, pid: int) -> Optional[str]:
+        """Read another process's command line via ntdll NtQueryInformationProcess (zero subprocess)."""
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            ProcessCommandLineInformation = 60
+
+            class UNICODE_STRING(ctypes.Structure):
+                _fields_ = [
+                    ("Length", wt.USHORT),
+                    ("MaximumLength", wt.USHORT),
+                    ("Buffer", ctypes.c_wchar_p),
+                ]
+
+            kernel32 = ctypes.windll.kernel32
+            ntdll = ctypes.windll.ntdll
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return None
+            try:
+                ret_len = wt.ULONG(0)
+                buf_size = 4096
+                buf = (ctypes.c_ubyte * buf_size)()
+                status = ntdll.NtQueryInformationProcess(
+                    handle,
+                    ProcessCommandLineInformation,
+                    ctypes.byref(buf),
+                    buf_size,
+                    ctypes.byref(ret_len),
+                )
+                if status != 0 and ret_len.value > buf_size and ret_len.value <= 65536:
+                    buf_size = int(ret_len.value)
+                    buf = (ctypes.c_ubyte * buf_size)()
+                    status = ntdll.NtQueryInformationProcess(
+                        handle,
+                        ProcessCommandLineInformation,
+                        ctypes.byref(buf),
+                        buf_size,
+                        ctypes.byref(ret_len),
+                    )
+                if status != 0:
+                    return None
+                u_str = UNICODE_STRING.from_buffer(buf)
+                if not u_str.Length or not u_str.Buffer:
+                    return ""
+                return ctypes.wstring_at(u_str.Buffer, u_str.Length // 2)
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return None
+
+    @classmethod
+    def _snapshot_pids_toolhelp32(
+        cls, targets: Set[str]
+    ) -> Optional[List[Tuple[int, str]]]:
+        """Enumerate matching process PIDs and exe names in <2ms via Win32 Toolhelp32."""
+        if sys.platform != "win32":
+            return []
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            TH32CS_SNAPPROCESS = 0x00000002
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+            class PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wt.DWORD),
+                    ("cntUsage", wt.DWORD),
+                    ("th32ProcessID", wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", wt.DWORD),
+                    ("cntThreads", wt.DWORD),
+                    ("th32ParentProcessID", wt.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wt.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260),
+                ]
+
+            kernel32 = ctypes.windll.kernel32
+            snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            if snap == INVALID_HANDLE_VALUE or not snap:
+                return None
+            try:
+                entry = PROCESSENTRY32W()
+                entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+                found: List[Tuple[int, str]] = []
+                if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+                    while True:
+                        exe_name = str(entry.szExeFile or "")
+                        if exe_name.lower() in targets and int(entry.th32ProcessID) > 0:
+                            found.append((int(entry.th32ProcessID), exe_name))
+                        if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                            break
+                return found
+            finally:
+                kernel32.CloseHandle(snap)
+        except Exception:
+            return None
+
+    @classmethod
     def _list_office_processes(
         cls, process_names: Optional[List[str]] = None
     ) -> List[Tuple[int, str, str]]:
@@ -84,6 +189,50 @@ class ComProcessWatchdog:
         if sys.platform != "win32":
             return []
         targets = {p.lower() for p in (process_names or cls.PROCESS_MAP.values())}
+
+        # Fast path: Win32 Toolhelp32 snapshot (<2ms, zero subprocess overhead)
+        matched = cls._snapshot_pids_toolhelp32(targets)
+        if matched is not None:
+            if not matched:
+                return []
+            parsed: List[Tuple[int, str, str]] = []
+            missing_cmdline_pids: Set[int] = set()
+            for pid, name in matched:
+                cmd = cls._query_process_cmdline_win32(pid)
+                if cmd is None:
+                    missing_cmdline_pids.add(pid)
+                else:
+                    parsed.append((pid, name, cmd))
+            if not missing_cmdline_pids:
+                return parsed
+            # Fallback to CIM only for any PID whose cmdline could not be read directly
+            ps_filter = " -or ".join(f"$_.ProcessId -eq {p}" for p in sorted(missing_cmdline_pids))
+            ps_cmd = (
+                f"Get-CimInstance Win32_Process | Where-Object {{ {ps_filter} }} | "
+                "Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"
+            )
+            try:
+                res = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    errors="replace",
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    raw = json.loads(res.stdout)
+                    items = raw if isinstance(raw, list) else [raw]
+                    for item in items:
+                        p_id = int(item.get("ProcessId") or 0)
+                        if p_id > 0:
+                            parsed.append((p_id, str(item.get("Name") or ""), str(item.get("CommandLine") or "")))
+            except Exception:
+                for pid, name in matched:
+                    if pid in missing_cmdline_pids:
+                        parsed.append((pid, name, ""))
+            return parsed
+
+        # Full PowerShell CIM fallback if Toolhelp32 is unavailable
         ps_cmd = (
             "Get-CimInstance Win32_Process | "
             "Where-Object { $_.Name -match '^(WINWORD|EXCEL|POWERPNT)\\.EXE$' } | "
@@ -101,7 +250,7 @@ class ComProcessWatchdog:
                 return []
             raw = json.loads(res.stdout)
             items = raw if isinstance(raw, list) else [raw]
-            parsed: List[Tuple[int, str, str]] = []
+            parsed_fb: List[Tuple[int, str, str]] = []
             for item in items:
                 name = str(item.get("Name") or "")
                 if name.lower() not in targets:
@@ -109,8 +258,8 @@ class ComProcessWatchdog:
                 pid = int(item.get("ProcessId") or 0)
                 cmdline = str(item.get("CommandLine") or "")
                 if pid > 0:
-                    parsed.append((pid, name, cmdline))
-            return parsed
+                    parsed_fb.append((pid, name, cmdline))
+            return parsed_fb
         except Exception:
             return []
 

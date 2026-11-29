@@ -321,3 +321,118 @@ def test_docx_polish_route_forwards_preset_and_normalize_runs(tmp_path) -> None:
                     pass
 
 
+def test_async_jobs_get_status_and_sse_stream_routing() -> None:
+    """Regression guard: /api/jobs/<id>, /api/jobs/<id>/status, and /api/jobs/<id>/stream must parse parts[2], not parts[1] ('jobs')."""
+    import io
+    from server.app import OfficeApiHandler, global_job_manager
+
+    class _JobMockHandler(OfficeApiHandler):
+        def __init__(self, path: str, method: str = "GET") -> None:
+            self.rfile = io.BytesIO(b"")
+            self.wfile = io.BytesIO()
+            self.path = path
+            self.command = method
+            self.requestline = f"{method} {path} HTTP/1.1"
+            self.headers = {}
+            self.client_address = ("127.0.0.1", 55001)
+            self._headers_buffer = []
+            self.status_code = 0
+
+        def send_response(self, code, message=None):
+            self.status_code = code
+
+        def send_header(self, keyword, value):
+            self._headers_buffer.append((keyword, value))
+
+        def end_headers(self):
+            pass
+
+    import time
+    job_id = global_job_manager.submit_job(
+        action="unit_test_job",
+        payload={"ok": True},
+        runner_fn=lambda payload, cb: {"ok": True},
+    )
+    for _ in range(50):
+        cur = global_job_manager.get_job(job_id)
+        if cur and cur["status"] in ("completed", "failed"):
+            break
+        time.sleep(0.05)
+
+    # 1. GET /api/jobs/<job_id>
+    h_get = _JobMockHandler(f"/api/jobs/{job_id}")
+    h_get.do_GET()
+    assert h_get.status_code == 200
+    body_get = json.loads(h_get.wfile.getvalue().decode("utf-8"))
+    assert body_get["job_id"] == job_id
+    assert body_get["status"] == "completed"
+    assert body_get["result"] == {"ok": True}
+
+    # 2. GET /api/jobs/<job_id>/status
+    h_status = _JobMockHandler(f"/api/jobs/{job_id}/status")
+    h_status.do_GET()
+    assert h_status.status_code == 200
+    assert json.loads(h_status.wfile.getvalue().decode("utf-8"))["job_id"] == job_id
+
+    # 3. GET /api/jobs/<job_id>/stream (SSE)
+    h_stream = _JobMockHandler(f"/api/jobs/{job_id}/stream")
+    h_stream.do_GET()
+    assert h_stream.status_code == 200
+    sse_raw = h_stream.wfile.getvalue().decode("utf-8")
+    assert sse_raw.startswith("data: ")
+    sse_payload = json.loads(sse_raw[len("data: "):].strip())
+    assert sse_payload["job_id"] == job_id
+    assert sse_payload["status"] == "completed"
+
+    # 4. Missing job ID must report missing_id_xyz, NOT 'Job not found: jobs'
+    h_missing = _JobMockHandler("/api/jobs/missing_id_xyz")
+    h_missing.do_GET()
+    assert h_missing.status_code == 404
+    err_body = json.loads(h_missing.wfile.getvalue().decode("utf-8"))
+    assert err_body["error"] == "Job not found: missing_id_xyz"
+
+
+def test_print_job_route_returns_409_when_printer_unavailable() -> None:
+    import os
+    import uuid
+    from unittest.mock import patch
+    from core.printing.printer_manager import PrinterUnavailableError
+    from server.routes.base import Router, get_output_dir
+
+    r = Router.get_instance()
+    pdf_name = f"_test_offline_print_{uuid.uuid4().hex[:8]}.pdf"
+    pdf_path = os.path.join(get_output_dir(), pdf_name)
+    try:
+        with open(pdf_path, "wb") as f:
+            f.write(b"%PDF-1.4\n%%EOF\n")
+
+        req = MagicMock()
+        req._read_body_json = MagicMock(
+            return_value={"filename": pdf_name, "printer_name": "HP Offline"}
+        )
+        req._send_json = MagicMock()
+
+        with patch(
+            "core.printing.printer_manager.PrinterManager.print_file",
+            side_effect=PrinterUnavailableError(
+                "Không thể in tới 'HP Offline' (OFFLINE)",
+                status="OFFLINE",
+                printer="HP Offline",
+                port="192.168.1.8",
+                hardware_warning="Máy in đang ngoại tuyến",
+            ),
+        ):
+            assert r.dispatch(req, "POST", "/api/print/job") is True
+
+        args, kwargs = req._send_json.call_args
+        assert kwargs.get("status") == 409
+        payload = args[0]
+        assert payload["success"] is False
+        assert payload["printer_status"] == "OFFLINE"
+        assert payload["port"] == "192.168.1.8"
+    finally:
+        if os.path.isfile(pdf_path):
+            os.remove(pdf_path)
+
+
+

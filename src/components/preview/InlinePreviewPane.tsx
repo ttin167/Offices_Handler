@@ -101,6 +101,38 @@ export function InlinePreviewPane({
   const effectiveTarget = canCompare && viewMode === 'source' ? compareSourceTarget! : target;
   const ext = effectiveTarget?.ext.toLowerCase().replace('.', '') || '';
 
+  const handleXlsxPageRequest = async (sheetName: string, rowOffset: number, rowLimit: number) => {
+    if (!effectiveTarget) return;
+    const payload = effectiveTarget.filePath
+      ? {
+          filepath: effectiveTarget.filePath,
+          sheet_name: sheetName,
+          row_offset: rowOffset,
+          row_limit: rowLimit,
+          max_cols: 60,
+        }
+      : {
+          filename: effectiveTarget.filename,
+          sheet_name: sheetName,
+          row_offset: rowOffset,
+          row_limit: rowLimit,
+          max_cols: 60,
+        };
+    const res = await apiPost<{ snapshot?: XlsxSnapshot } & XlsxSnapshot>('/api/xlsx/read', payload);
+    const pagedSnap = res.snapshot || res;
+    const fetchedSheet = pagedSnap.sheets?.[0];
+    if (!fetchedSheet) return;
+    setXlsxData((prev) => {
+      if (!prev || !Array.isArray(prev.sheets)) return pagedSnap;
+      const updatedSheets = prev.sheets.map((s) =>
+        (s.sheet_name || s.name) === (fetchedSheet.sheet_name || fetchedSheet.name)
+          ? fetchedSheet
+          : s,
+      );
+      return { ...prev, sheets: updatedSheets };
+    });
+  };
+
   useEffect(() => {
     let cancelled = false;
     setErrorMsg(null);
@@ -127,12 +159,12 @@ export function InlinePreviewPane({
         } finally {
           if (!cancelled) setLoading(false);
         }
-      } else if (ext === 'xlsx' || ext === 'xls' || ext === 'xlsm') {
+      } else if (ext === 'xlsx' || ext === 'xls' || ext === 'xlsm' || ext === 'xlsb') {
         setLoading(true);
         try {
           const payload = effectiveTarget.filePath
-            ? { filepath: effectiveTarget.filePath }
-            : { filename: effectiveTarget.filename };
+            ? { filepath: effectiveTarget.filePath, row_offset: 0, row_limit: 200, max_cols: 60 }
+            : { filename: effectiveTarget.filename, row_offset: 0, row_limit: 200, max_cols: 60 };
           const res = await apiPost<{ snapshot?: XlsxSnapshot } & XlsxSnapshot>('/api/xlsx/read', payload);
           if (!cancelled) setXlsxData(res.snapshot || res);
         } catch (err) {
@@ -301,7 +333,7 @@ export function InlinePreviewPane({
 
       <div className="flex-1 overflow-auto bg-slate-100/70 dark:bg-slate-950">
         {loading ? (
-          <ShimmerSkeleton isGrid={['xlsx', 'xls', 'xlsm'].includes(ext)} />
+          <ShimmerSkeleton isGrid={['xlsx', 'xls', 'xlsm', 'xlsb'].includes(ext)} />
         ) : errorMsg ? (
           <div className="flex h-full flex-col items-center justify-center p-6 text-center">
             <p className="text-xs font-medium text-red-600 dark:text-red-400">{errorMsg}</p>
@@ -326,8 +358,8 @@ export function InlinePreviewPane({
           <div style={{ zoom } as CSSProperties}>
             <DocxAstViewer snapshot={docxData} />
           </div>
-        ) : ['xlsx', 'xls', 'xlsm'].includes(ext) && xlsxData ? (
-          <XlsxGridViewer snapshot={xlsxData} />
+        ) : ['xlsx', 'xls', 'xlsm', 'xlsb'].includes(ext) && xlsxData ? (
+          <XlsxGridViewer snapshot={xlsxData} onRequestPage={handleXlsxPageRequest} />
         ) : isImage ? (
           <div className="flex min-h-full items-center justify-center p-4">
             <img

@@ -32,6 +32,58 @@ def handle_health(handler: Any) -> None:
     })
 
 
+@router.get("/api/info")
+def handle_info(handler: Any) -> None:
+    """Return studio capabilities, supported formats, themes, and active sandbox dirs."""
+    from server.app import APP_VERSION, OUTPUT_DIR, THEMES, UPLOAD_DIR
+
+    send_json(handler, {
+        "name": "Antigravity Office Studio",
+        "version": APP_VERSION,
+        "capabilities": [
+            "docx-patch",
+            "xlsx-mutate",
+            "xlsx-validate",
+            "xlsx-read",
+            "pptx-create",
+            "pptx-build",
+            "pptx-preview",
+            "in-place-preservation",
+            "diagram-render",
+            "universal-convert",
+            "env-doctor",
+            "sse-job-queue",
+            "process-pool-jobs",
+            "mcp-v2-http",
+            "pdf-tools",
+            "pdf-redact",
+            "pdf-protect",
+            "pdf-giap-lai",
+            "pdf-normalize-a4",
+            "pdf-table-extract",
+            "pdf-organizer",
+        ],
+        "themes": list(THEMES.keys()),
+        "formats": [".docx", ".pptx", ".pdf", ".md", ".xlsx"],
+        "invariants": [
+            "PPTX_INV_01_TO_14",
+            "ERR_DOCX_001_TO_008",
+            "ERR_XLSX_001_TO_015",
+            "E1_TO_E14",
+        ],
+        "upload_dir": UPLOAD_DIR,
+        "output_dir": OUTPUT_DIR,
+    })
+
+
+@router.get("/api/doctor")
+def handle_doctor(handler: Any) -> None:
+    """Run Zero-Setup Environment Doctor diagnostics."""
+    from core.env_doctor import run_doctor
+
+    send_json(handler, run_doctor())
+
+
 @router.get("/api/session/storage-stats")
 def handle_session_storage_stats(handler: Any) -> None:
     """Returns temporary file counts and disk usage in .web_uploads and .web_outputs."""

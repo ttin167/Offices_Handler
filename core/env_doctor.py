@@ -361,6 +361,10 @@ class EnvironmentDoctor:
             ("xlrd", "xlrd"),
             ("xlwt", "xlwt"),
             ("xlwings", "xlwings"),
+            ("msoffcrypto", "msoffcrypto-tool"),
+            ("pyxlsb", "pyxlsb"),
+            ("extract_msg", "extract-msg"),
+            ("pkcs11", "python-pkcs11"),
         ]
         if sys.platform == "win32":
             optional_deps.append(("win32com", "pywin32"))

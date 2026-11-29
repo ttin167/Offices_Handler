@@ -9,10 +9,11 @@ Components:
 from __future__ import annotations
 
 from .print_optimizer import PrintOptimizer, optimize_pdf_for_printing
-from .printer_manager import PrinterManager
+from .printer_manager import PrinterManager, PrinterUnavailableError
 
 __all__ = [
     "PrinterManager",
+    "PrinterUnavailableError",
     "PrintOptimizer",
     "optimize_pdf_for_printing",
 ]

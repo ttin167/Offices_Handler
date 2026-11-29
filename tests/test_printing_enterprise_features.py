@@ -249,3 +249,82 @@ def test_printer_manager_spool_via_gdi_local_devmode_and_grayscale(monkeypatch):
         assert ("DeleteDC",) in dc_calls
 
 
+def test_list_printers_decodes_level2_status_and_includes_virtual_spooler(monkeypatch):
+    import sys
+    if sys.platform != "win32":
+        pytest.skip("Windows-only EnumPrinters test")
+
+    import core.printing.printer_manager as pm_mod
+
+    offline_flag = getattr(pm_mod.win32print, "PRINTER_STATUS_OFFLINE", 0x00000080)
+    monkeypatch.setattr(PrinterManager, "get_default_printer", classmethod(lambda cls: "HP LaserJet"))
+    monkeypatch.setattr(
+        pm_mod.win32print,
+        "EnumPrinters",
+        lambda flags, name=None, level=1: [
+            {
+                "pPrinterName": "HP LaserJet",
+                "pPortName": "192.168.1.8",
+                "pDriverName": "HP PCLm-S",
+                "pComment": "",
+                "Status": offline_flag,
+                "cJobs": 2,
+            }
+        ],
+    )
+
+    printers = PrinterManager.list_printers()
+    hp = next(p for p in printers if p["name"] == "HP LaserJet")
+    assert hp["status"] == "OFFLINE"
+    assert hp["port"] == "192.168.1.8"
+    assert hp["c_jobs"] == 2
+    assert "192.168.1.8" in (hp.get("hardware_warning") or "")
+    assert any(p["name"] == "Virtual Spooler (PDF Buffer)" for p in printers)
+
+
+def test_print_file_blocks_offline_printer_and_supports_images(monkeypatch):
+    from PIL import Image
+    from core.printing.printer_manager import PrinterUnavailableError
+
+    orig_get_status = PrinterManager.get_printer_status
+
+    def fake_get_status(cls, name=None):
+        if name == "HP Offline":
+            return {
+                "printer": "HP Offline",
+                "status": "OFFLINE",
+                "message": "Máy in đang ngoại tuyến (Printer Offline)",
+                "is_virtual": False,
+                "port": "192.168.1.8",
+                "c_jobs": 0,
+                "jobs": [],
+                "hardware_warning": "Máy in chưa kết nối hoặc chưa bật nguồn (cổng hiện tại: 192.168.1.8).",
+                "supports_duplex": True,
+            }
+        return orig_get_status(name)
+
+    monkeypatch.setattr(PrinterManager, "get_printer_status", classmethod(fake_get_status))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        img_path = os.path.join(tmp, "scan.png")
+        Image.new("RGB", (200, 100), color=(240, 240, 240)).save(img_path)
+
+        with pytest.raises(PrinterUnavailableError) as exc_info:
+            PrinterManager.print_file(img_path, printer_name="HP Offline")
+        assert exc_info.value.status == "OFFLINE"
+        assert exc_info.value.port == "192.168.1.8"
+
+        # Image printing to Virtual Spooler converts PNG -> PDF cleanly
+        job_res = PrinterManager.print_file(
+            img_path,
+            printer_name="Virtual Spooler (PDF Buffer)",
+        )
+        assert job_res["success"] is True
+        assert job_res["mode"] == "VIRTUAL_SPOOL"
+        assert os.path.isfile(job_res["spooled_file"])
+        doc = fitz.open(job_res["spooled_file"])
+        assert len(doc) == 1
+        doc.close()
+
+
+

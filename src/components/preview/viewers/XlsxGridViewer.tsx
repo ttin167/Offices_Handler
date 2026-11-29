@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, FunctionSquare, Table2 } from 'lucide-react';
-import type { XlsxCellData, XlsxSnapshot } from '../../../types/api';
+import type { XlsxCellData, XlsxSheetSnapshot, XlsxSnapshot } from '../../../types/api';
 import {
   colNumberToLetters,
   normalizeHexColor,
@@ -42,15 +42,27 @@ function parseMergedRanges(mergedList?: string[]): {
   return { anchors, skipped };
 }
 
-export function XlsxGridViewer({ snapshot }: { snapshot: XlsxSnapshot }) {
+export function XlsxGridViewer({
+  snapshot,
+  onRequestPage,
+}: {
+  snapshot: XlsxSnapshot;
+  onRequestPage?: (sheetName: string, rowOffset: number, rowLimit: number) => Promise<void>;
+}) {
   const sheets = Array.isArray(snapshot.sheets) ? snapshot.sheets : [];
   const [sheetIdx, setSheetIdx] = useState(0);
   const [rowPage, setRowPage] = useState(0);
+  const [pageLoading, setPageLoading] = useState(false);
   const [selectedCell, setSelectedCell] = useState<{ addr: string; formula: string; val: string }>({
     addr: 'A1',
     formula: '',
     val: '',
   });
+
+  useEffect(() => {
+    setSheetIdx(0);
+    setRowPage(0);
+  }, [sheets.length]);
 
   if (!sheets.length) {
     return (
@@ -60,7 +72,7 @@ export function XlsxGridViewer({ snapshot }: { snapshot: XlsxSnapshot }) {
     );
   }
 
-  const active = sheets[sheetIdx] || sheets[0];
+  const active: XlsxSheetSnapshot = sheets[sheetIdx] || sheets[0];
   const rowMap = new Map<number, Map<number, XlsxCellData>>();
   let detectedMaxCol = active.stats?.max_column || 0;
 
@@ -87,10 +99,46 @@ export function XlsxGridViewer({ snapshot }: { snapshot: XlsxSnapshot }) {
   }
 
   const PAGE_SIZE = 100;
+  const serverPag = active.pagination;
+  const isServerPaged = Boolean(
+    onRequestPage &&
+      serverPag &&
+      serverPag.row_limit != null &&
+      serverPag.total_rows > (serverPag.returned_rows || 0),
+  );
+
   const allRowNumbers = Array.from(rowMap.keys()).sort((a, b) => a - b);
-  const totalPages = Math.max(1, Math.ceil(allRowNumbers.length / PAGE_SIZE));
+  const totalServerRows = serverPag?.total_rows || allRowNumbers.length;
+  const totalPages = isServerPaged
+    ? Math.max(1, Math.ceil(totalServerRows / PAGE_SIZE))
+    : Math.max(1, Math.ceil(allRowNumbers.length / PAGE_SIZE));
   const safePage = Math.min(rowPage, totalPages - 1);
-  const rowNumbers = allRowNumbers.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
+  const rowNumbers = isServerPaged
+    ? allRowNumbers.filter(
+        (rn) => rn > safePage * PAGE_SIZE && rn <= (safePage + 1) * PAGE_SIZE,
+      )
+    : allRowNumbers.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
+  const goToPage = async (nextPage: number) => {
+    const clamped = Math.max(0, Math.min(totalPages - 1, nextPage));
+    setRowPage(clamped);
+    if (!isServerPaged || !onRequestPage || !serverPag) return;
+
+    const neededStart = clamped * PAGE_SIZE; // 0-based
+    const loadedStart = serverPag.row_offset || 0;
+    const loadedEnd = loadedStart + (serverPag.returned_rows || 0);
+    if (neededStart < loadedStart || neededStart >= loadedEnd) {
+      const sName = active.sheet_name || active.name || '';
+      setPageLoading(true);
+      try {
+        await onRequestPage(sName, neededStart, Math.max(PAGE_SIZE * 2, 200));
+      } finally {
+        setPageLoading(false);
+      }
+    }
+  };
+
   const maxCol = Math.min(Math.max(detectedMaxCol, 6), 52);
   const { anchors: mergeAnchors, skipped: mergeSkipped } = parseMergedRanges(active.merged_cells);
 
@@ -121,20 +169,22 @@ export function XlsxGridViewer({ snapshot }: { snapshot: XlsxSnapshot }) {
           <div className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300">
             <button
               type="button"
-              disabled={safePage === 0}
-              onClick={() => setRowPage((p) => Math.max(0, p - 1))}
+              disabled={safePage === 0 || pageLoading}
+              onClick={() => void goToPage(safePage - 1)}
               className="rounded border border-slate-200 bg-white p-1 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800"
               aria-label="Trang trước"
             >
               <ChevronLeft className="h-3 w-3" />
             </button>
             <span className="font-mono">
-              Trang {safePage + 1}/{totalPages} ({allRowNumbers.length} dòng)
+              {pageLoading
+                ? 'Đang nạp...'
+                : `Trang ${safePage + 1}/${totalPages} (${totalServerRows} dòng)`}
             </span>
             <button
               type="button"
-              disabled={safePage >= totalPages - 1}
-              onClick={() => setRowPage((p) => Math.min(totalPages - 1, p + 1))}
+              disabled={safePage >= totalPages - 1 || pageLoading}
+              onClick={() => void goToPage(safePage + 1)}
               className="rounded border border-slate-200 bg-white p-1 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800"
               aria-label="Trang sau"
             >
@@ -229,6 +279,10 @@ export function XlsxGridViewer({ snapshot }: { snapshot: XlsxSnapshot }) {
             onClick={() => {
               setSheetIdx(idx);
               setRowPage(0);
+              const sName = s.sheet_name || s.name || '';
+              if (onRequestPage && sName && (!s.cells || s.cells.length === 0) && !s.rows?.length) {
+                void onRequestPage(sName, 0, 200);
+              }
             }}
             className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
               idx === sheetIdx

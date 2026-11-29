@@ -1088,12 +1088,23 @@ class UniversalDocStudioApp:
         )
         if not confirmed:
             return
-        res = PrinterManager.print_file(src, printer_name=printer)
+        try:
+            res = PrinterManager.print_file(src, printer_name=printer)
+        except Exception as exc:
+            self.log(f"[PRINT ERROR] {exc}")
+            messagebox.showerror("Không thể in tài liệu", str(exc))
+            return
+
         self.log(f"[PRINT] {res.get('mode')} -> {res.get('printer')} ({res.get('status')})")
-        messagebox.showinfo(
-            "Hoàn tất gửi lệnh in",
-            f"Trạng thái: {res.get('status')} ({res.get('mode')})\nMáy in: {res.get('printer')}",
+        detail = (
+            f"Trạng thái: {res.get('status')} ({res.get('mode')})\n"
+            f"Máy in: {res.get('printer')}"
         )
+        if res.get("hardware_warning"):
+            detail += f"\n\nCảnh báo: {res.get('hardware_warning')}"
+            messagebox.showwarning("Hoàn tất gửi lệnh in (Có cảnh báo)", detail)
+            return
+        messagebox.showinfo("Hoàn tất gửi lệnh in", detail)
 
 
 def launch_gui(initial_file: Optional[str] = None) -> None:

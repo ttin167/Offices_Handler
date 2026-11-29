@@ -85,6 +85,7 @@ def cmd_xlsx_pivot_chart(args: argparse.Namespace) -> int:
             output_path=args.output,
             source_sheet=args.sheet,
             summary_sheet_name=args.summary_sheet,
+            pivot_mode=getattr(args, "pivot_mode", "formula"),
         )
         return _print_result(res, args.json)
     except Exception as exc:
@@ -360,12 +361,13 @@ def register_office_power_subcommands(sub: argparse._SubParsersAction) -> None:
     p_tr.add_argument("--json", action="store_true")
     p_tr.set_defaults(func=cmd_xlsx_transform_cols)
 
-    p_piv = sub.add_parser("xlsx-pivot-chart", help="Create live formula Pivot_Summary sheet + embedded native chart")
+    p_piv = sub.add_parser("xlsx-pivot-chart", help="Create live formula Pivot_Summary sheet + embedded native chart or Native PivotTable")
     p_piv.add_argument("file")
     p_piv.add_argument("--group-by", required=True)
     p_piv.add_argument("--values", default=None)
-    p_piv.add_argument("--agg", default="SUM", choices=["SUM", "COUNT", "AVERAGE"])
+    p_piv.add_argument("--agg", default="SUM", choices=["SUM", "COUNT", "AVERAGE", "MAX", "MIN"])
     p_piv.add_argument("--chart", default="bar", choices=["bar", "line", "pie"])
+    p_piv.add_argument("--pivot-mode", default="formula", choices=["formula", "native"])
     p_piv.add_argument("--sheet", default=None)
     p_piv.add_argument("--summary-sheet", default="Pivot_Summary")
     p_piv.add_argument("-o", "--output", default=None)
@@ -812,4 +814,62 @@ def register_office_power_subcommands(sub: argparse._SubParsersAction) -> None:
     p_tpl.add_argument("--search", default=None)
     p_tpl.add_argument("--json", action="store_true")
     p_tpl.set_defaults(func=_cmd_templates)
+
+    def _cmd_xlsx_unlock(args: argparse.Namespace) -> int:
+        from core.xlsx.advanced_formats import lock_xlsx_with_password, unlock_encrypted_xlsx
+        try:
+            if args.lock:
+                res = lock_xlsx_with_password(args.file, password=args.password, output_path=args.output)
+            else:
+                res = unlock_encrypted_xlsx(args.file, password=args.password, output_path=args.output)
+            return _print_result(res, args.json)
+        except Exception as exc:
+            print(f"[ERROR] xlsx-unlock failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_ul = sub.add_parser("xlsx-unlock", help="Decrypt or password-protect an Excel workbook (.xlsx/.xlsm/.xls/.xlsb)")
+    p_ul.add_argument("file")
+    p_ul.add_argument("--password", required=True)
+    p_ul.add_argument("--lock", action="store_true", help="Encrypt open password instead of decrypting")
+    p_ul.add_argument("-o", "--output", default=None)
+    p_ul.add_argument("--json", action="store_true")
+    p_ul.set_defaults(func=_cmd_xlsx_unlock)
+
+    def _cmd_email_tools(args: argparse.Namespace) -> int:
+        from core.converter.email_handler import (
+            convert_email_to_document,
+            extract_email_attachments,
+            parse_email_file,
+        )
+        try:
+            if args.action == "inspect":
+                return _print_result(parse_email_file(args.file), args.json)
+            if args.action == "extract-attachments":
+                return _print_result(extract_email_attachments(args.file, output_zip_path=args.output), args.json)
+            out_p = args.output or (args.file.rsplit(".", 1)[0] + f".{args.to}")
+            ok, out_res = convert_email_to_document(args.file, out_p, target_ext=f".{args.to}")
+            if not ok:
+                raise RuntimeError(out_res)
+            return _print_result({"ok": True, "output_path": out_res}, args.json)
+        except Exception as exc:
+            print(f"[ERROR] email-tools failed: {exc}", file=sys.stderr)
+            return 2
+
+    p_em = sub.add_parser("email-tools", help="Inspect .eml/.msg emails, convert to PDF/DOCX/MD/HTML, or extract ZIP attachments")
+    p_em.add_argument("action", choices=["inspect", "convert", "extract-attachments"])
+    p_em.add_argument("file")
+    p_em.add_argument("--to", default="pdf", choices=["pdf", "docx", "md", "html"])
+    p_em.add_argument("-o", "--output", default=None)
+    p_em.add_argument("--json", action="store_true")
+    p_em.set_defaults(func=_cmd_email_tools)
+
+    def _cmd_pdf_certs(args: argparse.Namespace) -> int:
+        from core.security.win_cert_signer import list_windows_personal_certs
+        certs = list_windows_personal_certs(require_private_key=not args.all_certs)
+        return _print_result({"ok": True, "count": len(certs), "certs": certs}, args.json)
+
+    p_cert = sub.add_parser("pdf-certs", help="List personal certificates / USB Tokens in Windows MY Store")
+    p_cert.add_argument("--all-certs", action="store_true", help="Include certs without local private keys")
+    p_cert.add_argument("--json", action="store_true")
+    p_cert.set_defaults(func=_cmd_pdf_certs)
 

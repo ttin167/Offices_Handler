@@ -282,7 +282,7 @@ class UniversalPdfRenderer:
             return self.convert_docx_to_pdf(source_path, output_pdf_path)
         elif ext == ".pptx":
             return self.convert_pptx_to_pdf(source_path, output_pdf_path)
-        elif ext in [".xlsx", ".xls"]:
+        elif ext in [".xlsx", ".xls", ".xlsm", ".xlsb"]:
             return self.convert_xlsx_to_pdf(source_path, output_pdf_path)
         elif ext == ".pdf":
             if output_pdf_path and output_pdf_path != source_path:

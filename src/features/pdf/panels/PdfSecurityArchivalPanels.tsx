@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
 import {
   Badge,
   Button,
@@ -7,8 +8,19 @@ import {
   type SelectedFileInfo,
 } from '../../../components/ui';
 import { useToast } from '../../../context/ToastContext';
-import { apiPost } from '../../../services/api';
+import { apiGet, apiPost } from '../../../services/api';
 import type { PdfToolKey } from './types';
+
+interface WindowsCertItem {
+  thumbprint: string;
+  subject: string;
+  issuer: string;
+  serial?: string;
+  not_after?: string;
+  is_expired?: boolean;
+  provider_name?: string;
+  is_hardware_token?: boolean;
+}
 
 export function PdfSecurityArchivalPanels({
   activeTool,
@@ -53,8 +65,38 @@ export function PdfSecurityArchivalPanels({
   const [csignName, setCsignName] = useState('Antigravity Authority');
   const [csignLocation, setCsignLocation] = useState('Việt Nam');
   const [csignReason, setCsignReason] = useState('Phê duyệt & Xác thực tài liệu');
+  const [signMode, setSignMode] = useState<'win_store' | 'pfx' | 'pkcs11' | 'hmac'>('win_store');
+  const [winCerts, setWinCerts] = useState<WindowsCertItem[]>([]);
+  const [certsLoading, setCertsLoading] = useState(false);
+  const [selectedThumbprint, setSelectedThumbprint] = useState('');
+  const [pkcs11Lib, setPkcs11Lib] = useState('');
+  const [pkcs11Pin, setPkcs11Pin] = useState('');
   const [pfxFile, setPfxFile] = useState<SelectedFileInfo | null>(null);
   const [pfxPassword, setPfxPassword] = useState('');
+
+  const loadWinCerts = useCallback(async () => {
+    setCertsLoading(true);
+    try {
+      const res = await apiGet<{ success?: boolean; certs?: WindowsCertItem[] }>('/api/pdf/certs');
+      const items = res.certs || [];
+      setWinCerts(items);
+      if (items.length > 0) {
+        setSelectedThumbprint((prev) =>
+          prev && items.some((c) => c.thumbprint === prev) ? prev : items[0].thumbprint,
+        );
+      }
+    } catch {
+      setWinCerts([]);
+    } finally {
+      setCertsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTool === 'crypto_sign') {
+      void loadWinCerts();
+    }
+  }, [activeTool, loadWinCerts]);
 
   const [verifyResult, setVerifyResult] = useState<Record<string, unknown> | null>(null);
 
@@ -255,6 +297,60 @@ export function PdfSecurityArchivalPanels({
     case 'crypto_sign':
       return (
         <div className="space-y-3">
+          <div>
+            <label className="office-label">Phương thức ký số mật mã (PAdES / PKCS#7)</label>
+            <select
+              value={signMode}
+              onChange={(e) => setSignMode(e.target.value as 'win_store' | 'pfx' | 'pkcs11' | 'hmac')}
+              className="office-select"
+            >
+              <option value="win_store">USB Token / Chứng thư Windows Store (MY - Tự bật PIN)</option>
+              <option value="pfx">Tệp Chứng thư số cá nhân (.pfx / .p12)</option>
+              <option value="pkcs11">Driver PKCS#11 DLL trực tiếp (Nâng cao)</option>
+              <option value="hmac">Niêm phong toàn vẹn nội bộ (HMAC SHA-256)</option>
+            </select>
+          </div>
+
+          {signMode === 'win_store' ? (
+            <div className="space-y-2 rounded-xl border border-emerald-200/80 bg-emerald-50/40 p-3 dark:border-emerald-900/60 dark:bg-emerald-950/20">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-semibold text-emerald-900 dark:text-emerald-200">
+                  Chứng thư số trong Windows Store (MY) ({winCerts.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void loadWinCerts()}
+                  disabled={certsLoading}
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-white px-2 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
+                >
+                  <RefreshCw className={`h-3 w-3 ${certsLoading ? 'animate-spin' : ''}`} />
+                  Làm mới Token
+                </button>
+              </div>
+              {winCerts.length > 0 ? (
+                <select
+                  value={selectedThumbprint}
+                  onChange={(e) => setSelectedThumbprint(e.target.value)}
+                  className="office-select"
+                >
+                  {winCerts.map((c) => (
+                    <option key={c.thumbprint} value={c.thumbprint}>
+                      {c.is_hardware_token ? '[USB Token] ' : '[Windows Cert] '}
+                      {c.subject} — {c.issuer} (HSD: {c.not_after || 'N/A'})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div className="text-[11.5px] text-amber-800 dark:text-amber-200">
+                  Chưa phát hiện USB Token hoặc chứng thư cá nhân trong Windows MY Store. Hãy cắm Token hoặc chuyển sang tệp .pfx / HMAC.
+                </div>
+              )}
+              <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                Hỗ trợ tự động VNPT-CA, Viettel-CA, BkavCA, FPT-CA, CA2... Windows sẽ tự bật hộp thoại nhập mã PIN Token khi ký.
+              </p>
+            </div>
+          ) : null}
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="office-label">Tên chủ thể ký</label>
@@ -284,7 +380,8 @@ export function PdfSecurityArchivalPanels({
               className="office-input"
             />
           </div>
-          <CollapsibleSection title="Chứng thư số cá nhân (.pfx / .p12) - Không bắt buộc">
+
+          {signMode === 'pfx' ? (
             <div className="space-y-2">
               <FileDropZone
                 label="Tải chứng thư số (.pfx, .p12)"
@@ -304,25 +401,59 @@ export function PdfSecurityArchivalPanels({
                 />
               ) : null}
             </div>
-          </CollapsibleSection>
+          ) : null}
+
+          {signMode === 'pkcs11' ? (
+            <CollapsibleSection title="Tùy chọn nâng cao: PKCS#11 DLL & PIN" defaultOpen>
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  value={pkcs11Lib}
+                  onChange={(e) => setPkcs11Lib(e.target.value)}
+                  placeholder="Đường dẫn .dll (VD: C:\Windows\System32\vnpt-ca_v6.dll)"
+                  className="office-input"
+                />
+                <input
+                  type="password"
+                  value={pkcs11Pin}
+                  onChange={(e) => setPkcs11Pin(e.target.value)}
+                  placeholder="Mã PIN USB Token..."
+                  className="office-input"
+                />
+              </div>
+            </CollapsibleSection>
+          ) : null}
+
           <Button
             variant="primary"
             accent="pdf"
             loading={running}
-            disabled={!primaryPdf}
-            onClick={() =>
+            disabled={
+              !primaryPdf ||
+              (signMode === 'win_store' && !selectedThumbprint) ||
+              (signMode === 'pkcs11' && (!pkcs11Lib.trim() || !pkcs11Pin))
+            }
+            onClick={() => {
+              const payload: Record<string, unknown> = {
+                signer_name: csignName.trim() || 'Antigravity Authority',
+                location: csignLocation.trim() || 'Việt Nam',
+                reason: csignReason.trim() || 'Xác thực văn bản',
+              };
+              if (signMode === 'win_store' && selectedThumbprint) {
+                payload.cert_thumbprint = selectedThumbprint;
+              } else if (signMode === 'pfx') {
+                payload.pfx_path = pfxFile?.filePath || null;
+                payload.pfx_password = pfxPassword || null;
+              } else if (signMode === 'pkcs11') {
+                payload.pkcs11_library = pkcs11Lib.trim();
+                payload.pkcs11_pin = pkcs11Pin;
+              }
               void runPdfEndpoint(
                 '/api/pdf/crypto-sign',
-                {
-                  signer_name: csignName.trim() || 'Antigravity Authority',
-                  location: csignLocation.trim() || 'Việt Nam',
-                  reason: csignReason.trim() || 'Xác thực văn bản',
-                  pfx_path: pfxFile?.filePath || null,
-                  pfx_password: pfxPassword || null,
-                },
+                payload,
                 'Ký số mật mã PKCS#7 / PAdES',
-              )
-            }
+              );
+            }}
             className="w-full"
           >
             Ký số niêm phong PAdES

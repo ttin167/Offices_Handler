@@ -22,8 +22,27 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional
 
-DEFAULT_RAG_DB_PATH = os.path.abspath("./.universal_rag_fts.db")
+_WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEFAULT_RAG_DB_PATH = os.path.join(_WORKSPACE_ROOT, ".web_outputs", "universal_rag_fts.db")
+_LEGACY_ROOT_RAG_DB_PATH = os.path.join(_WORKSPACE_ROOT, ".universal_rag_fts.db")
 _RAG_SCHEMA_LOCK = threading.Lock()
+
+
+def _migrate_legacy_rag_db_if_needed(target_db_path: str) -> None:
+    """Auto-migrate legacy root `.universal_rag_fts.db` into `.web_outputs/` on first access."""
+    if os.path.abspath(target_db_path) != os.path.abspath(DEFAULT_RAG_DB_PATH):
+        return
+    if os.path.exists(target_db_path) or not os.path.isfile(_LEGACY_ROOT_RAG_DB_PATH):
+        return
+    os.makedirs(os.path.dirname(target_db_path), exist_ok=True)
+    for suffix in ("", "-wal", "-shm"):
+        src = _LEGACY_ROOT_RAG_DB_PATH + suffix
+        dst = target_db_path + suffix
+        if os.path.isfile(src) and not os.path.exists(dst):
+            try:
+                os.replace(src, dst)
+            except OSError:
+                pass
 
 
 @dataclass
@@ -47,7 +66,10 @@ class UniversalRAGEngine:
     """
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        self.db_path = os.path.abspath(db_path or DEFAULT_RAG_DB_PATH)
+        resolved = os.path.abspath(db_path or DEFAULT_RAG_DB_PATH)
+        if db_path is None:
+            _migrate_legacy_rag_db_if_needed(resolved)
+        self.db_path = resolved
         self._ensure_schema()
 
     def _get_connection(self) -> sqlite3.Connection:

@@ -22,8 +22,21 @@ from .formula_evaluator import safe_populate_cached_values
 from .writer import apply_worksheet_print_setup, sanitize_xml_string
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
-DEFAULT_PROJECT_FILE = BASE_DIR / "project_tracking.xlsx"
-DEFAULT_TASK_FILE = BASE_DIR / "task_tracking.xlsx"
+TRACKING_DIR = BASE_DIR / "examples" / "tracking"
+DEFAULT_PROJECT_FILE = TRACKING_DIR / "project_tracking.xlsx"
+DEFAULT_TASK_FILE = TRACKING_DIR / "task_tracking.xlsx"
+
+
+def _resolve_tracker_workbook_path(candidate: Path | str | None, default_path: Path) -> Path:
+    """Resolve bare default filenames cleanly to `examples/tracking/` while honoring explicit paths."""
+    if candidate is None or str(candidate).strip() == "":
+        return default_path
+    p = Path(candidate)
+    if not p.is_absolute() and p.name == str(candidate).strip() and p.name in ("project_tracking.xlsx", "task_tracking.xlsx"):
+        if p.exists():
+            return p
+        return default_path
+    return p
 
 # Palette & Typography Tokens (Enterprise Navy/Slate matching original tracker workbooks)
 _COLOR_NAVY = "1B365D"
@@ -203,8 +216,8 @@ class OfficeWorkTracker:
         project_file: Path | str = DEFAULT_PROJECT_FILE,
         task_file: Path | str = DEFAULT_TASK_FILE,
     ) -> None:
-        self.project_file = Path(project_file)
-        self.task_file = Path(task_file)
+        self.project_file = _resolve_tracker_workbook_path(project_file, DEFAULT_PROJECT_FILE)
+        self.task_file = _resolve_tracker_workbook_path(task_file, DEFAULT_TASK_FILE)
 
     def init_project_tracking(self, force: bool = False) -> Dict[str, Any]:
         """Initialize the master work log workbook with Office IT sample records."""

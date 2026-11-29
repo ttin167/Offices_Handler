@@ -53,8 +53,116 @@ except ImportError:
 from .print_optimizer import PrintOptimizer
 
 
+BLOCKED_PRINT_STATUSES = frozenset({
+    "OFFLINE",
+    "PAPER_OUT",
+    "PAPER_JAM",
+    "DOOR_OPEN",
+    "ERROR",
+    "PAUSED",
+})
+
+IMAGE_PRINT_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"})
+
+
+class PrinterUnavailableError(RuntimeError):
+    """Raised when a target printer cannot accept a silent print job due to hardware/port state."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: str = "UNKNOWN",
+        printer: str = "",
+        port: str = "",
+        hardware_warning: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.printer = printer
+        self.port = port
+        self.hardware_warning = hardware_warning
+
+
 class PrinterManager:
     """Manages system hardware printers, discovery, and silent job spooling."""
+
+    @staticmethod
+    def _is_virtual_printer_name(name: str) -> bool:
+        low = (name or "").lower()
+        return any(v in low for v in ("virtual", "buffer", "pdf", "xps", "onenote", "fax"))
+
+    @staticmethod
+    def _is_prompt_port(port_name: str) -> bool:
+        low = (port_name or "").strip().lower()
+        return low.startswith("portprompt:") or low.startswith("file:")
+
+    @classmethod
+    def _decode_printer_status(
+        cls,
+        raw_status: int,
+        c_jobs: int = 0,
+        port_name: str = "",
+    ) -> Tuple[str, str, Optional[str]]:
+        """Decode Win32 PRINTER_INFO_2 Status bitmask into status code, message, and warning."""
+        if win32print is None:
+            return "READY", "Máy in sẵn sàng tiếp nhận lệnh in", None
+
+        paper_out_val = getattr(win32print, "PRINTER_STATUS_PAPER_OUT", 0x00000010)
+        paper_jam_val = getattr(win32print, "PRINTER_STATUS_PAPER_JAM", 0x00000008)
+        offline_val = getattr(win32print, "PRINTER_STATUS_OFFLINE", 0x00000080)
+        door_open_val = getattr(win32print, "PRINTER_STATUS_DOOR_OPEN", 0x00400000)
+        error_val = getattr(win32print, "PRINTER_STATUS_ERROR", 0x00000002)
+        paused_val = getattr(win32print, "PRINTER_STATUS_PAUSED", 0x00000001)
+
+        if raw_status & paper_out_val:
+            return (
+                "PAPER_OUT",
+                "Máy in hết giấy (JOB_STATUS_PAPEROUT)",
+                "Khay giấy của máy in đang rỗng. Vui lòng nạp thêm giấy vào khay.",
+            )
+        if raw_status & paper_jam_val:
+            return (
+                "PAPER_JAM",
+                "Máy in bị kẹt giấy (JOB_STATUS_PAPER_JAM)",
+                "Phát hiện kẹt giấy trong cơ cấu cuốn giấy của máy in.",
+            )
+        if raw_status & offline_val:
+            port_hint = (
+                f" (cổng hiện tại: {port_name} — hãy kiểm tra nguồn/Wi-Fi hoặc cập nhật lại IP cổng máy in trong Windows)"
+                if port_name
+                else ""
+            )
+            return (
+                "OFFLINE",
+                "Máy in đang ngoại tuyến (Printer Offline)",
+                f"Máy in chưa kết nối hoặc chưa bật nguồn{port_hint}.",
+            )
+        if raw_status & door_open_val:
+            return (
+                "DOOR_OPEN",
+                "Nắp máy in đang mở (Door Open)",
+                "Nắp khoang mực hoặc khay đảo mặt đang mở.",
+            )
+        if raw_status & error_val:
+            return (
+                "ERROR",
+                "Máy in đang báo lỗi phần cứng",
+                "Máy in gặp sự cố kỹ thuật hoặc lỗi driver.",
+            )
+        if raw_status & paused_val:
+            return (
+                "PAUSED",
+                "Hàng đợi in đang tạm dừng (Spooler Paused)",
+                "Hàng đợi máy in đang tạm dừng. Vui lòng chọn Resume Printing trong Windows.",
+            )
+
+        status_desc = (
+            f"Máy in đang xử lý {c_jobs} lệnh in trong hàng đợi"
+            if c_jobs > 0
+            else "Máy in sẵn sàng tiếp nhận lệnh in"
+        )
+        return "READY", status_desc, None
 
     @classmethod
     def list_printers(cls) -> List[Dict[str, Any]]:
@@ -62,28 +170,72 @@ class PrinterManager:
         printers: List[Dict[str, Any]] = []
         default_printer = cls.get_default_printer()
 
-        # 1. Windows Spooler Discovery
+        # 1. Windows Spooler Discovery (prefer Level 2 for real Status / Port / cJobs)
         if sys.platform == "win32" and win32print is not None:
+            flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
+            enum_level2: Optional[List[Dict[str, Any]]] = None
             try:
-                flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
-                enum_list = win32print.EnumPrinters(flags)
-                for item in enum_list:
-                    # item: (flags, description, name, comment)
-                    p_name = item[2]
-                    p_desc = item[1]
-                    p_comment = item[3] if len(item) > 3 else ""
+                raw_lvl2 = win32print.EnumPrinters(flags, None, 2)
+                if isinstance(raw_lvl2, (list, tuple)) and all(isinstance(x, dict) for x in raw_lvl2):
+                    enum_level2 = list(raw_lvl2)
+            except Exception:
+                enum_level2 = None
 
-                    is_def = (p_name.strip().lower() == (default_printer or "").strip().lower())
+            if enum_level2 is not None:
+                for item in enum_level2:
+                    p_name = str(item.get("pPrinterName") or "")
+                    if not p_name:
+                        continue
+                    p_port = str(item.get("pPortName") or "")
+                    p_driver = str(item.get("pDriverName") or "")
+                    p_comment = str(item.get("pComment") or "")
+                    p_desc = ", ".join(part for part in (p_name, p_driver, p_port) if part)
+                    raw_status = int(item.get("Status") or 0)
+                    c_jobs = int(item.get("cJobs") or 0)
+                    is_virtual = cls._is_virtual_printer_name(p_name)
+                    is_def = p_name.strip().lower() == (default_printer or "").strip().lower()
+
+                    if is_virtual:
+                        status_code = "READY"
+                        status_desc = "Máy in ảo sẵn sàng tiếp nhận lệnh in"
+                        warning_msg = None
+                    else:
+                        status_code, status_desc, warning_msg = cls._decode_printer_status(
+                            raw_status, c_jobs, port_name=p_port
+                        )
+
                     printers.append({
                         "name": p_name,
                         "description": p_desc,
                         "comment": p_comment,
+                        "port": p_port,
                         "is_default": is_def,
-                        "is_virtual": any(v in p_name.lower() for v in ["pdf", "xps", "onenote", "fax"]),
-                        "status": "READY"
+                        "is_virtual": is_virtual,
+                        "status": status_code,
+                        "message": status_desc,
+                        "c_jobs": c_jobs,
+                        "hardware_warning": warning_msg,
                     })
-            except Exception as e:
-                pass
+            else:
+                try:
+                    enum_list = win32print.EnumPrinters(flags)
+                    for item in enum_list:
+                        # item: (flags, description, name, comment)
+                        p_name = item[2]
+                        p_desc = item[1]
+                        p_comment = item[3] if len(item) > 3 else ""
+
+                        is_def = (p_name.strip().lower() == (default_printer or "").strip().lower())
+                        printers.append({
+                            "name": p_name,
+                            "description": p_desc,
+                            "comment": p_comment,
+                            "is_default": is_def,
+                            "is_virtual": cls._is_virtual_printer_name(p_name),
+                            "status": "READY",
+                        })
+                except Exception:
+                    pass
 
         # 2. Linux / macOS CUPS Discovery
         elif sys.platform != "win32":
@@ -105,15 +257,20 @@ class PrinterManager:
             except Exception:
                 pass
 
-        # 3. Always ensure at least 1 Virtual Spooler is available
-        if not printers:
+        # 3. Always ensure Virtual Spooler (PDF Buffer) is available as a silent non-blocking buffer
+        has_virtual_spooler = any("virtual" in str(p.get("name", "")).lower() or "buffer" in str(p.get("name", "")).lower() for p in printers)
+        if not has_virtual_spooler:
             printers.append({
                 "name": "Virtual Spooler (PDF Buffer)",
                 "description": "Antigravity Cloud & Virtual Spool Container",
                 "comment": "Lưu trữ tệp in ra thư mục output/spool/",
-                "is_default": True,
+                "port": "output/spool/",
+                "is_default": not printers,
                 "is_virtual": True,
-                "status": "READY"
+                "status": "READY",
+                "message": "Bộ đệm in PDF nội bộ sẵn sàng",
+                "c_jobs": 0,
+                "hardware_warning": None,
             })
 
         return printers
@@ -251,7 +408,7 @@ class PrinterManager:
                 "is_virtual": True,
             }
 
-        is_virtual = any(v in target.lower() for v in ["virtual", "buffer", "pdf", "xps", "onenote", "fax"])
+        is_virtual = cls._is_virtual_printer_name(target)
         if is_virtual:
             return {
                 "printer": target,
@@ -381,14 +538,16 @@ class PrinterManager:
         Detects JOB_STATUS_PAPEROUT, PRINTER_STATUS_PAPER_JAM, OFFLINE, and DOOR_OPEN.
         """
         target = printer_name or cls.get_default_printer() or "Virtual Spooler (PDF Buffer)"
-        is_virtual = any(v in target.lower() for v in ["virtual", "buffer", "pdf", "xps", "onenote", "fax"])
+        is_buffer = "virtual" in target.lower() or "buffer" in target.lower()
+        is_virtual = cls._is_virtual_printer_name(target)
 
-        if is_virtual or sys.platform != "win32" or win32print is None:
+        if is_buffer or sys.platform != "win32" or win32print is None:
             return {
                 "printer": target,
                 "status": "READY",
                 "message": "Máy in sẵn sàng tiếp nhận lệnh in",
                 "is_virtual": is_virtual,
+                "port": "output/spool/" if is_buffer else "",
                 "c_jobs": 0,
                 "jobs": [],
                 "hardware_warning": None,
@@ -399,8 +558,9 @@ class PrinterManager:
             h_printer = win32print.OpenPrinter(target)
             try:
                 p_info = win32print.GetPrinter(h_printer, 2)
-                raw_status = p_info.get("Status", 0)
-                c_jobs = p_info.get("cJobs", 0)
+                raw_status = int(p_info.get("Status", 0) or 0)
+                c_jobs = int(p_info.get("cJobs", 0) or 0)
+                port_name = str(p_info.get("pPortName") or "")
 
                 jobs_list: List[Dict[str, Any]] = []
                 try:
@@ -416,50 +576,35 @@ class PrinterManager:
                 except Exception:
                     pass
 
+                if is_virtual:
+                    prompt_warn = (
+                        f"Máy in ảo '{target}' dùng cổng {port_name} yêu cầu hộp thoại lưu tệp thủ công; hãy chọn 'Virtual Spooler (PDF Buffer)' để xuất PDF không cần hộp thoại."
+                        if cls._is_prompt_port(port_name)
+                        else None
+                    )
+                    return {
+                        "printer": target,
+                        "status": "READY",
+                        "message": "Máy in ảo sẵn sàng tiếp nhận lệnh in",
+                        "is_virtual": True,
+                        "port": port_name,
+                        "c_jobs": c_jobs,
+                        "jobs": jobs_list,
+                        "hardware_warning": prompt_warn,
+                        "supports_duplex": False,
+                    }
+
                 caps = cls.get_device_capabilities(target)
-
-                warning_msg: Optional[str] = None
-                status_code = "READY"
-                status_desc = "Máy in sẵn sàng tiếp nhận lệnh in"
-
-                paper_out_val = getattr(win32print, "PRINTER_STATUS_PAPER_OUT", 0x00000010)
-                paper_jam_val = getattr(win32print, "PRINTER_STATUS_PAPER_JAM", 0x00000008)
-                offline_val = getattr(win32print, "PRINTER_STATUS_OFFLINE", 0x00000080)
-                door_open_val = getattr(win32print, "PRINTER_STATUS_DOOR_OPEN", 0x00400000)
-                error_val = getattr(win32print, "PRINTER_STATUS_ERROR", 0x00000002)
-                paused_val = getattr(win32print, "PRINTER_STATUS_PAUSED", 0x00000001)
-
-                if raw_status & paper_out_val:
-                    status_code = "PAPER_OUT"
-                    status_desc = "Máy in hết giấy (JOB_STATUS_PAPEROUT)"
-                    warning_msg = "Khay giấy của máy in đang rỗng. Vui lòng nạp thêm giấy vào khay."
-                elif raw_status & paper_jam_val:
-                    status_code = "PAPER_JAM"
-                    status_desc = "Máy in bị kẹt giấy (JOB_STATUS_PAPER_JAM)"
-                    warning_msg = "Phát hiện kẹt giấy trong cơ cấu cuốn giấy của máy in."
-                elif raw_status & offline_val:
-                    status_code = "OFFLINE"
-                    status_desc = "Máy in đang ngoại tuyến (Printer Offline)"
-                    warning_msg = "Máy in chưa kết nối hoặc chưa bật nguồn."
-                elif raw_status & door_open_val:
-                    status_code = "DOOR_OPEN"
-                    status_desc = "Nắp máy in đang mở (Door Open)"
-                    warning_msg = "Nắp khoang mực hoặc khay đảo mặt đang mở."
-                elif raw_status & error_val:
-                    status_code = "ERROR"
-                    status_desc = "Máy in đang báo lỗi phần cứng"
-                    warning_msg = "Máy in gặp sự cố kỹ thuật hoặc lỗi driver."
-                elif raw_status & paused_val:
-                    status_code = "PAUSED"
-                    status_desc = "Hàng đợi in đang tạm dừng (Spooler Paused)"
-                elif c_jobs > 0:
-                    status_desc = f"Máy in đang xử lý {c_jobs} lệnh in trong hàng đợi"
+                status_code, status_desc, warning_msg = cls._decode_printer_status(
+                    raw_status, c_jobs, port_name=port_name
+                )
 
                 return {
                     "printer": target,
                     "status": status_code,
                     "message": status_desc,
                     "is_virtual": False,
+                    "port": port_name,
                     "c_jobs": c_jobs,
                     "jobs": jobs_list,
                     "hardware_warning": warning_msg,
@@ -469,11 +614,24 @@ class PrinterManager:
             finally:
                 win32print.ClosePrinter(h_printer)
         except Exception as e:
+            if is_virtual:
+                return {
+                    "printer": target,
+                    "status": "READY",
+                    "message": "Máy in ảo sẵn sàng tiếp nhận lệnh in",
+                    "is_virtual": True,
+                    "port": "",
+                    "c_jobs": 0,
+                    "jobs": [],
+                    "hardware_warning": None,
+                    "supports_duplex": False,
+                }
             return {
                 "printer": target,
                 "status": "UNKNOWN",
                 "message": f"Không thể kết nối máy in: {e}",
                 "is_virtual": False,
+                "port": "",
                 "c_jobs": 0,
                 "jobs": [],
                 "hardware_warning": f"Lỗi đọc trạng thái spooler: {e}",
@@ -494,10 +652,11 @@ class PrinterManager:
         page_range: Optional[Union[str, List[int]]] = None,
         page_size: Optional[str] = None,
         scaling: Optional[str] = "fit",
+        allow_offline: bool = False,
     ) -> Dict[str, Any]:
         """
         Submits a document to the specified printer or system default printer.
-        Automatically converts DOCX/XLSX to PDF and applies print optimizations if requested.
+        Automatically converts DOCX/XLSX/PPTX/images to PDF and applies print optimizations if requested.
         """
         if not os.path.isfile(file_path):
             raise FileNotFoundError(f"Tệp in không tồn tại: {file_path}")
@@ -506,9 +665,36 @@ class PrinterManager:
         job_id = f"JOB-{int(time.time())}-{uuid.uuid4().hex[:6]}"
         job_name = job_title or os.path.basename(file_path)
 
-        # Pre-check printer status for hardware warnings
+        # Pre-check printer status for hardware warnings & offline/prompt-port guard
         pre_status = cls.get_printer_status(target_printer)
         hardware_warning = pre_status.get("hardware_warning")
+        printer_status = str(pre_status.get("status") or "READY")
+        printer_port = str(pre_status.get("port") or "")
+
+        if (
+            not pre_status.get("is_virtual")
+            and printer_status in BLOCKED_PRINT_STATUSES
+            and not allow_offline
+        ):
+            detail = hardware_warning or pre_status.get("message") or printer_status
+            raise PrinterUnavailableError(
+                f"Không thể in tới '{target_printer}' ({printer_status}): {detail}",
+                status=printer_status,
+                printer=target_printer,
+                port=printer_port,
+                hardware_warning=hardware_warning or detail,
+            )
+
+        if silent and cls._is_prompt_port(printer_port) and not (
+            "virtual" in target_printer.lower() or "buffer" in target_printer.lower()
+        ):
+            raise PrinterUnavailableError(
+                f"Máy in '{target_printer}' dùng cổng tương tác ({printer_port}) mở hộp thoại lưu tệp thủ công nên không thể in im lặng. Vui lòng chọn máy in vật lý hoặc 'Virtual Spooler (PDF Buffer)'.",
+                status="INTERACTIVE_PORT",
+                printer=target_printer,
+                port=printer_port,
+                hardware_warning=hardware_warning,
+            )
 
         # Step 0: Build per-job local DEVMODE settings if physical printer on Windows (Guard G2)
         local_devmode = None
@@ -528,7 +714,21 @@ class PrinterManager:
                 temp_pdf = os.path.join(tempfile.gettempdir(), f"{job_id}_converted.pdf")
                 temp_files_to_clean.append(temp_pdf)
                 converted_ok = False
-                if ext in (".docx", ".pptx", ".xlsx", ".xls", ".xlsm"):
+                if ext in IMAGE_PRINT_EXTENSIONS:
+                    try:
+                        from core.converter.pdf_toolkit import convert_images_to_pdf
+                        img_res = convert_images_to_pdf(
+                            [file_path],
+                            temp_pdf,
+                            page_size=(page_size or "A4").upper(),
+                        )
+                        out_img_pdf = str(img_res.get("output_path") or temp_pdf)
+                        if os.path.isfile(out_img_pdf) and os.path.getsize(out_img_pdf) > 0:
+                            printable_pdf = out_img_pdf
+                            converted_ok = True
+                    except Exception:
+                        converted_ok = False
+                elif ext in (".docx", ".pptx", ".xlsx", ".xls", ".xlsm"):
                     try:
                         from core.converter.pdf_renderer import UniversalPdfRenderer
                         rendered = UniversalPdfRenderer().convert_to_pdf(file_path, temp_pdf)

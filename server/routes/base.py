@@ -71,29 +71,33 @@ class Router:
             return func
         return decorator
 
+    def match(self, method: str, path: str) -> Optional[Tuple[Callable, Dict[str, str]]]:
+        """Resolve matching handler and route params for an HTTP method and path."""
+        method_upper = method.upper()
+
+        exact = self._exact_routes.get((method_upper, path))
+        if exact is not None:
+            return exact, {}
+
+        for r_method, regex, param_names, func in self._pattern_routes:
+            if r_method == method_upper:
+                mo = regex.match(path)
+                if mo:
+                    return func, dict(zip(param_names, mo.groups()))
+
+        return None
+
     def dispatch(self, handler: Any, method: str, path: str) -> bool:
         """
         Attempts to dispatch request to registered routes.
         Returns True if handled, False otherwise.
         """
-        method_upper = method.upper()
-
-        # 1. Exact match
-        if (method_upper, path) in self._exact_routes:
-            func = self._exact_routes[(method_upper, path)]
-            func(handler)
-            return True
-
-        # 2. Pattern match
-        for r_method, regex, param_names, func in self._pattern_routes:
-            if r_method == method_upper:
-                mo = regex.match(path)
-                if mo:
-                    params = dict(zip(param_names, mo.groups()))
-                    func(handler, **params)
-                    return True
-
-        return False
+        matched = self.match(method, path)
+        if matched is None:
+            return False
+        func, params = matched
+        func(handler, **params)
+        return True
 
 
 # Global decorator shortcuts
@@ -162,8 +166,55 @@ DEFAULT_FILE_INPUT_KEYS: Tuple[str, ...] = (
 )
 
 
+_SENSITIVE_FILENAMES = frozenset({
+    ".env",
+    ".env.local",
+    ".gitignore",
+    ".dockerignore",
+    "dockerfile",
+    "pyproject.toml",
+    "package.json",
+    "package-lock.json",
+    "requirements.txt",
+    ".agent_scratchpad.md",
+})
+
+_SENSITIVE_EXTENSIONS = frozenset({
+    ".py",
+    ".pyc",
+    ".pyo",
+    ".pyd",
+    ".env",
+    ".git",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".sqlite",
+    ".sqlite3",
+    ".key",
+    ".pem",
+    ".pfx",
+    ".p12",
+})
+
+
+def _is_sensitive_workspace_path(candidate_path: str) -> bool:
+    norm_p = candidate_path.replace("\\", "/")
+    parts = [p.lower() for p in norm_p.split("/") if p]
+    if any(p.startswith(".git") or p == "__pycache__" for p in parts):
+        return True
+    base = os.path.basename(candidate_path).lower()
+    ext = os.path.splitext(base)[1].lower()
+    return base in _SENSITIVE_FILENAMES or (base.startswith(".env")) or ext in _SENSITIVE_EXTENSIONS
+
+
 def resolve_workspace_file(path_str: Optional[str]) -> Optional[str]:
-    """Safely resolve a submitted file path within allowed sandbox directories."""
+    """
+    Safely resolve a submitted file path strictly within managed sandbox directories:
+    `.web_uploads/`, `.web_outputs/`, `.web_templates/`, `examples/`, `uploads/`,
+    `output/`, OS temp directory, and optional `ANTIGRAVITY_ALLOWED_DIRS`.
+    Rejects path traversal (`..`) and sensitive config/source/key/db files.
+    """
     if not path_str or not isinstance(path_str, str):
         return None
     cleaned = path_str.strip()
@@ -177,18 +228,26 @@ def resolve_workspace_file(path_str: Optional[str]) -> Optional[str]:
     base_dir = get_base_dir()
     upload_dir = get_upload_dir()
     output_dir = get_output_dir()
+    templates_dir = os.path.join(base_dir, ".web_templates")
+    examples_dir = os.path.join(base_dir, "examples")
     legacy_uploads_dir = os.path.join(base_dir, "uploads")
     legacy_output_dir = os.path.join(base_dir, "output")
     previews_dir = os.path.join(output_dir, "pdf_previews")
 
     allowed_abs_roots = [
-        os.path.abspath(base_dir),
         os.path.abspath(upload_dir),
         os.path.abspath(output_dir),
+        os.path.abspath(templates_dir),
+        os.path.abspath(examples_dir),
         os.path.abspath(legacy_uploads_dir),
         os.path.abspath(legacy_output_dir),
         os.path.abspath(tempfile.gettempdir()),
     ]
+    extra_dirs = os.environ.get("ANTIGRAVITY_ALLOWED_DIRS", "")
+    for extra in extra_dirs.split(os.pathsep):
+        if extra.strip():
+            allowed_abs_roots.append(os.path.abspath(extra.strip()))
+
     allowed_real_roots = [os.path.realpath(root) for root in allowed_abs_roots]
 
     def _within_roots(candidate_path: str, roots: List[str]) -> bool:
@@ -203,6 +262,8 @@ def resolve_workspace_file(path_str: Optional[str]) -> Optional[str]:
         return False
 
     def _is_safe(candidate_path: str) -> bool:
+        if _is_sensitive_workspace_path(candidate_path):
+            return False
         abs_p = os.path.abspath(candidate_path)
         real_p = os.path.realpath(candidate_path)
         return _within_roots(abs_p, allowed_abs_roots) and _within_roots(real_p, allowed_real_roots)
@@ -210,6 +271,10 @@ def resolve_workspace_file(path_str: Optional[str]) -> Optional[str]:
     direct_candidates = [cleaned]
     if not os.path.isabs(cleaned):
         direct_candidates.extend([
+            os.path.join(upload_dir, cleaned),
+            os.path.join(output_dir, cleaned),
+            os.path.join(templates_dir, cleaned),
+            os.path.join(examples_dir, cleaned),
             os.path.join(base_dir, cleaned),
             os.path.join(legacy_uploads_dir, cleaned),
         ])
@@ -229,6 +294,7 @@ def resolve_workspace_file(path_str: Optional[str]) -> Optional[str]:
     managed_dirs = (
         upload_dir,
         output_dir,
+        templates_dir,
         previews_dir,
         os.path.join(output_dir, "previews"),
         legacy_uploads_dir,

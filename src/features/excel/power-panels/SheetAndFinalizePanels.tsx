@@ -25,6 +25,11 @@ export interface SheetFinalizeState {
   setFinUnprotect: (v: boolean) => void;
   finAllSheets: boolean;
   setFinAllSheets: (v: boolean) => void;
+  fileOpenPwd: string;
+  setFileOpenPwd: (v: string) => void;
+  onUnlockOpenFile?: () => void;
+  onLockOpenFile?: () => void;
+  lockRunning?: boolean;
 }
 
 export function SheetAndFinalizePanels({
@@ -164,6 +169,37 @@ export function SheetAndFinalizePanels({
             />
           </div>
         ) : null}
+
+        <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/40 p-3 space-y-2.5 dark:border-emerald-900/60 dark:bg-emerald-950/20">
+          <div className="text-[12px] font-semibold text-emerald-900 dark:text-emerald-200">
+            Mã hóa / Mở khóa mật khẩu mở tệp (.xlsx / .xlsm / .xlsb)
+          </div>
+          <input
+            type="password"
+            value={state.fileOpenPwd}
+            onChange={(e) => state.setFileOpenPwd(e.target.value)}
+            placeholder="Nhập mật khẩu mở tệp Excel..."
+            className="office-input"
+          />
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={state.lockRunning || !state.fileOpenPwd.trim()}
+              onClick={state.onUnlockOpenFile}
+              className="rounded-lg border border-emerald-600 bg-white px-3 py-1.5 text-[12px] font-semibold text-emerald-700 transition hover:bg-emerald-50 disabled:opacity-50 dark:bg-slate-900 dark:text-emerald-300"
+            >
+              Mở khóa tệp (Decrypt)
+            </button>
+            <button
+              type="button"
+              disabled={state.lockRunning || !state.fileOpenPwd.trim()}
+              onClick={state.onLockOpenFile}
+              className="rounded-lg bg-emerald-700 px-3 py-1.5 text-[12px] font-semibold text-white transition hover:bg-emerald-800 disabled:opacity-50"
+            >
+              Khóa mật khẩu mở tệp (AES Encrypt)
+            </button>
+          </div>
+        </div>
       </div>
     );
   }

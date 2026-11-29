@@ -167,6 +167,7 @@ When user requests you to perform document tasks or draw diagrams, run these com
 | **Universal FTS5 RAG Semantic Search** | `python ai_tools_cli.py rag-search <query> [-k <top_k>] [-t <type>] [--json]` |
 | **Hybrid AI Copilot Terminal Chat** | `python ai_tools_cli.py copilot-chat <prompt> [-p {hybrid,local,cloud}] [--index-file <file>] [--json]` |
 | **Sync Core Docs Triad (MD->DOCX+PDF)** | `python tools/sync_core_docs.py [--build | --check]` |
+| **Unified Project Validation (6+1 Gates)** | `python ai_tools_cli.py validate-project [--quick] [--e2e] [--fail-fast] [--strict-env] [--json]` (or `npm run validate`) |
 | **Launch Desktop GUI** | `python main.py` |
 
 ---
@@ -189,12 +190,13 @@ antigravity-doc-handler/
 │   ├── env_doctor.py           # 12-Component Environment Health Doctor
 │   ├── writing_style.py        # 5-Register Vietnamese & Enterprise Prose / Writing Style Engine
 │   └── system_maintenance.py   # 7-Pillar Enterprise System Maintenance & MPO Guard
-├── server/                     # Layer 2: Web Studio REST API (:8000), 11 Modular Routes, MCP Server (57 Tools), Persistent WAL Queue
+├── server/                     # Layer 2: Web Studio REST API (:8000), 11 Modular Routes, MCP Server (60 Tools), Persistent WAL Queue
 ├── cli/                        # Layer 2: Unified AI CLI Dispatcher & Subcommands
 ├── ui/                         # Layer 1: Desktop GUI (Tkinter) & Native WebView App Launcher
 ├── src/                        # Layer 1: Vite ES6 Web Studio Frontend & Modular Controllers
 ├── tools/                      # QA Diagnostics, Version Sync, Core Docs Sync & plantuml.jar
 │   ├── unified_qa_diagnostic.py # 13-Gate Unified QA Diagnostic & Self-Repair Engine
+│   ├── validate_project.py     # Unified Multi-Gate Project Validator (6 Default Gates + E2E)
 │   ├── bump_version.py         # 10-Anchor Version Synchronization Tool (ERR_VER_001)
 │   ├── sync_core_docs.py       # Core Docs Triad Compiler & Semantic Auditor (ERR_DOC_SYNC_001)
 │   └── plantuml.jar            # Local PlantUML JAR (v1.2026+, bundled C4 standard library)

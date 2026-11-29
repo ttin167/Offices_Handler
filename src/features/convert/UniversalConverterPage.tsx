@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowRightLeft, FileScan, Layers, RefreshCw, Trash2, UploadCloud } from 'lucide-react';
+import { ArrowRightLeft, FileScan, Layers, Mail, Paperclip, RefreshCw, Trash2, UploadCloud } from 'lucide-react';
 import { SplitWorkspace } from '../../components/layout/SplitWorkspace';
 import {
   Badge,
@@ -23,6 +23,18 @@ interface ConvertResponse {
   download_url?: string;
   result_path?: string;
   elapsed?: number;
+}
+
+interface EmailInspectResponse {
+  success: boolean;
+  format?: string;
+  engine?: string;
+  subject?: string;
+  from?: string;
+  to?: string;
+  date?: string;
+  attachment_count?: number;
+  attachments?: Array<{ filename: string; size_bytes: number; content_type?: string }>;
 }
 
 const TARGET_OPTIONS: Array<{ value: string; label: string }> = [
@@ -53,6 +65,8 @@ export function UniversalConverterPage() {
   const [coverPage, setCoverPage] = useState(false);
   const [deckScope, setDeckScope] = useState<'auto' | 'executive' | 'standard'>('auto');
   const [isScannedPdf, setIsScannedPdf] = useState(false);
+  const [emailMeta, setEmailMeta] = useState<EmailInspectResponse | null>(null);
+  const [extractingAttachments, setExtractingAttachments] = useState(false);
 
   const [running, setRunning] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
@@ -63,10 +77,16 @@ export function UniversalConverterPage() {
 
   useEffect(() => {
     const hf = consumeHandoffFile();
-    if (hf && ['pdf', 'docx', 'md', 'markdown', 'html', 'htm', 'xlsx', 'xls', 'xlsm', 'pptx', 'csv', 'json'].includes(hf.ext.toLowerCase())) {
+    if (
+      hf &&
+      ['pdf', 'docx', 'md', 'markdown', 'html', 'htm', 'xlsx', 'xls', 'xlsm', 'xlsb', 'pptx', 'csv', 'json', 'eml', 'msg'].includes(
+        hf.ext.toLowerCase(),
+      )
+    ) {
       const sel = sessionFileToSelected(hf);
       setSourceFile(sel);
       suggestDefaultTarget(sel.ext);
+      void inspectEmail(sel);
     }
   }, [consumeHandoffFile]);
 
@@ -75,10 +95,27 @@ export function UniversalConverterPage() {
     if (clean === 'pdf') setTargetExt('.docx');
     else if (clean === 'docx') setTargetExt('.pdf');
     else if (clean === 'pptx') setTargetExt('.pdf');
-    else if (clean === 'xls' || clean === 'csv' || clean === 'json') setTargetExt('.xlsx');
+    else if (clean === 'xls' || clean === 'xlsb' || clean === 'csv' || clean === 'json') setTargetExt('.xlsx');
     else if (clean === 'xlsx' || clean === 'xlsm') setTargetExt('.docx');
+    else if (clean === 'eml' || clean === 'msg') setTargetExt('.pdf');
     else if (clean === 'md' || clean === 'markdown' || clean === 'html' || clean === 'htm') setTargetExt('.docx');
     else setTargetExt('.docx');
+  };
+
+  const inspectEmail = async (file: SelectedFileInfo) => {
+    setEmailMeta(null);
+    const extClean = file.ext.toLowerCase().replace('.', '');
+    if (extClean !== 'eml' && extClean !== 'msg') return;
+    try {
+      const res = await apiPost<EmailInspectResponse>('/api/email/inspect', {
+        file_path: file.filePath,
+      });
+      if (res.success) {
+        setEmailMeta(res);
+      }
+    } catch {
+      // Non-fatal silent probe
+    }
   };
 
   const inspectScanned = async (file: SelectedFileInfo) => {
@@ -100,7 +137,33 @@ export function UniversalConverterPage() {
     setSourceFile(f);
     setOutputSession(null);
     suggestDefaultTarget(f.ext);
-    inspectScanned(f);
+    void inspectScanned(f);
+    void inspectEmail(f);
+  };
+
+  const handleExtractEmailAttachments = async () => {
+    if (!sourceFile) return;
+    setExtractingAttachments(true);
+    try {
+      const res = await apiPost<ConvertResponse & { attachment_count?: number }>(
+        '/api/email/extract-attachments',
+        { file_path: sourceFile.filePath },
+      );
+      const outName = res.filename || 'attachments.zip';
+      const sf = addSessionFile({
+        filePath: res.result_path || outName,
+        filename: outName,
+        previewUrl: buildPreviewUrl(outName),
+        downloadUrl: res.download_url || buildDownloadUrl(outName),
+        sourceLabel: 'Tệp đính kèm Email (.ZIP)',
+      });
+      setOutputSession(sf);
+      toast.success('Tách tệp đính kèm thành công', `${res.attachment_count ?? ''} tệp -> ${outName}`);
+    } catch (err) {
+      toast.error('Lỗi tách đính kèm', err instanceof Error ? err.message : String(err));
+    } finally {
+      setExtractingAttachments(false);
+    }
   };
 
   const handleBatchUpload = async (fileList: FileList | null) => {
@@ -281,13 +344,14 @@ export function UniversalConverterPage() {
 
       {convMode === 'single' ? (
         <FileDropZone
-          label="Tài liệu nguồn (PDF, Word, PowerPoint, Markdown, HTML, Excel, CSV, JSON)"
-          accept=".pdf,.docx,.pptx,.md,.markdown,.html,.htm,.xlsx,.xls,.xlsm,.csv,.json"
+          label="Tài liệu nguồn (PDF, Word, PowerPoint, MD, HTML, Excel/XLSB, CSV, JSON, Email .EML/.MSG)"
+          accept=".pdf,.docx,.pptx,.md,.markdown,.html,.htm,.xlsx,.xls,.xlsm,.xlsb,.csv,.json,.eml,.msg"
           selectedFile={sourceFile}
           onFileSelected={handleSelectFile}
           onClear={() => {
             setSourceFile(null);
             setIsScannedPdf(false);
+            setEmailMeta(null);
           }}
           sourceLabel="Chuyển đổi đa năng"
         />
@@ -303,7 +367,7 @@ export function UniversalConverterPage() {
               <input
                 type="file"
                 multiple
-                accept=".pdf,.docx,.pptx,.md,.markdown,.html,.htm,.xlsx,.xls,.xlsm,.csv,.json"
+                accept=".pdf,.docx,.pptx,.md,.markdown,.html,.htm,.xlsx,.xls,.xlsm,.xlsb,.csv,.json,.eml,.msg"
                 className="hidden"
                 onChange={(e) => {
                   void handleBatchUpload(e.target.files);
@@ -358,6 +422,45 @@ export function UniversalConverterPage() {
           )}
         </div>
       )}
+
+      {emailMeta ? (
+        <div className="space-y-2 rounded-xl border border-indigo-200/90 bg-indigo-50/60 px-3 py-2.5 text-xs text-slate-800 dark:border-indigo-900/70 dark:bg-indigo-950/30 dark:text-slate-200">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-indigo-800 dark:text-indigo-300">
+              <Mail className="h-4 w-4 shrink-0" />
+              <span className="truncate">{emailMeta.subject || '(Email không tiêu đề)'}</span>
+            </div>
+            {(emailMeta.attachment_count ?? 0) > 0 ? (
+              <Button
+                size="sm"
+                variant="outline"
+                loading={extractingAttachments}
+                onClick={() => void handleExtractEmailAttachments()}
+              >
+                <Paperclip className="h-3.5 w-3.5" />
+                Tách {emailMeta.attachment_count} đính kèm (.ZIP)
+              </Button>
+            ) : null}
+          </div>
+          <div className="grid grid-cols-1 gap-1 text-[11px] text-slate-600 dark:text-slate-300 sm:grid-cols-2">
+            <div className="truncate"><span className="font-medium">Từ:</span> {emailMeta.from || '—'}</div>
+            <div className="truncate"><span className="font-medium">Đến:</span> {emailMeta.to || '—'}</div>
+          </div>
+          {emailMeta.attachments && emailMeta.attachments.length > 0 ? (
+            <div className="flex flex-wrap gap-1 pt-0.5">
+              {emailMeta.attachments.slice(0, 6).map((att) => (
+                <span
+                  key={att.filename}
+                  className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-white px-2 py-0.5 text-[10.5px] text-slate-700 dark:border-indigo-800 dark:bg-slate-900 dark:text-slate-300"
+                >
+                  <Paperclip className="h-2.5 w-2.5 text-indigo-500" />
+                  {att.filename}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {isScannedPdf ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">

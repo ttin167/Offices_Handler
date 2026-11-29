@@ -116,6 +116,7 @@ export function ExcelPowerSuitePage() {
   const [valueCols, setValueCols] = useState('');
   const [aggFunc, setAggFunc] = useState('SUM');
   const [chartType, setChartType] = useState('bar');
+  const [pivotMode, setPivotMode] = useState<'formula' | 'native'>('formula');
   const [pivotSourceSheet, setPivotSourceSheet] = useState('');
 
   const [leftKey, setLeftKey] = useState('');
@@ -145,6 +146,7 @@ export function ExcelPowerSuitePage() {
   const [finProtectPwd, setFinProtectPwd] = useState('');
   const [finUnprotect, setFinUnprotect] = useState(false);
   const [finAllSheets, setFinAllSheets] = useState(true);
+  const [fileOpenPwd, setFileOpenPwd] = useState('');
 
   const [running, setRunning] = useState(false);
   const [outputSession, setOutputSession] = useState<SessionFile | null>(null);
@@ -153,7 +155,7 @@ export function ExcelPowerSuitePage() {
 
   useEffect(() => {
     const hf = consumeHandoffFile();
-    if (hf && ['xlsx', 'xlsm', 'xls', 'csv'].includes(hf.ext.toLowerCase())) {
+    if (hf && ['xlsx', 'xlsm', 'xls', 'xlsb', 'csv'].includes(hf.ext.toLowerCase())) {
       setPrimaryFile(sessionFileToSelected(hf));
     }
   }, [consumeHandoffFile]);
@@ -300,6 +302,7 @@ export function ExcelPowerSuitePage() {
             value_cols: valueCols.trim() || undefined,
             agg_func: aggFunc,
             chart_type: chartType,
+            pivot_mode: pivotMode,
             source_sheet: pivotSourceSheet.trim() || undefined,
           },
           'Tạo Pivot & Biểu đồ Excel',
@@ -486,9 +489,9 @@ export function ExcelPowerSuitePage() {
             ? 'Tệp Excel gốc (Phiên bản 1)'
             : tab === 'xlookup_join' || tab === 'reconcile'
               ? 'Bảng tính chính (Bảng Trái)'
-              : 'Tệp Excel nguồn (.xlsx / .xls / .xlsm)'
+              : 'Tệp Excel nguồn (.xlsx / .xls / .xlsm / .xlsb)'
         }
-        accept=".xlsx,.xlsm,.xls"
+        accept=".xlsx,.xlsm,.xls,.xlsb"
         selectedFile={primaryFile}
         onFileSelected={(f) => {
           setPrimaryFile(f);
@@ -566,6 +569,8 @@ export function ExcelPowerSuitePage() {
           setAggFunc,
           chartType,
           setChartType,
+          pivotMode,
+          setPivotMode,
           pivotSourceSheet,
           setPivotSourceSheet,
           leftKey,
@@ -621,6 +626,31 @@ export function ExcelPowerSuitePage() {
           setFinUnprotect,
           finAllSheets,
           setFinAllSheets,
+          fileOpenPwd,
+          setFileOpenPwd,
+          lockRunning: running,
+          onUnlockOpenFile: () => {
+            if (!primaryFile || !fileOpenPwd.trim()) {
+              toast.warning('Thiếu tệp hoặc mật khẩu mở khóa');
+              return;
+            }
+            void executePower(
+              '/api/xlsx/unlock',
+              { file_path: primaryFile.filePath, password: fileOpenPwd },
+              'Mở khóa tệp Excel mã hóa',
+            );
+          },
+          onLockOpenFile: () => {
+            if (!primaryFile || !fileOpenPwd.trim()) {
+              toast.warning('Thiếu tệp hoặc mật khẩu khóa tệp');
+              return;
+            }
+            void executePower(
+              '/api/xlsx/protect-open',
+              { file_path: primaryFile.filePath, password: fileOpenPwd },
+              'Khóa mật khẩu mở tệp Excel',
+            );
+          },
         }}
       />
     </div>

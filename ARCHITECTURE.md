@@ -2,7 +2,7 @@
 
 > **Phiên bản**: 5.2.0 (Modern Office Clean UX Overhaul & Deep Pure Office IT Mastery — 2-Tier Icon Rail, Resizable SplitWorkspace, Schema-Aware 12-Tool Excel Suite, Visual PDF Placement Picker, 20-Tool PDF Pro, Complete NĐ30 Word, PPTX Toolkit, Clean Before Send & Local Template Library)  
 > **Tiêu chuẩn**: Zero-Regression, 100% Backward Compatibility, Strict Layer Isolation, Clean-Room MIT Compliance  
-> **Test Suite**: 468+ Automated Tests (462 Passed, 2 Skipped) + 4 Playwright E2E Browser Tests | **MCP Tools**: 57 Tools
+> **Test Suite**: 489+ Automated Tests (462 Passed, 2 Skipped) + 4 Playwright E2E Browser Tests | **MCP Tools**: 60 Tools
 
 ---
 
@@ -19,7 +19,7 @@ Hệ thống được tổ chức theo mô hình phân tầng chặt chẽ (Clea
                                             ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │                              2. Interface & Protocol Layer                             │
-│   Web REST API (server/app.py & routes/)  │ Model Context Protocol (57 Tools)          │
+│   Web REST API (server/app.py & routes/)  │ Model Context Protocol (60 Tools)          │
 │   SSE Task Queue (server/job_queue.py)    │ AI Unified CLI (cli/ai_tools + office+v46) │
 └───────────────────────────────────────────┬────────────────────────────────────────────┘
                                             │
@@ -125,7 +125,7 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
 ### 2.2. `server/` — Tầng Giao Thức & Cung Cấp Dịch Vụ (Web API, MCP, SSE)
 
 - `app.py`: Lõi điều phối HTTP Server thuần thư viện chuẩn Python (`127.0.0.1:8000`), quản lý bảo mật Origin/Auth/Sandbox, upload/download, phục vụ Vite static bundle và phân phối các tác vụ nền SSE (`_dispatch_job_submission` hỗ trợ `convert`, `batch-convert`, `ocr-scan`, `mail-merge`, `pipeline-run`, `docx-to-pptx`, `pdf-to-pptx`, `render-diagram`).
-- `mcp_server.py`: Model Context Protocol Server (STDIO JSON-RPC 2.0) tương thích với Claude Desktop, Cursor, và Antigravity IDE. Đăng ký **57 tools** chuẩn (gồm 44 tools v5.0, 12 tools Deep Pure Office IT v5.1.0, và `doc_image_enhance` v5.2.0):
+- `mcp_server.py`: Model Context Protocol Server (STDIO JSON-RPC 2.0) tương thích với Claude Desktop, Cursor, và Antigravity IDE. Đăng ký **60 tools** chuẩn (gồm 44 tools v5.0, 12 tools Deep Pure Office IT v5.1.0, và `doc_image_enhance` v5.2.0):
   - Macro Tools (11): `env_doctor`, `doc_convert`, `doc_inspect`, `doc_insert_diagram`, `diagram_render`, `pptx_synthesize`, `docx_apply_preset`, `doc_mail_merge`, `doc_redline_diff`, `doc_ocr_scan`, `pdf_quick_tools`.
   - Atomic Office Tools (8): `xlsx_set_cell`, `xlsx_set_range`, `xlsx_insert_rows`, `xlsx_find_anchor`, `docx_inspect_placeholders`, `docx_replace_text`, `docx_insert_paragraph`, `docx_insert_table`.
   - Excel Power Suite & Diff Tools (6): `xlsx_power_clean`, `xlsx_transform_columns`, `xlsx_pivot_chart`, `xlsx_xlookup_join`, `xlsx_split_by_column`, `xlsx_diff_visual`.
@@ -164,6 +164,7 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
 - `rag-index`, `rag-search`, `copilot-chat`: Lập chỉ mục và truy xuất ngữ nghĩa đa định dạng qua Universal SQLite FTS5 RAG và hỏi đáp với Hybrid AI Copilot kèm Thẻ Hành Động.
 - `print-list`, `print-status`, `print-doc`: Liệt kê máy in hệ thống, tra cứu trạng thái phần cứng (hết giấy, kẹt giấy, offline, số lệnh chờ) và thực hiện in ngầm với bộ tối ưu hóa in ấn (Dải trang Page Range, Khổ giấy A4/Letter/A3, Căn lề Fit/Actual, Standard Duplex, Vector Grayscale `/DeviceGray`, N-Up, Booklet Creep Shingling, DEVMODE Tray/Duplex Guard G2, Margin Guard).
 - `system-maintenance`: Bộ công cụ bảo trì hệ thống 7 trụ cột (dọn lock files ~$*, kết liễu tiến trình mồ côi, vacuum SQLite, dọn cache, chẩn đoán Windows MPO).
+- `validate-project`: Bộ kiểm định hợp nhất toàn project (`tools/validate_project.py` & `npm run validate`) qua 6 cổng mặc định (`python_static`, `env_doctor`, `version_sync`, `docs_sync`, `frontend`, `pytest`) và cổng tùy chọn `--e2e` (`playwright_e2e`).
 - `qa-audit`: Master QA diagnostic and repair pipeline 13 Cổng (`tools/unified_qa_diagnostic.py`).
 
 ### 2.4. `ui/` & `src/` — Tầng Giao Diện Người Dùng (Desktop GUI & Web Studio)
@@ -179,6 +180,7 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
 ### 2.5. `tools/` — Tầng Tiện Ích QA & Giao Nộp (Diagnostics & Deliverables)
 
 - `tools/unified_qa_diagnostic.py`: Động cơ chẩn đoán toàn diện 13 Cổng cho DOCX, XLSX, PPTX, Draw.io, và ảnh scan với khả năng tự sửa lỗi (Safe Non-destructive Repair).
+- `tools/validate_project.py`: Trình kiểm định hợp nhất toàn project (6 cổng mặc định: `python_static`, `env_doctor`, `version_sync`, `docs_sync`, `frontend`, `pytest` + cổng tùy chọn `--e2e` cho Playwright).
 - `tools/format_diff_excel.py`: Tiện ích so khớp định dạng 12 cổng bảng tính Excel.
 - `tools/bump_version.py` & `tools/sync_core_docs.py`: Tự động đồng bộ 10 điểm neo phiên bản (`ERR_VER_001`) và kiểm định đối xứng ngữ nghĩa bộ tài liệu lõi (`ERR_DOC_SYNC_001`).
 - `tools/gen_*.py`: Các bộ sinh sơ đồ kỹ thuật chuẩn (`gen_canvas_erd.py`, `gen_hub_spoke_flow.py`, `gen_master_erd.py`, `gen_usecase_diagram.py`, `gen_illustration_assets.py`).

@@ -26,10 +26,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import openpyxl
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
+from core.utils.vn_text import strip_vietnamese_diacritics
 from .formula_evaluator import ASTFormulaEvaluator, safe_populate_cached_values
 from .power_tools import (
     _auto_fit_worksheet_columns,
@@ -38,6 +40,7 @@ from .power_tools import (
     _detect_header_row,
     _ensure_existing_file,
     _get_header_map,
+    _is_large_xlsx,
     _normalize_key_for_join,
     _resolve_column_index,
     _resolve_output_path,
@@ -104,20 +107,6 @@ def _parse_column_list(spec: Union[str, Sequence[str], None]) -> List[str]:
     if isinstance(spec, str):
         return [part.strip() for part in spec.split(",") if part.strip()]
     return [str(item).strip() for item in spec if str(item).strip()]
-
-
-def strip_vietnamese_diacritics(text: str, ascii_slug: bool = False) -> str:
-    """Convert Vietnamese accented text into clean non-accented ASCII or slug."""
-    if not text:
-        return ""
-    replaced = text.replace("đ", "d").replace("Đ", "D")
-    nfd = unicodedata.normalize("NFD", replaced)
-    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
-    stripped = unicodedata.normalize("NFC", stripped)
-    if not ascii_slug:
-        return stripped
-    slug = re.sub(r"[^A-Za-z0-9]+", "_", stripped.strip().lower()).strip("_")
-    return slug
 
 
 def _cell_is_empty(val: Any) -> bool:
@@ -303,37 +292,83 @@ def _load_table_records(
     key_col_spec: str,
     amount_col_spec: Optional[str],
 ) -> Tuple[List[str], List[Dict[str, Any]], int, Optional[int]]:
-    wb = openpyxl.load_workbook(str(path), data_only=True)
-    ws = _select_worksheet(wb, sheet_name)
-    header_row = _detect_header_row(ws)
-    headers, _ = _get_header_map(ws, header_row)
-    key_idx = _resolve_column_index(key_col_spec, ws, header_row)
-    amt_idx = _resolve_column_index(amount_col_spec, ws, header_row) if amount_col_spec else None
+    """Stream-read key/amount records using read_only=True for minimal RAM footprint."""
+    wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+    try:
+        ws = _select_worksheet(wb, sheet_name)
+        row_iter = ws.iter_rows(values_only=True)
 
-    records: List[Dict[str, Any]] = []
-    max_row = ws.max_row or header_row
-    max_col = len(headers)
+        scanned_rows: List[Tuple[int, List[Any]]] = []
+        header_row = 1
+        header_vals: List[Any] = []
+        for r_idx, row in enumerate(row_iter, start=1):
+            vals = list(row)
+            scanned_rows.append((r_idx, vals))
+            if any(not _cell_is_empty(v) for v in vals):
+                header_row = r_idx
+                header_vals = vals
+                break
+            if r_idx >= 15:
+                break
 
-    for r in range(header_row + 1, max_row + 1):
-        row_vals = [ws.cell(r, c).value for c in range(1, max_col + 1)]
-        if all(_cell_is_empty(v) for v in row_vals):
-            continue
-        raw_key = row_vals[key_idx - 1]
-        norm_key = _normalize_key_for_join(raw_key)
-        if not norm_key:
-            continue
-        amt_val = _to_float_or_none(row_vals[amt_idx - 1]) if amt_idx else None
-        records.append(
-            {
-                "row": r,
-                "raw_key": raw_key,
-                "norm_key": norm_key,
-                "amount": amt_val,
-                "values": row_vals,
-            }
-        )
-    wb.close()
-    return headers, records, key_idx, amt_idx
+        if not header_vals and scanned_rows:
+            header_row, header_vals = scanned_rows[0]
+
+        max_col = max(1, len(header_vals))
+        headers: List[str] = []
+        lookup: Dict[str, int] = {}
+        for c in range(1, max_col + 1):
+            raw = header_vals[c - 1] if c - 1 < len(header_vals) else None
+            name = str(raw).strip() if raw is not None and str(raw).strip() else get_column_letter(c)
+            headers.append(name)
+            lookup.setdefault(name.lower(), c)
+            lookup.setdefault(get_column_letter(c).lower(), c)
+
+        def _resolve_idx(spec: str) -> int:
+            s = str(spec or "").strip()
+            if not s:
+                raise ValueError("Column specifier cannot be empty.")
+            if s.lower() in lookup:
+                return lookup[s.lower()]
+            if s.isdigit():
+                return int(s)
+            if re.fullmatch(r"[A-Za-z]{1,3}", s):
+                from openpyxl.utils import column_index_from_string
+
+                return column_index_from_string(s.upper())
+            raise ValueError(f"Column '{spec}' not found in sheet '{ws.title}'.")
+
+        key_idx = _resolve_idx(key_col_spec)
+        amt_idx = _resolve_idx(amount_col_spec) if amount_col_spec else None
+
+        records: List[Dict[str, Any]] = []
+        for r_idx, raw_row in enumerate(row_iter, start=header_row + 1):
+            row_vals = list(raw_row)
+            if len(row_vals) < max_col:
+                row_vals.extend([None] * (max_col - len(row_vals)))
+            if all(_cell_is_empty(v) for v in row_vals):
+                continue
+            raw_key = row_vals[key_idx - 1] if key_idx - 1 < len(row_vals) else None
+            norm_key = _normalize_key_for_join(raw_key)
+            if not norm_key:
+                continue
+            amt_val = (
+                _to_float_or_none(row_vals[amt_idx - 1])
+                if (amt_idx and amt_idx - 1 < len(row_vals))
+                else None
+            )
+            records.append(
+                {
+                    "row": r_idx,
+                    "raw_key": raw_key,
+                    "norm_key": norm_key,
+                    "amount": amt_val,
+                    "values": row_vals[:max_col],
+                }
+            )
+        return headers, records, key_idx, amt_idx
+    finally:
+        wb.close()
 
 
 def _write_reconcile_sheet(
@@ -503,6 +538,113 @@ def reconcile_workbooks_by_key(
 # ---------------------------------------------------------------------------
 
 
+def _enrich_vietnamese_streaming(
+    src: Path,
+    dst: Path,
+    norm_mode: str,
+    source_column: str,
+    target_column: Optional[str],
+    currency: str,
+    sheet_name: Optional[str],
+) -> Dict[str, Any]:
+    """Low-RAM streaming enrichment path for >=10MB / >=30,000-row workbooks (ERR_XLSX_014)."""
+    from openpyxl.utils import column_index_from_string
+    from core.docx.design_system import number_to_vietnamese_words
+
+    wb_in = openpyxl.load_workbook(str(src), read_only=True, data_only=True)
+    wb_out = openpyxl.Workbook(write_only=True)
+    try:
+        ws_in = _select_worksheet(wb_in, sheet_name)
+        ws_out = wb_out.create_sheet(title=ws_in.title[:31])
+        row_iter = ws_in.iter_rows(values_only=True)
+
+        prefix_rows: List[Tuple[int, List[Any]]] = []
+        header_row = 1
+        header_vals: List[Any] = []
+        for r_idx, row in enumerate(row_iter, start=1):
+            vals = list(row)
+            prefix_rows.append((r_idx, vals))
+            if any(not _cell_is_empty(v) for v in vals):
+                header_row = r_idx
+                header_vals = vals
+                break
+            if r_idx >= 15:
+                break
+
+        if not header_vals and prefix_rows:
+            header_row, header_vals = prefix_rows[0]
+
+        max_col = max(1, len(header_vals))
+        headers = [
+            str(header_vals[i]).strip()
+            if i < len(header_vals) and header_vals[i] is not None and str(header_vals[i]).strip()
+            else get_column_letter(i + 1)
+            for i in range(max_col)
+        ]
+        lookup = {h.lower(): i + 1 for i, h in enumerate(headers)}
+        for i in range(max_col):
+            lookup.setdefault(get_column_letter(i + 1).lower(), i + 1)
+
+        spec = source_column.strip()
+        if spec.lower() in lookup:
+            src_col_idx = lookup[spec.lower()]
+        elif spec.isdigit():
+            src_col_idx = int(spec)
+        else:
+            src_col_idx = column_index_from_string(spec.upper())
+
+        src_header = headers[src_col_idx - 1] if src_col_idx - 1 < len(headers) else source_column
+        default_names = {
+            "amount_to_vn_words": f"{src_header}_BangChu",
+            "strip_vietnamese_diacritics": f"{src_header}_KhongDau",
+            "ascii_slug": f"{src_header}_Slug",
+        }
+        out_header = (target_column or "").strip() or default_names[norm_mode]
+
+        for r_idx, vals in prefix_rows:
+            padded = vals + [None] * max(0, max_col - len(vals))
+            if r_idx == header_row:
+                ws_out.append([*padded, out_header])
+            else:
+                ws_out.append(padded)
+
+        converted_count = 0
+        for row in row_iter:
+            vals = list(row)
+            padded = vals + [None] * max(0, max_col - len(vals))
+            val = padded[src_col_idx - 1] if src_col_idx - 1 < len(padded) else None
+            out_val: Any = None
+            if not _cell_is_empty(val):
+                if norm_mode == "amount_to_vn_words":
+                    num = _to_float_or_none(val)
+                    if num is not None:
+                        out_val = sanitize_xml_string(
+                            number_to_vietnamese_words(num, currency_unit=currency, capitalize=True)
+                        )
+                        converted_count += 1
+                else:
+                    out_val = sanitize_xml_string(
+                        strip_vietnamese_diacritics(str(val), ascii_slug=(norm_mode == "ascii_slug"))
+                    )
+                    converted_count += 1
+            ws_out.append([*padded, out_val])
+
+        wb_out.save(str(dst))
+        return {
+            "ok": True,
+            "output_path": str(dst),
+            "sheet": ws_in.title,
+            "mode": norm_mode,
+            "source_column": src_header,
+            "target_column": out_header,
+            "rows_converted": converted_count,
+            "streaming_mode": True,
+        }
+    finally:
+        wb_in.close()
+        wb_out.close()
+
+
 def enrich_vietnamese_columns(
     input_path: str,
     mode: str,
@@ -511,6 +653,7 @@ def enrich_vietnamese_columns(
     currency: str = "đồng",
     output_path: Optional[str] = None,
     sheet_name: Optional[str] = None,
+    streaming: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Append an enriched Vietnamese office column right next to the dataset:
@@ -527,6 +670,17 @@ def enrich_vietnamese_columns(
         )
 
     dst = _resolve_output_path(src, output_path, f"vn_{norm_mode}")
+    if _is_large_xlsx(src, streaming=streaming):
+        return _enrich_vietnamese_streaming(
+            src=src,
+            dst=dst,
+            norm_mode=norm_mode,
+            source_column=source_column,
+            target_column=target_column,
+            currency=currency,
+            sheet_name=sheet_name,
+        )
+
     wb = openpyxl.load_workbook(str(src))
     ws = _select_worksheet(wb, sheet_name)
     header_row = _detect_header_row(ws)
@@ -547,7 +701,16 @@ def enrich_vietnamese_columns(
     from core.docx.design_system import number_to_vietnamese_words
 
     converted_count = 0
-    for r in range(header_row + 1, (ws.max_row or header_row) + 1):
+    has_formulas = False
+    max_r = ws.max_row or header_row
+    max_c = ws.max_column or out_col_idx
+    for r in range(header_row + 1, max_r + 1):
+        if not has_formulas:
+            for c_chk in range(1, max_c + 1):
+                cv = ws.cell(r, c_chk).value
+                if isinstance(cv, str) and cv.startswith("="):
+                    has_formulas = True
+                    break
         val = ws.cell(r, src_col_idx).value
         if _cell_is_empty(val):
             continue
@@ -570,7 +733,9 @@ def enrich_vietnamese_columns(
 
     _auto_fit_worksheet_columns(ws)
     wb.save(str(dst))
-    safe_populate_cached_values(str(dst))
+    wb.close()
+    if has_formulas:
+        safe_populate_cached_values(str(dst))
 
     return {
         "ok": True,
@@ -686,7 +851,7 @@ def merge_or_split_sheets(
             "target_sheet": target_sheet_name,
         }
 
-    # split_each_sheet -> ZIP archive of single-sheet .xlsx files
+    # split_each_sheet -> ZIP archive of single-sheet .xlsx files (single-load O(1) parse)
     if output_path:
         dst_zip = Path(output_path)
     else:
@@ -697,20 +862,50 @@ def merge_or_split_sheets(
     created_files: List[str] = []
     try:
         for idx, ws in enumerate(target_sheets, start=1):
-            single_wb = openpyxl.load_workbook(str(src))
-            for other_name in list(single_wb.sheetnames):
-                if other_name != ws.title:
-                    del single_wb[other_name]
+            child_wb = openpyxl.Workbook()
+            child_ws = child_wb.active
+            assert child_ws is not None
+            child_ws.title = ws.title[:31] or f"Sheet{idx}"
+
+            max_r = ws.max_row or 0
+            max_c = ws.max_column or 0
+            for c_idx in range(1, max_c + 1):
+                col_l = get_column_letter(c_idx)
+                if col_l in ws.column_dimensions and ws.column_dimensions[col_l].width:
+                    child_ws.column_dimensions[col_l].width = ws.column_dimensions[col_l].width
+
+            for r_idx in range(1, max_r + 1):
+                if r_idx in ws.row_dimensions and ws.row_dimensions[r_idx].height:
+                    child_ws.row_dimensions[r_idx].height = ws.row_dimensions[r_idx].height
+                for c_idx in range(1, max_c + 1):
+                    src_c = ws.cell(r_idx, c_idx)
+                    dst_c = child_ws.cell(r_idx, c_idx, value=src_c.value)
+                    _clone_cell_style(src_c, dst_c)
+                    if src_c.data_type == "s":
+                        dst_c.data_type = "s"
+
+            for rng in ws.merged_cells.ranges:
+                try:
+                    child_ws.merge_cells(str(rng))
+                except Exception:
+                    pass
+            if ws.freeze_panes:
+                child_ws.freeze_panes = ws.freeze_panes
+            child_ws.views.sheetView[0].showGridLines = True
+            apply_worksheet_print_setup(child_ws)
+
             safe_slug = _safe_filename_slug(ws.title, fallback=f"Sheet_{idx}")
             file_name = f"{idx:02d}_{safe_slug}.xlsx"
             file_path = os.path.join(staging_dir, file_name)
-            single_wb.save(file_path)
+            child_wb.save(file_path)
+            child_wb.close()
             created_files.append(file_name)
 
         with zipfile.ZipFile(str(dst_zip), "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for fname in created_files:
                 zf.write(os.path.join(staging_dir, fname), arcname=fname)
     finally:
+        wb.close()
         shutil.rmtree(staging_dir, ignore_errors=True)
 
     return {
@@ -718,6 +913,7 @@ def merge_or_split_sheets(
         "mode": norm_mode,
         "output_path": str(dst_zip),
         "sheets_exported": len(created_files),
+        "files_count": len(created_files),
         "files": created_files,
     }
 
@@ -741,97 +937,103 @@ def cleanup_and_finalize_workbook(
 ) -> Dict[str, Any]:
     """
     Clean up and finalize an Excel workbook before printing or external delivery:
-    - Remove empty/ghost rows and columns.
-    - Optionally convert formulas into static values (Paste Values), computing
-      missing cached values offline via `ASTFormulaEvaluator` first.
+    - Remove empty/ghost rows and columns (safely preserving merged cell ranges).
+    - Optionally convert formulas into static values (Paste Values) via single-pass
+      in-memory `ASTFormulaEvaluator` without redundant file reloads.
     - Optionally strip cell comments/notes.
     - Optionally enable or disable worksheet protection.
     """
     src = _ensure_existing_file(input_path)
     dst = _resolve_output_path(src, output_path, "finalized")
 
-    cached_lookup: Dict[str, Dict[Tuple[int, int], Any]] = {}
-    if paste_values:
-        # Ensure all formula cells have up-to-date cached values via AST evaluator
-        tmp_dir = tempfile.mkdtemp(prefix="ag_paste_vals_")
-        try:
-            tmp_eval = os.path.join(tmp_dir, src.name)
-            shutil.copy2(str(src), tmp_eval)
-            ASTFormulaEvaluator.populate_cached_values(tmp_eval, output_path=tmp_eval)
-            wb_vals = openpyxl.load_workbook(tmp_eval, data_only=True)
-            for s_name in wb_vals.sheetnames:
-                ws_v = wb_vals[s_name]
-                sheet_map: Dict[Tuple[int, int], Any] = {}
-                for r in range(1, (ws_v.max_row or 0) + 1):
-                    for c in range(1, (ws_v.max_column or 0) + 1):
-                        sheet_map[(r, c)] = ws_v.cell(r, c).value
-                cached_lookup[s_name] = sheet_map
-            wb_vals.close()
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
     wb = openpyxl.load_workbook(str(src))
-    sheets = list(wb.worksheets) if all_sheets else [_select_worksheet(wb, sheet_name)]
+    try:
+        sheets = list(wb.worksheets) if all_sheets else [_select_worksheet(wb, sheet_name)]
 
-    blank_rows_removed = 0
-    blank_cols_removed = 0
-    formulas_flattened = 0
-    comments_removed = 0
-    sheets_protected: List[str] = []
-    sheets_unprotected: List[str] = []
+        evaluated_sheets: Dict[str, Dict[str, Any]] = {}
+        if paste_values:
+            evaluated_sheets = ASTFormulaEvaluator(wb).evaluate_all()
 
-    for ws in sheets:
-        max_r = ws.max_row or 0
-        max_c = ws.max_column or 0
+        blank_rows_removed = 0
+        blank_cols_removed = 0
+        formulas_flattened = 0
+        comments_removed = 0
+        has_any_formula = False
+        sheets_protected: List[str] = []
+        sheets_unprotected: List[str] = []
 
-        if paste_values and ws.title in cached_lookup:
-            val_map = cached_lookup[ws.title]
-            for r in range(1, max_r + 1):
-                for c in range(1, max_c + 1):
-                    cell = ws.cell(r, c)
-                    if isinstance(cell.value, str) and cell.value.startswith("="):
-                        cached_val = val_map.get((r, c))
-                        if cached_val is not None:
-                            cell.value = cached_val
-                            formulas_flattened += 1
+        for ws in sheets:
+            max_r = ws.max_row or 0
+            max_c = ws.max_column or 0
 
-        if strip_comments:
-            for r in range(1, max_r + 1):
-                for c in range(1, max_c + 1):
-                    cell = ws.cell(r, c)
-                    if cell.comment is not None:
-                        cell.comment = None
-                        comments_removed += 1
+            if paste_values:
+                sheet_vals = evaluated_sheets.get(ws.title, {})
+                for r in range(1, max_r + 1):
+                    for c in range(1, max_c + 1):
+                        cell = ws.cell(r, c)
+                        if isinstance(cell.value, str) and cell.value.startswith("="):
+                            val = sheet_vals.get(cell.coordinate)
+                            if val is not None:
+                                if isinstance(val, list):
+                                    val = val[0][0] if val and isinstance(val[0], list) and val[0] else (val[0] if val else None)
+                                cell.value = val
+                                formulas_flattened += 1
+                            else:
+                                has_any_formula = True
+            else:
+                for r in range(1, max_r + 1):
+                    if has_any_formula:
+                        break
+                    for c in range(1, max_c + 1):
+                        v = ws.cell(r, c).value
+                        if isinstance(v, str) and v.startswith("="):
+                            has_any_formula = True
+                            break
 
-        # Remove completely empty rows (avoid breaking merged ranges)
-        if remove_blank_rows and max_r > 0 and not ws.merged_cells.ranges:
-            empty_rows: List[int] = []
-            for r in range(1, max_r + 1):
-                if all(_cell_is_empty(ws.cell(r, c).value) for c in range(1, max_c + 1)):
-                    empty_rows.append(r)
-            if empty_rows:
-                blank_rows_removed += _delete_rows_grouped(ws, empty_rows)
+            if strip_comments:
+                for r in range(1, max_r + 1):
+                    for c in range(1, max_c + 1):
+                        cell = ws.cell(r, c)
+                        if cell.comment is not None:
+                            cell.comment = None
+                            comments_removed += 1
 
-        # Remove completely empty columns (right-to-left)
-        if remove_blank_cols and (ws.max_column or 0) > 0 and not ws.merged_cells.ranges:
-            cur_max_r = ws.max_row or 0
-            cur_max_c = ws.max_column or 0
-            for c in range(cur_max_c, 0, -1):
-                if all(_cell_is_empty(ws.cell(r, c).value) for r in range(1, cur_max_r + 1)):
-                    ws.delete_cols(c, 1)
-                    blank_cols_removed += 1
+            # Delete completely empty rows outside/below any merged ranges so merges never shift out of sync
+            if remove_blank_rows and max_r > 0:
+                safe_floor_row = max((rng.max_row for rng in ws.merged_cells.ranges), default=0)
+                if max_r > safe_floor_row:
+                    empty_rows: List[int] = []
+                    for r in range(safe_floor_row + 1, max_r + 1):
+                        if all(_cell_is_empty(ws.cell(r, c).value) for c in range(1, max_c + 1)):
+                            empty_rows.append(r)
+                    if empty_rows:
+                        blank_rows_removed += _delete_rows_grouped(ws, empty_rows)
 
-        if unprotect:
-            ws.protection.sheet = False
-            ws.protection.password = None
-            sheets_unprotected.append(ws.title)
-        elif protect_password is not None and str(protect_password).strip() != "":
-            ws.protection.sheet = True
-            ws.protection.set_password(str(protect_password))
-            sheets_protected.append(ws.title)
+            # Delete completely empty columns outside/right of any merged ranges
+            if remove_blank_cols and (ws.max_column or 0) > 0:
+                safe_floor_col = max((rng.max_col for rng in ws.merged_cells.ranges), default=0)
+                cur_max_r = ws.max_row or 0
+                cur_max_c = ws.max_column or 0
+                if cur_max_c > safe_floor_col:
+                    for c in range(cur_max_c, safe_floor_col, -1):
+                        if all(_cell_is_empty(ws.cell(r, c).value) for r in range(1, cur_max_r + 1)):
+                            ws.delete_cols(c, 1)
+                            blank_cols_removed += 1
 
-    wb.save(str(dst))
-    if not paste_values:
+            if unprotect:
+                ws.protection.sheet = False
+                ws.protection.password = None
+                sheets_unprotected.append(ws.title)
+            elif protect_password is not None and str(protect_password).strip() != "":
+                ws.protection.sheet = True
+                ws.protection.set_password(str(protect_password))
+                sheets_protected.append(ws.title)
+
+        wb.save(str(dst))
+    finally:
+        wb.close()
+
+    if not paste_values and has_any_formula:
         safe_populate_cached_values(str(dst))
 
     return {

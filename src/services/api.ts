@@ -14,6 +14,42 @@ import type {
   UploadResponse,
 } from '../types/api';
 
+const SESSION_STORAGE_KEY = 'ag_session_token';
+
+export function getSessionToken(): string {
+  if (typeof window === 'undefined') {
+    return '';
+  }
+  try {
+    const hash = window.location.hash || '';
+    const m = hash.match(/ag_token=([A-Za-z0-9_-]+)/);
+    if (m && m[1]) {
+      window.sessionStorage.setItem(SESSION_STORAGE_KEY, m[1]);
+      const cleanedHash = hash.replace(/&?ag_token=[A-Za-z0-9_-]+/, '').replace(/^#&/, '#');
+      const nextUrl = `${window.location.pathname}${window.location.search}${cleanedHash === '#' ? '' : cleanedHash}`;
+      window.history.replaceState(null, '', nextUrl);
+      return m[1];
+    }
+    const meta = document.querySelector('meta[name="ag-session-token"]');
+    const metaToken = meta?.getAttribute('content')?.trim() || '';
+    if (metaToken) {
+      window.sessionStorage.setItem(SESSION_STORAGE_KEY, metaToken);
+      return metaToken;
+    }
+    return window.sessionStorage.getItem(SESSION_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function buildAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const token = getSessionToken();
+  if (token) {
+    return { ...extra, 'X-Session-Token': token };
+  }
+  return { ...extra };
+}
+
 async function parseErrorMessage(response: Response): Promise<string> {
   try {
     const data = (await response.json()) as { error?: string; message?: string };
@@ -24,7 +60,11 @@ async function parseErrorMessage(response: Response): Promise<string> {
 }
 
 export async function apiGet<T>(url: string): Promise<T> {
-  const response = await fetch(url, { method: 'GET' });
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: buildAuthHeaders(),
+    credentials: 'same-origin',
+  });
   if (!response.ok) {
     throw new Error(await parseErrorMessage(response));
   }
@@ -34,7 +74,8 @@ export async function apiGet<T>(url: string): Promise<T> {
 export async function apiPost<T>(url: string, body: Record<string, unknown> = {}): Promise<T> {
   const response = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    credentials: 'same-origin',
     body: JSON.stringify(body),
   });
   const data = (await response.json().catch(() => ({}))) as T & { error?: string; success?: boolean };
@@ -45,7 +86,11 @@ export async function apiPost<T>(url: string, body: Record<string, unknown> = {}
 }
 
 export async function apiDelete<T>(url: string): Promise<T> {
-  const response = await fetch(url, { method: 'DELETE' });
+  const response = await fetch(url, {
+    method: 'DELETE',
+    headers: buildAuthHeaders(),
+    credentials: 'same-origin',
+  });
   if (!response.ok) {
     throw new Error(await parseErrorMessage(response));
   }
@@ -60,6 +105,8 @@ export async function uploadFiles(files: File[]): Promise<UploadResponse> {
   files.forEach((file) => formData.append('file', file));
   const response = await fetch('/api/upload', {
     method: 'POST',
+    headers: buildAuthHeaders(),
+    credentials: 'same-origin',
     body: formData,
   });
   const data = (await response.json().catch(() => ({}))) as UploadResponse;
@@ -150,6 +197,9 @@ export function streamJob(
     if (data.status === 'completed') {
       cleanup();
       callbacks.onComplete?.(data.result, data);
+    } else if (data.status === 'cancelled') {
+      cleanup();
+      callbacks.onError?.(new Error(data.message || 'Tác vụ đã bị hủy'), data);
     } else if (data.status === 'failed') {
       cleanup();
       callbacks.onError?.(new Error(data.error || 'Tác vụ xử lý thất bại'), data);

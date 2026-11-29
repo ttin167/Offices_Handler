@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import Any, Optional
 
 from .streaming import estimate_xlsx_metrics
 
@@ -144,15 +144,38 @@ def _serialise_sheet(sheet, include_range: str | None = None) -> dict[str, Any]:
     }
 
 
+def _build_pagination_meta(
+    total_rows: int,
+    total_cols: int,
+    row_offset: int,
+    row_limit: Optional[int],
+    returned_rows: int,
+    max_cols: Optional[int] = None,
+) -> dict[str, Any]:
+    """Build normalized pagination metadata for spreadsheet preview slices."""
+    has_more = (row_offset + returned_rows) < total_rows if row_limit is not None else False
+    return {
+        "total_rows": total_rows,
+        "total_cols": total_cols,
+        "row_offset": row_offset,
+        "row_limit": row_limit,
+        "max_cols": max_cols,
+        "returned_rows": returned_rows,
+        "has_more": has_more,
+    }
+
+
 def _read_xlsx_openpyxl(
     xlsx_path: str,
     sheet_name: str | None = None,
     cell_range: str | None = None,
+    row_offset: int = 0,
+    row_limit: int | None = None,
+    max_cols: int | None = None,
 ) -> dict[str, Any]:
     """
-    Zero-dependency OpenPyXL fallback reader.
-    Does not require Microsoft Excel to be installed, making it suitable
-    for headless Linux servers, CI/CD pipelines, and systems without Office.
+    Zero-dependency OpenPyXL reader supporting fast paged slices and lazy formula value lookup.
+    Does not require Microsoft Excel to be installed.
     """
     import openpyxl
     from openpyxl.cell.cell import MergedCell
@@ -161,11 +184,6 @@ def _read_xlsx_openpyxl(
     wb_form = openpyxl.load_workbook(xlsx_path, data_only=False)
     wb_val = None
     try:
-        try:
-            wb_val = openpyxl.load_workbook(xlsx_path, data_only=True)
-        except Exception:
-            wb_val = None
-
         target_sheets = [sheet_name] if sheet_name else wb_form.sheetnames
         sheets_data = []
 
@@ -173,7 +191,8 @@ def _read_xlsx_openpyxl(
             if sname not in wb_form.sheetnames:
                 raise ValueError(f"Sheet '{sname}' not found. Available: {wb_form.sheetnames}")
             ws_form = wb_form[sname]
-            ws_val = wb_val[sname] if wb_val and sname in wb_val.sheetnames else None
+            total_rows = ws_form.max_row or 0
+            total_cols = ws_form.max_column or 0
 
             merged_cells = [str(r.coord).replace("$", "") for r in ws_form.merged_cells.ranges]
             merged_coords_set = set()
@@ -183,6 +202,9 @@ def _read_xlsx_openpyxl(
                     for c in range(min_col, max_col + 1):
                         if (r, c) != (min_row, min_col):
                             merged_coords_set.add((r, c))
+
+            effective_cols = min(total_cols, max_cols) if (max_cols and total_cols) else total_cols
+            returned_rows = 0
 
             if cell_range:
                 cells_matrix = ws_form[cell_range]
@@ -194,16 +216,52 @@ def _read_xlsx_openpyxl(
                 else:
                     cell_list = [cells_matrix]
                 used_address = cell_range.replace("$", "")
+                returned_rows = len({c.row for c in cell_list})
             else:
-                cell_list = [c for row in ws_form.iter_rows() for c in row]
-                max_c_letter = get_column_letter(ws_form.max_column) if ws_form.max_column else "A"
-                used_address = f"A1:{max_c_letter}{ws_form.max_row or 1}"
+                start_row = max(1, int(row_offset) + 1)
+                if row_limit is not None:
+                    end_row = min(max(total_rows, 1), start_row + max(1, int(row_limit)) - 1)
+                else:
+                    end_row = max(total_rows, 1)
+
+                if total_rows == 0 or start_row > max(total_rows, 1):
+                    cell_list = []
+                    returned_rows = 0
+                else:
+                    max_c_bound = max(1, effective_cols)
+                    cell_list = [
+                        c
+                        for row in ws_form.iter_rows(
+                            min_row=start_row,
+                            max_row=end_row,
+                            min_col=1,
+                            max_col=max_c_bound,
+                        )
+                        for c in row
+                    ]
+                    returned_rows = max(0, end_row - start_row + 1)
+
+                max_c_letter = get_column_letter(effective_cols) if effective_cols else "A"
+                used_address = f"A1:{max_c_letter}{total_rows or 1}"
+
+            has_formulas = any(
+                isinstance(c.value, str) and c.value.startswith("=") for c in cell_list
+            )
+            ws_val = None
+            if has_formulas:
+                if wb_val is None:
+                    try:
+                        wb_val = openpyxl.load_workbook(xlsx_path, data_only=True)
+                    except Exception:
+                        wb_val = None
+                if wb_val and sname in wb_val.sheetnames:
+                    ws_val = wb_val[sname]
 
             cells_data = []
             for c in cell_list:
                 addr = c.coordinate
                 val = None
-                if ws_val:
+                if ws_val is not None and isinstance(c.value, str) and c.value.startswith("="):
                     try:
                         val = ws_val.cell(row=c.row, column=c.column).value
                     except Exception:
@@ -216,7 +274,6 @@ def _read_xlsx_openpyxl(
                 if isinstance(raw_v, str) and raw_v.startswith("="):
                     formula_str = raw_v
 
-                # Data type
                 if val is None:
                     dtype = "empty"
                 elif isinstance(val, bool):
@@ -228,7 +285,6 @@ def _read_xlsx_openpyxl(
                 else:
                     dtype = type(val).__name__
 
-                # Format
                 fmt: dict[str, Any] = {}
                 if c.font:
                     fmt["font_name"] = c.font.name
@@ -261,11 +317,25 @@ def _read_xlsx_openpyxl(
                 "used_range": used_address,
                 "cells": cells_data,
                 "merged_cells": merged_cells,
+                "stats": {
+                    "max_row": total_rows,
+                    "max_column": total_cols,
+                },
+                "pagination": _build_pagination_meta(
+                    total_rows=total_rows,
+                    total_cols=total_cols,
+                    row_offset=max(0, int(row_offset)),
+                    row_limit=row_limit,
+                    returned_rows=returned_rows,
+                    max_cols=max_cols,
+                ),
             })
 
         return {
             "source_file": os.path.abspath(xlsx_path),
             "snapshot_version": "1.0",
+            "engine_used": "openpyxl",
+            "pagination": sheets_data[0]["pagination"] if sheets_data else None,
             "sheets": sheets_data,
         }
     finally:
@@ -283,10 +353,13 @@ def _read_xlsx_openpyxl(
 def _read_xlsx_streaming(
     xlsx_path: str,
     sheet_name: str | None = None,
+    row_offset: int = 0,
+    row_limit: int | None = None,
+    max_cols: int | None = None,
 ) -> dict[str, Any]:
     """
-    Low-memory streaming fallback reader (read_only=True) for large workbooks
-    exceeding ERR_XLSX_014 thresholds (>= 10 MB or >= 30,000 rows).
+    Low-memory streaming reader (read_only=True) supporting server-side row pagination
+    for large workbooks exceeding ERR_XLSX_014 thresholds (>= 10 MB or >= 30,000 rows).
     """
     import openpyxl
     from openpyxl.utils import get_column_letter
@@ -295,23 +368,38 @@ def _read_xlsx_streaming(
     try:
         target_sheets = [sheet_name] if sheet_name else wb.sheetnames
         sheets_data = []
+        safe_offset = max(0, int(row_offset))
+        end_idx_exclusive = (safe_offset + int(row_limit)) if row_limit is not None else None
 
         for sname in target_sheets:
             if sname not in wb.sheetnames:
                 raise ValueError(f"Sheet '{sname}' not found. Available: {wb.sheetnames}")
             ws = wb[sname]
             cells_data = []
-            max_r = 0
-            max_c = 0
+            max_r = ws.max_row or 0
+            max_c = ws.max_column or 0
+            returned_rows = 0
 
             for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
-                if not any(v is not None for v in row):
+                zero_idx = r_idx - 1
+                if max_r < r_idx:
+                    max_r = r_idx
+                if len(row) > max_c:
+                    max_c = len(row)
+
+                if zero_idx < safe_offset:
                     continue
-                max_r = max(max_r, r_idx)
-                for c_idx, val in enumerate(row, start=1):
+                if end_idx_exclusive is not None and zero_idx >= end_idx_exclusive:
+                    # Break early when ws.max_row is already known reliably
+                    if ws.max_row and ws.max_row >= r_idx:
+                        break
+                    continue
+
+                returned_rows += 1
+                row_slice = row[:max_cols] if max_cols is not None else row
+                for c_idx, val in enumerate(row_slice, start=1):
                     if val is None:
                         continue
-                    max_c = max(max_c, c_idx)
                     addr = f"{get_column_letter(c_idx)}{r_idx}"
                     if isinstance(val, bool):
                         dtype = "boolean"
@@ -331,19 +419,34 @@ def _read_xlsx_streaming(
                         "merged": False,
                     })
 
-            max_c_letter = get_column_letter(max_c or 1)
+            effective_cols = min(max_c, max_cols) if (max_cols and max_c) else max_c
+            max_c_letter = get_column_letter(effective_cols or 1)
             used_address = f"A1:{max_c_letter}{max_r or 1}"
             sheets_data.append({
                 "sheet_name": sname,
                 "used_range": used_address,
                 "cells": cells_data,
                 "merged_cells": [],
+                "stats": {
+                    "max_row": max_r,
+                    "max_column": max_c,
+                },
+                "pagination": _build_pagination_meta(
+                    total_rows=max_r,
+                    total_cols=max_c,
+                    row_offset=safe_offset,
+                    row_limit=row_limit,
+                    returned_rows=returned_rows,
+                    max_cols=max_cols,
+                ),
             })
 
         return {
             "source_file": os.path.abspath(xlsx_path),
             "snapshot_version": "1.0",
+            "engine_used": "openpyxl",
             "streaming_mode": True,
+            "pagination": sheets_data[0]["pagination"] if sheets_data else None,
             "sheets": sheets_data,
         }
     finally:
@@ -363,19 +466,27 @@ def read_xlsx(
     cell_range: str | None = None,
     engine: str = "auto",
     streaming: bool | None = None,
+    row_offset: int = 0,
+    row_limit: int | None = None,
+    max_cols: int | None = None,
+    password: str | None = None,
 ) -> dict[str, Any]:
     """
-    Read an XLSX file and return a structured JSON-serialisable snapshot.
+    Read an XLSX/XLSM/XLS/XLSB file and return a structured JSON-serialisable snapshot.
 
     Args:
-        xlsx_path:  Absolute path to the .xlsx file.
+        xlsx_path:  Absolute path to the spreadsheet file.
         sheet_name: Optional sheet name to export (exports all sheets if None).
         cell_range: Optional cell range to limit export (e.g. 'A1:H20').
-        engine:     'auto' (default: attempts xlwings, falls back to openpyxl),
+        engine:     'auto' (default: fast headless openpyxl/streaming without spawning Excel COM),
                     'openpyxl' (pure headless, zero MS Excel dependency),
-                    'xlwings' (requires Microsoft Excel Desktop installed).
+                    'xlwings' (explicit Microsoft Excel Desktop COM).
         streaming:  Optional override for low-RAM streaming read_only mode. When None,
                     auto-activates on large workbooks (>=10 MB or >=30,000 rows).
+        row_offset: 0-based starting row index for paged preview.
+        row_limit:  Optional maximum rows to return per sheet.
+        max_cols:   Optional maximum columns to return per sheet.
+        password:   Optional open password for encrypted Excel files.
 
     Returns:
         dict with keys: source_file, snapshot_version, sheets
@@ -383,37 +494,80 @@ def read_xlsx(
     if not os.path.isfile(xlsx_path):
         raise FileNotFoundError(f"File not found: {xlsx_path}")
 
+    import tempfile
+
     selected_engine = (engine or "auto").lower()
-    is_legacy_xls = xlsx_path.lower().endswith(".xls")
+    lower_path = xlsx_path.lower()
+    is_legacy_xls = lower_path.endswith(".xls")
+    is_xlsb = lower_path.endswith(".xlsb")
 
-    def _should_use_streaming() -> bool:
-        if is_legacy_xls or cell_range is not None:
-            return False
-        if streaming is not None:
-            return bool(streaming)
-        try:
-            return bool(estimate_xlsx_metrics(xlsx_path).get("is_large_file"))
-        except Exception:
-            return False
+    temp_converted: str | None = None
+    effective_path = xlsx_path
 
-    if selected_engine == "openpyxl":
-        if is_legacy_xls:
-            return _read_legacy_xls_via_converter(xlsx_path, sheet_name=sheet_name, cell_range=cell_range)
-        if _should_use_streaming():
-            return _read_xlsx_streaming(xlsx_path, sheet_name=sheet_name)
-        return _read_xlsx_openpyxl(xlsx_path, sheet_name=sheet_name, cell_range=cell_range)
-
-    # Large non-legacy files skip heavy COM/DOM allocations unless xlwings was explicitly requested
-    if selected_engine == "auto" and _should_use_streaming():
-        return _read_xlsx_streaming(xlsx_path, sheet_name=sheet_name)
-
-    # Attempt xlwings (either auto or explicit xlwings)
     try:
+        if password:
+            from .advanced_formats import unlock_encrypted_xlsx
+
+            fd, temp_converted = tempfile.mkstemp(prefix=".ag_unlock_", suffix=".xlsx")
+            os.close(fd)
+            unlock_encrypted_xlsx(xlsx_path, password=password, output_path=temp_converted)
+            effective_path = temp_converted
+            is_legacy_xls = False
+            is_xlsb = False
+        elif is_xlsb:
+            from .advanced_formats import convert_xlsb_to_xlsx
+
+            fd, temp_converted = tempfile.mkstemp(prefix=".ag_xlsb_", suffix=".xlsx")
+            os.close(fd)
+            convert_xlsb_to_xlsx(xlsx_path, output_xlsx_path=temp_converted)
+            effective_path = temp_converted
+        elif is_legacy_xls:
+            return _read_legacy_xls_via_converter(
+                xlsx_path,
+                sheet_name=sheet_name,
+                cell_range=cell_range,
+                row_offset=row_offset,
+                row_limit=row_limit,
+                max_cols=max_cols,
+            )
+
+        def _should_use_streaming() -> bool:
+            if cell_range is not None:
+                return False
+            if streaming is not None:
+                return bool(streaming)
+            try:
+                return bool(estimate_xlsx_metrics(effective_path).get("is_large_file"))
+            except Exception:
+                return False
+
+        if selected_engine in ("auto", "openpyxl"):
+            if _should_use_streaming():
+                snap = _read_xlsx_streaming(
+                    effective_path,
+                    sheet_name=sheet_name,
+                    row_offset=row_offset,
+                    row_limit=row_limit,
+                    max_cols=max_cols,
+                )
+            else:
+                snap = _read_xlsx_openpyxl(
+                    effective_path,
+                    sheet_name=sheet_name,
+                    cell_range=cell_range,
+                    row_offset=row_offset,
+                    row_limit=row_limit,
+                    max_cols=max_cols,
+                )
+            snap["source_file"] = os.path.abspath(xlsx_path)
+            return snap
+
+        # Explicit xlwings engine requested
         import xlwings as xw
 
         app = xw.App(visible=False, add_book=False)
         try:
-            wb = app.books.open(os.path.abspath(xlsx_path))
+            wb = app.books.open(os.path.abspath(effective_path))
             try:
                 if sheet_name:
                     try:
@@ -430,28 +584,28 @@ def read_xlsx(
                 return {
                     "source_file": os.path.abspath(xlsx_path),
                     "snapshot_version": "1.0",
+                    "engine_used": "xlwings",
                     "sheets": sheets_data,
                 }
             finally:
                 wb.close()
         finally:
             app.quit()
-
-    except Exception as exc:
-        if selected_engine == "xlwings":
-            raise
-        # Auto-fallback to openpyxl headless engine (with automatic legacy .xls upgrade)
-        if is_legacy_xls:
-            return _read_legacy_xls_via_converter(xlsx_path, sheet_name=sheet_name, cell_range=cell_range)
-        if _should_use_streaming():
-            return _read_xlsx_streaming(xlsx_path, sheet_name=sheet_name)
-        return _read_xlsx_openpyxl(xlsx_path, sheet_name=sheet_name, cell_range=cell_range)
+    finally:
+        if temp_converted and os.path.isfile(temp_converted):
+            try:
+                os.remove(temp_converted)
+            except OSError:
+                pass
 
 
 def _read_legacy_xls_via_converter(
     xls_path: str,
     sheet_name: str | None = None,
     cell_range: str | None = None,
+    row_offset: int = 0,
+    row_limit: int | None = None,
+    max_cols: int | None = None,
 ) -> dict[str, Any]:
     """Upgrade legacy .xls into temporary .xlsx cleanly and parse via OpenPyXL."""
     import tempfile
@@ -461,7 +615,14 @@ def _read_legacy_xls_via_converter(
     os.close(fd)
     try:
         convert_xls_to_xlsx(xls_path, temp_xlsx)
-        snap = _read_xlsx_openpyxl(temp_xlsx, sheet_name=sheet_name, cell_range=cell_range)
+        snap = _read_xlsx_openpyxl(
+            temp_xlsx,
+            sheet_name=sheet_name,
+            cell_range=cell_range,
+            row_offset=row_offset,
+            row_limit=row_limit,
+            max_cols=max_cols,
+        )
         snap["source_file"] = os.path.abspath(xls_path)
         return snap
     finally:

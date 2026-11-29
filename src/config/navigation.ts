@@ -24,7 +24,7 @@ export const TOOL_CATALOG: ToolNavItem[] = [
     domain: 'home',
     accent: 'neutral',
     keywords: ['home', 'launcher', 'trang chu', 'bat dau'],
-    supportedExts: ['docx', 'pdf', 'xlsx', 'xls', 'xlsm', 'pptx', 'md', 'html', 'csv', 'json', 'png', 'jpg'],
+    supportedExts: ['docx', 'pdf', 'xlsx', 'xls', 'xlsm', 'xlsb', 'pptx', 'md', 'html', 'csv', 'json', 'eml', 'msg', 'png', 'jpg'],
   },
   {
     id: 'template-library',
@@ -104,8 +104,8 @@ export const TOOL_CATALOG: ToolNavItem[] = [
     shortDesc: 'Làm sạch, Unmerge, Unpivot, Đối soát Key, Đọc tiền VNĐ, Pivot, XLOOKUP & Chốt bảng',
     domain: 'excel',
     accent: 'excel',
-    keywords: ['excel', 'power', 'clean', 'trim', 'tach ten', 'pivot', 'xlookup', 'diff', 'unmerge', 'unpivot', 'reconcile', 'doi soat', 'vn_words', 'xlsx'],
-    supportedExts: ['xlsx', 'xls', 'xlsm'],
+    keywords: ['excel', 'power', 'clean', 'trim', 'tach ten', 'pivot', 'xlookup', 'diff', 'unmerge', 'unpivot', 'reconcile', 'doi soat', 'vn_words', 'xlsx', 'xlsb'],
+    supportedExts: ['xlsx', 'xls', 'xlsm', 'xlsb'],
   },
   {
     id: 'excel-reporting',
@@ -113,8 +113,8 @@ export const TOOL_CATALOG: ToolNavItem[] = [
     shortDesc: 'Tổng hợp nhiều workbook và xuất bảng tính thành báo cáo Word/PDF tóm tắt',
     domain: 'excel',
     accent: 'excel',
-    keywords: ['excel', 'brief', 'bao cao', 'consolidate', 'hop nhat', 'xlsx'],
-    supportedExts: ['xlsx', 'xls'],
+    keywords: ['excel', 'brief', 'bao cao', 'consolidate', 'hop nhat', 'xlsx', 'xlsb'],
+    supportedExts: ['xlsx', 'xls', 'xlsm', 'xlsb'],
   },
   {
     id: 'excel-tracker',
@@ -146,11 +146,11 @@ export const TOOL_CATALOG: ToolNavItem[] = [
   {
     id: 'convert-universal',
     label: 'Chuyển đổi Đa định dạng',
-    shortDesc: 'Chuyển đổi 2 chiều PDF ↔ Word ↔ MD ↔ PPTX ↔ HTML ↔ Excel/CSV/JSON',
+    shortDesc: 'Chuyển đổi 2 chiều PDF ↔ Word ↔ MD ↔ PPTX ↔ HTML ↔ Excel/CSV/JSON & Email (.EML/.MSG)',
     domain: 'convert',
     accent: 'studio',
-    keywords: ['convert', 'chuyen doi', 'pdf to word', 'docx to pdf', 'markdown', 'csv', 'json', 'html'],
-    supportedExts: ['pdf', 'docx', 'md', 'pptx', 'xlsx', 'html', 'csv', 'json'],
+    keywords: ['convert', 'chuyen doi', 'pdf to word', 'docx to pdf', 'markdown', 'csv', 'json', 'html', 'eml', 'msg', 'email', 'xlsb'],
+    supportedExts: ['pdf', 'docx', 'md', 'pptx', 'xlsx', 'xls', 'xlsm', 'xlsb', 'html', 'csv', 'json', 'eml', 'msg'],
   },
   {
     id: 'ocr-vietnamese',

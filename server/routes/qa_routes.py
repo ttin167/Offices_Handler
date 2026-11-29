@@ -310,9 +310,31 @@ def handle_xlsx_read(handler: Any) -> None:
     if cell_range and str(cell_range).strip().lower() in ("none", "null", ""):
         cell_range = None
 
+    row_offset = max(0, int(body.get("row_offset") or 0))
+    raw_limit = body.get("row_limit")
+    if body.get("all_rows") or cell_range:
+        row_limit = None
+    elif raw_limit is not None:
+        row_limit = max(1, min(2000, int(raw_limit)))
+    else:
+        row_limit = 200
+
+    raw_max_cols = body.get("max_cols")
+    max_cols = max(1, min(200, int(raw_max_cols))) if raw_max_cols is not None else 60
+    password = body.get("password") or None
+
     t0 = time.time()
     try:
-        snapshot = read_xlsx(xlsx_path=src, sheet_name=sheet_name, cell_range=cell_range, engine=engine)
+        snapshot = read_xlsx(
+            xlsx_path=src,
+            sheet_name=sheet_name,
+            cell_range=cell_range,
+            engine=engine,
+            row_offset=row_offset,
+            row_limit=row_limit,
+            max_cols=max_cols,
+            password=password,
+        )
         sheet_names = [s.get("sheet_name") for s in snapshot.get("sheets", []) if s.get("sheet_name")]
         send_json(handler, {
             "success": True,

@@ -809,19 +809,35 @@ def build_pivot_summary_and_chart(
     output_path: Optional[str] = None,
     source_sheet: Optional[str] = None,
     summary_sheet_name: str = "Pivot_Summary",
+    pivot_mode: str = "formula",
 ) -> Dict[str, Any]:
     """
     Generate an in-workbook Pivot Summary tab driven by live Excel formulas
-    (`SUMIFS`, `COUNTIFS`, `AVERAGEIFS`) plus a native embedded chart (`bar`, `line`, `pie`).
+    (`SUMIFS`, `COUNTIFS`, `AVERAGEIFS`, `MAXIFS`, `MINIFS`) plus a native embedded chart (`bar`, `line`, `pie`),
+    or delegate to native interactive Excel PivotTable (`pivot_mode="native"`).
     """
     src = _ensure_existing_file(input_path)
     dst = _resolve_output_path(src, output_path, "pivot")
     norm_agg = (agg_func or "SUM").strip().upper()
-    if norm_agg not in {"SUM", "COUNT", "AVERAGE"}:
-        raise ValueError("agg_func must be one of: SUM, COUNT, AVERAGE.")
+    if norm_agg not in {"SUM", "COUNT", "AVERAGE", "MAX", "MIN"}:
+        raise ValueError("agg_func must be one of: SUM, COUNT, AVERAGE, MAX, MIN.")
     norm_chart = (chart_type or "bar").strip().lower()
     if norm_chart not in {"bar", "line", "pie"}:
         raise ValueError("chart_type must be one of: bar, line, pie.")
+
+    if (pivot_mode or "formula").strip().lower() == "native":
+        from .advanced_formats import create_native_pivot_table
+
+        return create_native_pivot_table(
+            input_path=str(src),
+            group_by_col=group_by_col,
+            value_cols=value_cols,
+            agg_func=norm_agg,
+            chart_type=norm_chart,
+            output_path=str(dst),
+            source_sheet=source_sheet,
+            summary_sheet_name=summary_sheet_name if summary_sheet_name != "Pivot_Summary" else "Pivot_Native",
+        )
 
     wb = openpyxl.load_workbook(str(src))
     src_ws = _select_worksheet(wb, source_sheet)
@@ -915,10 +931,16 @@ def build_pivot_summary_and_chart(
             c_metric.border = _CELL_BORDER
             c_metric.alignment = Alignment(horizontal="right", vertical="center")
         else:
+            fn_map = {
+                "SUM": "SUMIFS",
+                "AVERAGE": "AVERAGEIFS",
+                "MAX": "_xlfn.MAXIFS",
+                "MIN": "_xlfn.MINIFS",
+            }
+            fn = fn_map.get(norm_agg, "SUMIFS")
             for m_idx, src_v_idx in enumerate(val_indices, start=2):
                 v_letter = get_column_letter(src_v_idx)
                 sum_range = f"'{escaped_src}'!${v_letter}${src_header_row + 1}:${v_letter}${src_max_row}"
-                fn = "SUMIFS" if norm_agg == "SUM" else "AVERAGEIFS"
                 formula = f"={fn}({sum_range},{crit_range},{crit_ref})"
                 c_metric = piv_ws.cell(r, m_idx, value=formula)
                 c_metric.number_format = "#,##0.##"
@@ -943,11 +965,8 @@ def build_pivot_summary_and_chart(
     lbl_total.border = _CELL_BORDER
     for c_idx in range(2, len(all_headers)):
         col_l = get_column_letter(c_idx)
-        agg_formula = (
-            f"=AVERAGE({col_l}{data_start_row}:{col_l}{total_row - 1})"
-            if norm_agg == "AVERAGE"
-            else f"=SUM({col_l}{data_start_row}:{col_l}{total_row - 1})"
-        )
+        agg_fn_total = norm_agg if norm_agg in {"AVERAGE", "MAX", "MIN"} else "SUM"
+        agg_formula = f"={agg_fn_total}({col_l}{data_start_row}:{col_l}{total_row - 1})"
         t_cell = piv_ws.cell(total_row, c_idx, value=agg_formula)
         t_cell.fill = _SUBTOTAL_FILL
         t_cell.font = _SUBTOTAL_FONT

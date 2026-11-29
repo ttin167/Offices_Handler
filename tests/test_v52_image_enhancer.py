@@ -115,12 +115,20 @@ def test_natural_mode_4x_explicit_corners_and_cloud_guard(tmp_path: Path, monkey
         assert "GEMINI_API_KEY" in str(exc)
 
 
-def test_image_enhance_route_mcp_cli_and_copilot(tmp_path: Path) -> None:
+def test_image_enhance_route_mcp_cli_and_copilot(tmp_path: Path, monkeypatch) -> None:
     # 1. Copilot Action Card
     cards = infer_action_cards("Hãy làm nét ảnh và nâng độ phân giải 4x giúp tôi")
     assert any(c.action_id == "act_scan_enhance" for c in cards)
 
-    # 2. REST route validation & happy path
+    # 2. REST route validation & happy path (isolated inside tmp_path)
+    up_dir = tmp_path / "uploads"
+    out_dir = tmp_path / "outputs"
+    up_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("server.routes.base.get_upload_dir", lambda: str(up_dir))
+    monkeypatch.setattr("server.routes.base.get_output_dir", lambda: str(out_dir))
+    monkeypatch.setattr("server.routes.convert_routes.get_output_dir", lambda: str(out_dir))
+
     r = Router.get_instance()
     assert ("POST", "/api/image/enhance") in r._exact_routes
 
@@ -131,66 +139,57 @@ def test_image_enhance_route_mcp_cli_and_copilot(tmp_path: Path) -> None:
     assert req_bad._send_json.call_args.kwargs.get("status") == 400
 
     src_name = f"_test_img_enhance_{os.getpid()}.png"
-    src_path = os.path.join(get_upload_dir(), src_name)
-    out_cleanup = None
-    try:
-        _build_tilted_page_image(Path(src_path))
+    src_path = str(up_dir / src_name)
+    _build_tilted_page_image(Path(src_path))
 
-        req_ok = MagicMock()
-        req_ok._read_body_json = MagicMock(
-            return_value={
-                "filename": src_name,
-                "mode": "natural",
-                "scale": 2,
-                "auto_crop_perspective": True,
-            }
-        )
-        req_ok._send_json = MagicMock()
-        assert r.dispatch(req_ok, "POST", "/api/image/enhance") is True
-        payload = req_ok._send_json.call_args.args[0]
-        assert payload["success"] is True
-        assert payload["download_url"].startswith("/api/download/")
-        assert payload["preview_url"].startswith("/api/preview/")
-        out_cleanup = payload["output_path"]
-        assert os.path.isfile(out_cleanup)
+    req_ok = MagicMock()
+    req_ok._read_body_json = MagicMock(
+        return_value={
+            "filename": src_name,
+            "mode": "natural",
+            "scale": 2,
+            "auto_crop_perspective": True,
+        }
+    )
+    req_ok._send_json = MagicMock()
+    assert r.dispatch(req_ok, "POST", "/api/image/enhance") is True
+    payload = req_ok._send_json.call_args.args[0]
+    assert payload["success"] is True
+    assert payload["download_url"].startswith("/api/download/")
+    assert payload["preview_url"].startswith("/api/preview/")
+    out_cleanup = payload["output_path"]
+    assert os.path.isfile(out_cleanup)
 
-        # 3. MCP tool execution
-        mcp_out = str(tmp_path / "mcp_enhanced.png")
-        rpc_res = handle_rpc_request(
-            {
-                "jsonrpc": "2.0",
-                "id": 201,
-                "method": "tools/call",
-                "params": {
-                    "name": "doc_image_enhance",
-                    "arguments": {
-                        "input_path": src_path,
-                        "output_path": mcp_out,
-                        "mode": "document",
-                        "scale": 2,
-                    },
+    # 3. MCP tool execution
+    mcp_out = str(tmp_path / "mcp_enhanced.png")
+    rpc_res = handle_rpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "doc_image_enhance",
+                "arguments": {
+                    "input_path": src_path,
+                    "output_path": mcp_out,
+                    "mode": "document",
+                    "scale": 2,
                 },
-            }
-        )
-        assert rpc_res is not None
-        assert rpc_res["result"]["isError"] is False
-        rpc_data = json.loads(rpc_res["result"]["content"][0]["text"])
-        assert rpc_data["success"] is True
-        assert os.path.isfile(mcp_out)
+            },
+        }
+    )
+    assert rpc_res is not None
+    assert rpc_res["result"]["isError"] is False
+    rpc_data = json.loads(rpc_res["result"]["content"][0]["text"])
+    assert rpc_data["success"] is True
+    assert os.path.isfile(mcp_out)
 
-        # 4. CLI parser & execution
-        cli_out = str(tmp_path / "cli_enhanced.png")
-        parser = build_parser()
-        args = parser.parse_args(
-            ["image-enhance", src_path, "-o", cli_out, "--mode", "natural", "--scale", "2", "--json"]
-        )
-        rc = args.func(args)
-        assert rc == 0
-        assert os.path.isfile(cli_out)
-    finally:
-        for p in (src_path, out_cleanup):
-            if p and os.path.isfile(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+    # 4. CLI parser & execution
+    cli_out = str(tmp_path / "cli_enhanced.png")
+    parser = build_parser()
+    args = parser.parse_args(
+        ["image-enhance", src_path, "-o", cli_out, "--mode", "natural", "--scale", "2", "--json"]
+    )
+    rc = args.func(args)
+    assert rc == 0
+    assert os.path.isfile(cli_out)
