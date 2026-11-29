@@ -92,14 +92,15 @@ def audit_version_consistency(target_version: str) -> Tuple[bool, List[str]]:
         if not m or m.group(1) != target_version:
             errors.append(f"server/app.py: expected APP_VERSION = '{target_version}' got '{m.group(1) if m else 'None'}'")
 
-    # 6. server/mcp_server.py
-    mcp_path = os.path.join(BASE_DIR, "server", "mcp_server.py")
-    if os.path.isfile(mcp_path):
-        with open(mcp_path, "r", encoding="utf-8") as f:
-            content = f.read()
-        m = re.search(r'SERVER_VERSION\s*=\s*["\']([^"\']+)["\']', content)
-        if not m or m.group(1) != target_version:
-            errors.append(f"server/mcp_server.py: expected SERVER_VERSION = '{target_version}' got '{m.group(1) if m else 'None'}'")
+    # 6. server/mcp_server.py & server/mcp/registry.py
+    for rel_mcp in (("server", "mcp_server.py"), ("server", "mcp", "registry.py")):
+        mcp_path = os.path.join(BASE_DIR, *rel_mcp)
+        if os.path.isfile(mcp_path):
+            with open(mcp_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            m = re.search(r'SERVER_VERSION\s*=\s*["\']([^"\']+)["\']', content)
+            if not m or m.group(1) != target_version:
+                errors.append(f"{'/'.join(rel_mcp)}: expected SERVER_VERSION = '{target_version}' got '{m.group(1) if m else 'None'}'")
 
     # 7. index.html
     index_path = os.path.join(BASE_DIR, "index.html")
@@ -213,7 +214,7 @@ def sync_all_documentation_metrics(t_count: Optional[int] = None, m_count: Optio
     2. ARCHITECTURE.md
     3. CHANGELOG.md
     4. AGENTS.md
-    5. docs/BAO_CAO_TIEN_HOA_KIEN_TRUC_V1_TO_V5.md
+    5. docs/BAO_CAO_TIEN_HOA_KIEN_TRUC_V1_TO_V6.md
     """
     changes: List[str] = []
     if t_count is None:
@@ -260,8 +261,8 @@ def sync_all_documentation_metrics(t_count: Optional[int] = None, m_count: Optio
             f.write(ag)
         changes.append(f"AGENTS.md synchronized -> {t_count} Tests, {m_count} MCP Tools")
 
-    # 4. docs/BAO_CAO_TIEN_HOA_KIEN_TRUC_V1_TO_V5.md
-    doc_path = os.path.join(BASE_DIR, "docs", "BAO_CAO_TIEN_HOA_KIEN_TRUC_V1_TO_V5.md")
+    # 4. docs/BAO_CAO_TIEN_HOA_KIEN_TRUC_V1_TO_V6.md
+    doc_path = os.path.join(BASE_DIR, "docs", "BAO_CAO_TIEN_HOA_KIEN_TRUC_V1_TO_V6.md")
     if os.path.isfile(doc_path):
         with open(doc_path, "r", encoding="utf-8") as f:
             doc = f.read()
@@ -271,7 +272,7 @@ def sync_all_documentation_metrics(t_count: Optional[int] = None, m_count: Optio
         doc = re.sub(r'(\*\*)[0-9]+\+(\s*Automated Test Suites \(100% Pass Rate\)\*\*)', rf'\g<1>{t_count}+\g<2>', doc)
         with open(doc_path, "w", encoding="utf-8") as f:
             f.write(doc)
-        changes.append(f"docs/BAO_CAO_TIEN_HOA_KIEN_TRUC_V1_TO_V5.md synchronized -> {t_count}+ Tests, {m_count} MCP Tools")
+        changes.append(f"docs/BAO_CAO_TIEN_HOA_KIEN_TRUC_V1_TO_V6.md synchronized -> {t_count}+ Tests, {m_count} MCP Tools")
 
     return changes
 
@@ -403,15 +404,16 @@ def sync_version(new_version: str, rebuild_fe: bool = True) -> bool:
             f.write(txt)
         changes.append(f"Updated server/app.py (APP_VERSION, /api/health) -> {new_version}")
 
-    # 6. server/mcp_server.py
-    mcp_path = os.path.join(BASE_DIR, "server", "mcp_server.py")
-    if os.path.isfile(mcp_path):
-        with open(mcp_path, "r", encoding="utf-8") as f:
-            txt = f.read()
-        txt = re.sub(r'SERVER_VERSION\s*=\s*["\'][^"\']+["\']', f'SERVER_VERSION = "{new_version}"', txt, count=1)
-        with open(mcp_path, "w", encoding="utf-8") as f:
-            f.write(txt)
-        changes.append(f"Updated server/mcp_server.py -> {new_version}")
+    # 6. server/mcp_server.py & server/mcp/registry.py
+    for rel_mcp in (("server", "mcp_server.py"), ("server", "mcp", "registry.py")):
+        mcp_path = os.path.join(BASE_DIR, *rel_mcp)
+        if os.path.isfile(mcp_path):
+            with open(mcp_path, "r", encoding="utf-8") as f:
+                txt = f.read()
+            txt = re.sub(r'SERVER_VERSION\s*=\s*["\'][^"\']+["\']', f'SERVER_VERSION = "{new_version}"', txt, count=1)
+            with open(mcp_path, "w", encoding="utf-8") as f:
+                f.write(txt)
+            changes.append(f"Updated {'/'.join(rel_mcp)} -> {new_version}")
 
     # 7. core/env_doctor.py
     doctor_path = os.path.join(BASE_DIR, "core", "env_doctor.py")

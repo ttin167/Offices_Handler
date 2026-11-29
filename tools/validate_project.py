@@ -541,6 +541,25 @@ def gate_frontend(workspace_root: str, quick: bool = False, timeout: int = 300) 
         )
     details.append("npm run typecheck (tsc --noEmit): passed")
 
+    if not quick:
+        unit_rc, unit_out, unit_timeout = _run_subprocess([npm_bin, "run", "test:unit"], cwd=workspace_root, timeout=timeout)
+        if unit_out:
+            outputs.append(f"[test:unit]\n{unit_out}")
+        if unit_rc != 0:
+            reason = f"Frontend unit tests failed ({'timeout' if unit_timeout else f'exit {unit_rc}'})"
+            trimmed = _trim_output("\n\n".join(outputs))
+            return GateResult(
+                name="frontend",
+                status="FAIL",
+                elapsed_sec=round(time.time() - t0, 3),
+                summary=reason,
+                details=[line for line in trimmed.splitlines() if line.strip()][-10:],
+                output=trimmed,
+                command=f"{npm_bin} run test:unit",
+                exit_code=unit_rc,
+            )
+        details.append("npm run test:unit (vitest run): passed")
+
     if quick:
         details.append("npm run build (vite build): skipped (--quick)")
         return GateResult(

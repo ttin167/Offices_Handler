@@ -22,7 +22,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 
 @dataclass
@@ -254,6 +254,30 @@ def infer_action_cards(prompt: str, context_chunks: Optional[List[Dict[str, Any]
             )
         )
 
+    if any(k in q for k in ("làm sạch trước khi gửi", "clean before send", "kiểm toán an ninh", "rủi ro", "bảo mật", "pii", "macro")):
+        cards.append(
+            CopilotActionCard(
+                action_id="act_exec_clean_before_send",
+                title="Thực thi ngay: Làm sạch trước khi gửi (Clean Before Send)",
+                description="Chạy tức thì kiểm định & tẩy rửa macro, metadata, comments trên tệp hiện tại.",
+                command_type="execute_tool",
+                payload={"endpoint": "/api/security/clean-before-send", "tool_id": "qa-security"},
+                badge="Chạy 1-Click",
+            )
+        )
+
+    if any(k in q for k in ("kiểm tra công thức", "tính lại excel", "ast eval", "lỗi công thức", "evaluate")):
+        cards.append(
+            CopilotActionCard(
+                action_id="act_exec_xlsx_eval",
+                title="Thực thi ngay: Tính & Nạp Cached Values (<v>) Excel",
+                description="Đánh giá công thức AST ngoại tuyến và ghi giá trị tính toán vào file .xlsx hiện tại.",
+                command_type="execute_tool",
+                payload={"endpoint": "/api/xlsx/eval", "tool_id": "excel-power"},
+                badge="Chạy 1-Click",
+            )
+        )
+
     if not cards:
         cards.append(
             CopilotActionCard(
@@ -356,6 +380,94 @@ class LocalOllamaProvider(BaseCopilotProvider):
                 "model": self.model,
                 "fallback_ready": True,
                 "detail": str(exc),
+            }
+
+    def stream_response(
+        self,
+        prompt: str,
+        context_chunks: Optional[List[Dict[str, Any]]] = None,
+        system_prompt: Optional[str] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Stream response events (`meta`, `delta`, `done`) with live Ollama SSE or offline fallback."""
+        t0 = time.perf_counter()
+        chunks = context_chunks or []
+        action_cards = [c.to_dict() for c in infer_action_cards(prompt, chunks)]
+        citations = [
+            {
+                "doc_id": c.get("doc_id", ""),
+                "filename": c.get("filename", ""),
+                "section_title": c.get("section_title", ""),
+            }
+            for c in chunks[:5]
+        ]
+        yield {
+            "type": "meta",
+            "provider": self.provider_name,
+            "model": self.model,
+            "action_cards": action_cards,
+            "citations": citations,
+        }
+
+        context_text = "\n\n".join(
+            f"[{c.get('filename', 'Doc')} - {c.get('section_title', '')}]: {c.get('content', '')}"
+            for c in chunks[:5]
+        )
+        user_content = prompt if not context_text else f"Ngữ cảnh tài liệu:\n{context_text}\n\nCâu hỏi: {prompt}"
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt or SYSTEM_COPILOT_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.2,
+            "stream": True,
+        }
+        req = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        emitted_any = False
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        parsed = json.loads(data_str)
+                        delta = parsed.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                        if delta:
+                            emitted_any = True
+                            yield {"type": "delta", "text": delta}
+                    except Exception:
+                        continue
+            if not emitted_any:
+                fallback = synthesize_offline_answer(prompt, chunks)
+                for word_chunk in [fallback[i : i + 64] for i in range(0, len(fallback), 64)]:
+                    yield {"type": "delta", "text": word_chunk}
+            yield {
+                "type": "done",
+                "provider": self.provider_name,
+                "model": self.model,
+                "fallback_used": not emitted_any,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        except Exception as exc:
+            fallback = synthesize_offline_answer(prompt, chunks)
+            for chunk_txt in [fallback[i : i + 64] for i in range(0, len(fallback), 64)]:
+                yield {"type": "delta", "text": chunk_txt}
+            yield {
+                "type": "done",
+                "provider": self.provider_name,
+                "model": f"{self.model} (Offline RAG Synthesis)",
+                "fallback_used": True,
+                "error": str(exc),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 
     def generate_response(
@@ -614,6 +726,43 @@ class CopilotOrchestrator:
             context_chunks=chunks,
             system_prompt=system_prompt,
         )
+
+    def stream_chat(
+        self,
+        prompt: str,
+        context_chunks: Optional[List[Dict[str, Any]]] = None,
+        mode: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Yield SSE token/meta/done events via Ollama stream or deterministic offline fallback."""
+        chunks = context_chunks or []
+        total_chars = sum(len(str(c.get("content", ""))) for c in chunks) + len(prompt or "")
+        provider = self.get_provider(mode=mode, context_length=total_chars)
+        if hasattr(provider, "stream_response"):
+            yield from provider.stream_response(
+                prompt=prompt,
+                context_chunks=chunks,
+                system_prompt=system_prompt,
+            )
+            return
+
+        resp = provider.generate_response(prompt=prompt, context_chunks=chunks, system_prompt=system_prompt)
+        yield {
+            "type": "meta",
+            "provider": resp.provider,
+            "model": resp.model,
+            "action_cards": [c.to_dict() for c in resp.action_cards],
+            "citations": resp.citations,
+        }
+        for i in range(0, len(resp.answer), 64):
+            yield {"type": "delta", "text": resp.answer[i : i + 64]}
+        yield {
+            "type": "done",
+            "provider": resp.provider,
+            "model": resp.model,
+            "fallback_used": resp.fallback_used,
+            "latency_ms": round(resp.latency_ms, 2),
+        }
 
     def rewrite_style(
         self,

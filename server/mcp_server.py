@@ -29,7 +29,7 @@ from server.mcp.registry import (
     run_stdio_server,
 )
 
-SERVER_VERSION = "5.2.0"
+SERVER_VERSION = "6.0.0"
 from server.mcp.resources import list_resources, read_resource
 from server.mcp.tools_copilot import execute_copilot_assist, execute_universal_rag_search
 from server.mcp.tools_diagrams import (

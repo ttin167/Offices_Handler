@@ -170,6 +170,8 @@ def handle_docx_diff(handler: Any) -> None:
     out_name = body.get("output_name") or f"{os.path.splitext(os.path.basename(doc_b))[0]}_redline.docx"
     out_path = os.path.join(get_output_dir(), out_name)
     res = compare_docx_documents(doc_a, doc_b, out_path, author=author)
+    res["insertions"] = res.get("insertions_count", 0)
+    res["deletions"] = res.get("deletions_count", 0)
     res["download_url"] = download_url_for(out_name)
     res["filename"] = out_name
     send_json(handler, res)

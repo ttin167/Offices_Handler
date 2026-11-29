@@ -29,7 +29,7 @@ from .resources import list_resources, read_resource
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "antigravity-doc-handler"
-SERVER_VERSION = "5.2.0"
+SERVER_VERSION = "6.0.0"
 
 _DOMAIN_MODULES = (
     tools_security,

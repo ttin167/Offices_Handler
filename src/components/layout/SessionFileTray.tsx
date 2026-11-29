@@ -1,13 +1,13 @@
-import { ArrowUpRight, FolderOpen, Printer, Trash2, X } from 'lucide-react';
+import { ArrowUpRight, FolderOpen, Printer, RotateCcw, Trash2, X } from 'lucide-react';
 import { useSessionFiles } from '../../context/SessionFilesContext';
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { suggestToolsForExtension } from '../../config/navigation';
 
 export function SessionFileTray() {
-  const { sessionFiles, removeSessionFile, clearShelfOnly } = useSessionFiles();
+  const { sessionFiles, canUndo, undoLastChange, removeSessionFile, clearShelfOnly } = useSessionFiles();
   const { navigateToTool, openPrintModal } = useWorkspace();
 
-  if (sessionFiles.length === 0) return null;
+  if (sessionFiles.length === 0 && !canUndo) return null;
 
   return (
     <div className="border-b border-slate-200 bg-slate-50/90 px-4 py-2 dark:border-slate-800 dark:bg-slate-900/80">
@@ -65,15 +65,30 @@ export function SessionFileTray() {
           })}
         </div>
 
-        <button
-          type="button"
-          onClick={clearShelfOnly}
-          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800"
-          title="Ẩn danh sách tệp khỏi thanh phiên (không xóa file trên đĩa)"
-        >
-          <Trash2 className="h-3 w-3" />
-          <span>Dọn khay</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          {canUndo ? (
+            <button
+              type="button"
+              onClick={undoLastChange}
+              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-950/60"
+              title="Hoàn tác thao tác gần nhất trên Khay tệp phiên"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>Hoàn tác</span>
+            </button>
+          ) : null}
+          {sessionFiles.length > 0 ? (
+            <button
+              type="button"
+              onClick={clearShelfOnly}
+              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800"
+              title="Ẩn danh sách tệp khỏi thanh phiên (không xóa file trên đĩa)"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>Dọn khay</span>
+            </button>
+          ) : null}
+        </div>
       </div>
     </div>
   );

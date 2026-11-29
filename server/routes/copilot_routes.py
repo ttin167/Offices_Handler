@@ -5,6 +5,7 @@ server.routes.copilot_routes — REST API Endpoints for Universal RAG & Hybrid A
 
 from __future__ import annotations
 
+import json
 import os
 import urllib.parse
 from typing import Any
@@ -128,12 +129,54 @@ def handle_copilot_chat(handler: Any) -> None:
             except Exception:
                 pass
 
-        chunks = rag.search(query=prompt, top_k=top_k)
+        chunks = rag.search(query=prompt, top_k=top_k, mode="hybrid")
         orch = _copilot_provider_mod.CopilotOrchestrator()
         resp = orch.chat(prompt=prompt, context_chunks=chunks, mode=mode)
         send_json(handler, resp.to_dict())
     except Exception as exc:
         send_error(handler, f"Lỗi xử lý AI Copilot Chat: {exc}", status=500)
+
+
+@router.post("/api/copilot/chat/stream")
+def handle_copilot_chat_stream(handler: Any) -> None:
+    """Stream Copilot response tokens & executable Action Cards over SSE (`text/event-stream`)."""
+    body = read_json_body(handler)
+    prompt = str(body.get("prompt") or body.get("message") or body.get("query") or "").strip()
+    if not prompt:
+        send_error(handler, "Tham số 'prompt' không được để trống.", status=400)
+        return
+
+    requested_mode = str(body.get("provider") or body.get("mode") or "local").lower()
+    mode = requested_mode if _is_cloud_ai_allowed() else "local"
+    top_k = int(body.get("top_k") or 5)
+    _, active_resolved = resolve_body_file(body, ("active_file", "filepath", "file_path", "filename"))
+
+    rag = _universal_rag_mod.UniversalRAGEngine()
+    if active_resolved:
+        try:
+            rag.index_file(active_resolved)
+        except Exception:
+            pass
+    chunks = rag.search(query=prompt, top_k=top_k, mode="hybrid")
+    orch = _copilot_provider_mod.CopilotOrchestrator()
+
+    handler.send_response(200)
+    if hasattr(handler, "_send_cors_headers"):
+        handler._send_cors_headers()
+    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    handler.send_header("Cache-Control", "no-cache, no-transform")
+    handler.send_header("Connection", "close")
+    handler.send_header("X-Accel-Buffering", "no")
+    handler.end_headers()
+    handler.close_connection = True
+
+    try:
+        for ev in orch.stream_chat(prompt=prompt, context_chunks=chunks, mode=mode):
+            chunk = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+            handler.wfile.write(chunk)
+            handler.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError, Exception):
+        pass
 
 
 @router.get("/api/copilot/documents")

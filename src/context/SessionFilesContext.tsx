@@ -7,6 +7,12 @@ import {
   getExtension,
   purgeSessionTraces,
 } from '../services/api';
+import {
+  createInitialShelfState,
+  popShelfUndo,
+  pushShelfSnapshot,
+  type SessionShelfState,
+} from './sessionSnapshot';
 
 interface AddSessionFileInput {
   filePath: string;
@@ -19,9 +25,12 @@ interface AddSessionFileInput {
 
 interface SessionFilesContextValue {
   sessionFiles: SessionFile[];
+  canUndo: boolean;
+  undoCount: number;
   addSessionFile: (input: AddSessionFileInput) => SessionFile;
   removeSessionFile: (id: string) => void;
   clearShelfOnly: () => void;
+  undoLastChange: () => void;
   purgeAllTraces: (purgeHistory?: boolean) => Promise<{ removedFiles: number; mbFreed: number }>;
   isPurging: boolean;
 }
@@ -29,7 +38,7 @@ interface SessionFilesContextValue {
 const SessionFilesContext = createContext<SessionFilesContextValue | null>(null);
 
 export function SessionFilesProvider({ children }: { children: React.ReactNode }) {
-  const [sessionFiles, setSessionFiles] = useState<SessionFile[]>([]);
+  const [shelfState, setShelfState] = useState<SessionShelfState>(() => createInitialShelfState());
   const [isPurging, setIsPurging] = useState(false);
 
   const addSessionFile = useCallback((input: AddSessionFileInput): SessionFile => {
@@ -47,27 +56,36 @@ export function SessionFilesProvider({ children }: { children: React.ReactNode }
       addedAt: Date.now(),
     };
 
-    setSessionFiles((prev) => {
-      const filtered = prev.filter((item) => item.filePath !== input.filePath);
-      return [newItem, ...filtered].slice(0, 15);
+    setShelfState((prev) => {
+      const filtered = prev.current.filter((item) => item.filePath !== input.filePath);
+      return pushShelfSnapshot(prev, [newItem, ...filtered].slice(0, 15));
     });
 
     return newItem;
   }, []);
 
   const removeSessionFile = useCallback((id: string) => {
-    setSessionFiles((prev) => prev.filter((item) => item.id !== id));
+    setShelfState((prev) =>
+      pushShelfSnapshot(
+        prev,
+        prev.current.filter((item) => item.id !== id),
+      ),
+    );
   }, []);
 
   const clearShelfOnly = useCallback(() => {
-    setSessionFiles([]);
+    setShelfState((prev) => (prev.current.length === 0 ? prev : pushShelfSnapshot(prev, [])));
+  }, []);
+
+  const undoLastChange = useCallback(() => {
+    setShelfState((prev) => popShelfUndo(prev));
   }, []);
 
   const purgeAllTraces = useCallback(async (purgeHistory = false) => {
     setIsPurging(true);
     try {
       const res = await purgeSessionTraces(purgeHistory);
-      setSessionFiles([]);
+      setShelfState(createInitialShelfState());
       return {
         removedFiles: res.removed_files || 0,
         mbFreed: res.mb_freed || 0,
@@ -80,10 +98,13 @@ export function SessionFilesProvider({ children }: { children: React.ReactNode }
   return (
     <SessionFilesContext.Provider
       value={{
-        sessionFiles,
+        sessionFiles: shelfState.current,
+        canUndo: shelfState.undoStack.length > 0,
+        undoCount: shelfState.undoStack.length,
         addSessionFile,
         removeSessionFile,
         clearShelfOnly,
+        undoLastChange,
         purgeAllTraces,
         isPurging,
       }}

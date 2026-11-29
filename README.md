@@ -4,14 +4,14 @@
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Release: v5.2.0](https://img.shields.io/badge/Release-v5.2.0_Production-success.svg)](CHANGELOG.md)
-[![Tests: 489 Passed](https://img.shields.io/badge/Tests-489%2F489_Passed-brightgreen.svg)](tests/)
+[![Release: v6.0.0](https://img.shields.io/badge/Release-v6.0.0_Production-success.svg)](CHANGELOG.md)
+[![Tests: 510 Passed](https://img.shields.io/badge/Tests-510%2F510_Passed-brightgreen.svg)](tests/)
 [![MCP Tools: 60](https://img.shields.io/badge/MCP_Tools-60_Available-blue.svg)](server/mcp_server.py)
 [![Antigravity Skills: 6](https://img.shields.io/badge/Antigravity_Skills-6_Specialized-indigo.svg)](.agents/skills/)
 [![Antigravity IDE Ready](https://img.shields.io/badge/Antigravity_AI-Compatible-orange.svg)](AGENTS.md)
 [![Resolution: 300+ DPI](https://img.shields.io/badge/DPI-300%2B_Vector_Grade-purple.svg)](spec_diagram_engine.py)
 
-> 🚀 **Xem toàn bộ lộ trình tiến hóa & so sánh tính năng v1.0 → v5.2.0 tại [CHANGELOG.md](CHANGELOG.md)**.
+> 🚀 **Xem toàn bộ lộ trình tiến hóa & so sánh tính năng v1.0 → v6.0.0 tại [CHANGELOG.md](CHANGELOG.md)**.
 
 ---
 
@@ -51,7 +51,7 @@ The workspace provides 6 specialized Antigravity Skills in `.agents/skills/` des
    - **PowerPoint Post-Production & Extended Conversion Matrix**: Template token inspect/patch (`{{KEY}}`, `{{IMAGE:key}}`), Batch Mail Merge to ZIP, Image Compress, Merge/Split Decks, Extract Speaker Notes to MD/DOCX, plus `PPTX → PDF/MD/DOCX`, `HTML → MD/DOCX/PDF`, and `CSV/JSON ↔ XLSX`.
    - **1-Click Clean Before Send & Local Template Library**: Unified external-release scrubber (`clean_before_send`) across DOCX/XLSX/PDF/PPTX, Batch ZIP Workflow Pipeline, and offline SQLite Template Library (`.web_templates/`).
 
-### 🆕 Highlights in v5.2.0 Production Grade (Modern Office Clean UX Overhaul — 2-Tier Icon Rail, Resizable Workstation, Before/After Preview, Schema-Aware Excel Picker, Visual PDF Stamp Placement & Deep Pure Office IT Mastery)
+### 🆕 Highlights in v6.0.0 Production Grade (Modern Office Clean UX Overhaul — 2-Tier Icon Rail, Resizable Workstation, Before/After Preview, Schema-Aware Excel Picker, Visual PDF Stamp Placement & Deep Pure Office IT Mastery)
 
 - **Modern Office Clean Workstation UX Overhaul (v5.2.0 — Zero New Dependencies)**:
   - *2-Tier Domain Navigation & Dynamic Shell (`LeftSidebar.tsx`, `HeaderBar.tsx`, `vite.config.js`, `system_routes.py`)*: Replaces the 20-item flat list with a crisp **6-Pillar Icon Rail + Contextual Sub-Sidebar** (auto-collapsing into a responsive Drawer below `1024px`), dynamic `__APP_VERSION__` injection from `package.json`, and a live **Storage Status Pill** (`GET /api/session/storage-stats`).

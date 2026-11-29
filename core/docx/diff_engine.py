@@ -381,6 +381,7 @@ class RedlineDiffEngine:
             "tables_compared": 0,
             "output_path": output_path,
         }
+        side_by_side_blocks: List[Dict[str, Any]] = []
 
         # 1. Compare Paragraphs
         paras_a = [p.text for p in doc_a.paragraphs]
@@ -398,6 +399,15 @@ class RedlineDiffEngine:
                     )
                     total_stats["equals_count"] += 1
                     total_stats["paragraphs_compared"] += 1
+                    if len(side_by_side_blocks) < 200 and paras_a[idx].strip():
+                        side_by_side_blocks.append(
+                            {
+                                "index": len(side_by_side_blocks) + 1,
+                                "kind": "equal",
+                                "left": paras_a[idx],
+                                "right": paras_a[idx],
+                            }
+                        )
 
             elif tag == "delete":
                 for idx in range(alo, ahi):
@@ -415,6 +425,15 @@ class RedlineDiffEngine:
                     )
                     total_stats["deletions_count"] += 1
                     total_stats["paragraphs_compared"] += 1
+                    if len(side_by_side_blocks) < 200:
+                        side_by_side_blocks.append(
+                            {
+                                "index": len(side_by_side_blocks) + 1,
+                                "kind": "delete",
+                                "left": paras_a[idx],
+                                "right": "",
+                            }
+                        )
 
             elif tag == "insert":
                 for idx in range(blo, bhi):
@@ -432,6 +451,15 @@ class RedlineDiffEngine:
                     )
                     total_stats["insertions_count"] += 1
                     total_stats["paragraphs_compared"] += 1
+                    if len(side_by_side_blocks) < 200:
+                        side_by_side_blocks.append(
+                            {
+                                "index": len(side_by_side_blocks) + 1,
+                                "kind": "insert",
+                                "left": "",
+                                "right": paras_b[idx],
+                            }
+                        )
 
             elif tag == "replace":
                 len_a = ahi - alo
@@ -444,10 +472,12 @@ class RedlineDiffEngine:
                     if user_comments and comment_idx < len(user_comments):
                         cmt = user_comments[comment_idx].get("text")
                         comment_idx += 1
+                    left_txt = paras_a[alo + k]
+                    right_txt = paras_b[blo + k]
                     p_stats = self.diff_paragraph_pair(
                         new_p,
-                        paras_a[alo + k],
-                        paras_b[blo + k],
+                        left_txt,
+                        right_txt,
                         comment_text=cmt,
                         font_name=base_font,
                         font_size_pt=base_size_pt,
@@ -456,6 +486,17 @@ class RedlineDiffEngine:
                     total_stats["deletions_count"] += p_stats["deletions"]
                     total_stats["equals_count"] += p_stats["equals"]
                     total_stats["paragraphs_compared"] += 1
+                    if len(side_by_side_blocks) < 200:
+                        token_diffs = diff_token_sequences(tokenize_text(left_txt), tokenize_text(right_txt))
+                        side_by_side_blocks.append(
+                            {
+                                "index": len(side_by_side_blocks) + 1,
+                                "kind": "replace",
+                                "left": left_txt,
+                                "right": right_txt,
+                                "chunks": [{"op": op, "text": txt} for op, txt in token_diffs[:80]],
+                            }
+                        )
 
                 if len_a > common_len:
                     for k in range(common_len, len_a):
@@ -473,6 +514,15 @@ class RedlineDiffEngine:
                         )
                         total_stats["deletions_count"] += 1
                         total_stats["paragraphs_compared"] += 1
+                        if len(side_by_side_blocks) < 200:
+                            side_by_side_blocks.append(
+                                {
+                                    "index": len(side_by_side_blocks) + 1,
+                                    "kind": "delete",
+                                    "left": paras_a[alo + k],
+                                    "right": "",
+                                }
+                            )
                 elif len_b > common_len:
                     for k in range(common_len, len_b):
                         new_p = out_doc.add_paragraph()
@@ -489,6 +539,15 @@ class RedlineDiffEngine:
                         )
                         total_stats["insertions_count"] += 1
                         total_stats["paragraphs_compared"] += 1
+                        if len(side_by_side_blocks) < 200:
+                            side_by_side_blocks.append(
+                                {
+                                    "index": len(side_by_side_blocks) + 1,
+                                    "kind": "insert",
+                                    "left": "",
+                                    "right": paras_b[blo + k],
+                                }
+                            )
 
         # 2. Compare Tables
         tables_b = doc_b.tables
@@ -558,6 +617,7 @@ class RedlineDiffEngine:
             _inject_comments_to_package(output_path, self.comments)
             total_stats["comments_count"] = len(self.comments)
 
+        total_stats["side_by_side"] = side_by_side_blocks
         return total_stats
 
 

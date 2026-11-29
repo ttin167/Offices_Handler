@@ -24,13 +24,16 @@ import { useWorkspace } from '../../context/WorkspaceContext';
 import { useSessionFiles } from '../../context/SessionFilesContext';
 import { useToast } from '../../context/ToastContext';
 import {
-  chatCopilot,
+  apiPost,
+  buildDownloadUrl,
+  buildPreviewUrl,
   clearRagDocuments,
   deleteRagDocument,
   getCopilotStatus,
   indexFileForRag,
   listRagDocuments,
   searchRagChunks,
+  streamCopilotChat,
 } from '../../services/api';
 import type { CopilotActionCard, CopilotStatusResponse, RagDocumentItem } from '../../types/api';
 import type { ToolId } from '../../types/workspace';
@@ -136,7 +139,7 @@ function resolveActionNavigation(
 
 export function CopilotSidebar() {
   const { copilotOpen, setCopilotOpen, navigateToTool, openPrintModal } = useWorkspace();
-  const { sessionFiles } = useSessionFiles();
+  const { sessionFiles, addSessionFile } = useSessionFiles();
   const toast = useToast();
 
   const [status, setStatus] = useState<CopilotStatusResponse | null>(null);
@@ -254,29 +257,61 @@ export function CopilotSidebar() {
     const text = (customText ?? prompt).trim();
     if (!text) return;
 
-    const userMsg: ChatMessage = { id: `u-${Date.now()}`, role: 'user', content: text };
-    setMessages((prev) => [...prev, userMsg]);
+    const nowTs = Date.now();
+    const userMsg: ChatMessage = { id: `u-${nowTs}`, role: 'user', content: text };
+    const assistantMsgId = `a-${nowTs + 1}`;
+    setMessages((prev) => [
+      ...prev,
+      userMsg,
+      { id: assistantMsgId, role: 'assistant', content: '' },
+    ]);
     if (!customText) setPrompt('');
     setSending(true);
 
     try {
-      const res = await chatCopilot({
-        prompt: text,
-        provider: localOnlyEnforced ? 'local' : provider,
-        active_file: ragFile?.filePath || sessionFiles[0]?.filePath,
-        top_k: 5,
-      });
-      setMessages((prev) => [
-        ...prev,
+      await streamCopilotChat(
         {
-          id: `a-${Date.now()}`,
-          role: 'assistant',
-          content: res.answer,
-          provider: `${res.provider} (${res.model})`,
-          citations: res.citations,
-          actions: res.action_cards,
+          prompt: text,
+          provider: localOnlyEnforced ? 'local' : provider,
+          active_file: ragFile?.filePath || sessionFiles[0]?.filePath,
+          top_k: 5,
         },
-      ]);
+        {
+          onMeta: (meta) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      provider: meta.provider ? `${meta.provider} (${meta.model || ''})` : m.provider,
+                      citations: meta.citations,
+                      actions: meta.action_cards,
+                    }
+                  : m
+              )
+            );
+          },
+          onDelta: (delta) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId ? { ...m, content: (m.content || '') + delta } : m
+              )
+            );
+          },
+          onDone: (done) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      provider: done.provider ? `${done.provider} (${done.model || ''})` : m.provider,
+                    }
+                  : m
+              )
+            );
+          },
+        }
+      );
     } catch (err) {
       toast.error('Lỗi phản hồi Copilot', err instanceof Error ? err.message : String(err));
     } finally {
@@ -286,7 +321,37 @@ export function CopilotSidebar() {
 
   const localOnlyEnforced = status?.copilot?.local_only_enforced !== false;
 
-  const handleActionClick = (card: CopilotActionCard) => {
+  const handleActionClick = async (card: CopilotActionCard) => {
+    const payload = (card.payload ?? {}) as Record<string, unknown>;
+    if (card.command_type === 'execute_tool' && typeof payload.endpoint === 'string') {
+      const candidate = ragFile || sessionFiles[0] || null;
+      if (!candidate) {
+        toast.warning('Cần có tệp đang mở', 'Hãy nạp hoặc mở một tệp trước khi chạy Action Card trực tiếp.');
+        return;
+      }
+      setSending(true);
+      try {
+        const res = await apiPost<Record<string, unknown>>(payload.endpoint, {
+          file_path: candidate.filePath,
+        });
+        const outFile = (res.filename as string | undefined) || candidate.filename;
+        const outPath = (res.output_path as string | undefined) || candidate.filePath;
+        addSessionFile({
+          filePath: outPath,
+          filename: outFile,
+          previewUrl: buildPreviewUrl(outFile),
+          downloadUrl: (res.download_url as string | undefined) || buildDownloadUrl(outFile),
+          sourceLabel: card.title,
+        });
+        toast.success(`Đã thực thi: ${card.title}`, outFile);
+      } catch (err) {
+        toast.error('Lỗi thực thi Action Card', err instanceof Error ? err.message : String(err));
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
     const target = resolveActionNavigation(card);
     setCopilotOpen(false);
     if (target.kind === 'modal' && target.modal === 'print') {

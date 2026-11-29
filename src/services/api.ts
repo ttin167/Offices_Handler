@@ -42,7 +42,7 @@ export function getSessionToken(): string {
   }
 }
 
-function buildAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+export function buildAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
   const token = getSessionToken();
   if (token) {
     return { ...extra, 'X-Session-Token': token };
@@ -353,4 +353,80 @@ export async function chatCopilot(payload: {
   top_k?: number;
 }): Promise<CopilotChatResponse> {
   return apiPost<CopilotChatResponse>('/api/copilot/chat', payload);
+}
+
+export async function cancelJob(jobId: string, reason?: string): Promise<Record<string, unknown>> {
+  return apiPost<Record<string, unknown>>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    reason: reason || 'Người dùng yêu cầu hủy tác vụ.',
+  });
+}
+
+export interface CopilotStreamHandlers {
+  onMeta?: (meta: {
+    provider?: string;
+    model?: string;
+    action_cards?: import('../types/api').CopilotActionCard[];
+    citations?: Array<{ doc_id?: string; filename?: string; section_title?: string }>;
+  }) => void;
+  onDelta?: (text: string) => void;
+  onDone?: (done: { provider?: string; model?: string; fallback_used?: boolean; latency_ms?: number }) => void;
+}
+
+export async function streamCopilotChat(
+  payload: {
+    prompt: string;
+    provider?: string;
+    active_file?: string;
+    top_k?: number;
+  },
+  handlers: CopilotStreamHandlers
+): Promise<void> {
+  const response = await fetch('/api/copilot/chat/stream', {
+    method: 'POST',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
+    credentials: 'same-origin',
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok || !response.body) {
+    // Fallback gracefully to synchronous /api/copilot/chat
+    const syncRes = await chatCopilot(payload);
+    handlers.onMeta?.({
+      provider: syncRes.provider,
+      model: syncRes.model,
+      action_cards: syncRes.action_cards,
+      citations: syncRes.citations,
+    });
+    if (syncRes.answer) handlers.onDelta?.(syncRes.answer);
+    handlers.onDone?.({ provider: syncRes.provider, model: syncRes.model, fallback_used: syncRes.fallback_used });
+    return;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop() || '';
+    for (const part of parts) {
+      const dataLine = part
+        .split('\n')
+        .find((ln) => ln.startsWith('data:'));
+      if (!dataLine) continue;
+      try {
+        const evt = JSON.parse(dataLine.slice(5).trim()) as Record<string, unknown>;
+        if (evt.type === 'meta') {
+          handlers.onMeta?.(evt as Parameters<NonNullable<CopilotStreamHandlers['onMeta']>>[0]);
+        } else if (evt.type === 'delta' && typeof evt.text === 'string') {
+          handlers.onDelta?.(evt.text);
+        } else if (evt.type === 'done') {
+          handlers.onDone?.(evt as Parameters<NonNullable<CopilotStreamHandlers['onDone']>>[0]);
+        }
+      } catch {
+        // ignore partial malformed chunk
+      }
+    }
+  }
 }

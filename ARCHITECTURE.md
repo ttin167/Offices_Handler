@@ -1,8 +1,8 @@
 # Architecture Guide — Antigravity Universal Office Studio
 
-> **Phiên bản**: 5.2.0 (Modern Office Clean UX Overhaul & Deep Pure Office IT Mastery — 2-Tier Icon Rail, Resizable SplitWorkspace, Schema-Aware 12-Tool Excel Suite, Visual PDF Placement Picker, 20-Tool PDF Pro, Complete NĐ30 Word, PPTX Toolkit, Clean Before Send & Local Template Library)  
+> **Phiên bản**: 6.0.0 (Modular Architecture Overhaul, Typed Python ↔ TypeScript Contracts, MCP v2, Hybrid Vector RAG, Copilot SSE Streaming, Ephemeral Session Auth & Native WebView Desktop Default)  
 > **Tiêu chuẩn**: Zero-Regression, 100% Backward Compatibility, Strict Layer Isolation, Clean-Room MIT Compliance  
-> **Test Suite**: 489+ Automated Tests (462 Passed, 2 Skipped) + 4 Playwright E2E Browser Tests | **MCP Tools**: 60 Tools
+> **Test Suite**: 510+ Automated Tests + Vitest Unit Tests + 4 Playwright E2E Browser Tests | **MCP Tools**: 60 Tools (MCP v2)
 
 ---
 
@@ -52,8 +52,12 @@ Hệ thống được tổ chức theo mô hình phân tầng chặt chẽ (Clea
 Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập tài liệu văn phòng / đồ họa.
 
 - **Quy tắc phụ thuộc**: Tuyệt đối không import từ `server/`, `ui/`, hoặc `cli/`. Chỉ nhận tham số thuần túy (Python dict, dataclass, file path) và trả về kết quả.
+- **Tiện ích lõi & Hợp đồng kiểu dùng chung (`core/utils/`, `core/contracts.py`)**:
+  - `core/utils/`: Tập trung hóa chuẩn hóa tiếng Việt (`vn_text.py`) và I/O UTF-8 runtime (`runtime.py`) tránh lặp code.
+  - `core/contracts.py`: Hợp đồng kiểu dữ liệu nguồn duy nhất (`TypedDict` / `dataclass`) đồng bộ 1:1 sang `src/types/api.ts` qua `tools/export_ts_contracts.py --check`.
 - **Các phân hệ cốt lõi**:
   - `core/docx/`:
+    - `oxml_helpers.py`: Tập trung hóa helper OpenXML dùng chung (`set_cell_properties_clean`, `<w:cantSplit/>`, `<w:tblHeader/>`).
     - `design_system.py`: Centralized Enterprise Document Design System & Premium Styler:
       - Đa Theme Palette (`modern_tech` [Calibri/Consolas, Slate/Indigo, A4], `executive_classic` [Deep Navy/Burgundy, Times New Roman], `nghidinh30` [Decree 30 Standard, Times New Roman]).
       - Khóa phông OpenXML 4 kênh (`set_element_rfonts`, `apply_run_font`, `apply_document_typography`) đồng bộ `w:ascii`, `w:hAnsi`, `w:eastAsia`, `w:cs` trên `<w:docDefaults>`, `Styles` (`Normal`, `Heading 1..6`, `List Paragraph`) và Runs; loại bỏ `<w:rFonts w:*Theme>` và `themeColor`; tuân thủ thứ tự `<w:tcPr>` theo chuẩn ECMA-376 (`set_cell_properties_clean`).
@@ -100,9 +104,10 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
     - `image_enhancer.py`: Bộ làm phẳng phối cảnh 4 góc (`detect_document_corners` + `homography`), khử nhiễu JPEG nhẹ, khử nhòe quang học `Richardson-Lucy` khóa cận biên `3×3` (`deringed_richardson_lucy`, không ghép mặt giả), nâng độ phân giải đa tầng `1x`/`2x`/`4x` @ `300 DPI` (`enhance_document_or_photo` hỗ trợ 2 chế độ offline `natural` / `document` và tùy chọn `cloud_hybrid` qua Gemini Image API).
     - `pdf_renderer.py`: Bộ chuyển đổi PDF & nâng cấp `.xls -> .xlsx` phổ quát (`UniversalPdfRenderer`) hỗ trợ Word/Excel/PowerPoint COM cô lập (`DispatchEx`) ➔ LibreOffice Headless ➔ PyMuPDF/`xlrd`.
     - `pdf_toolkit.py`: Phân hệ PDF Pro Studio & iLovePDF Killer Features (True Redaction `ERR_PDF_001`, AES-256 Encryption, Dấu giáp lai đa trang overlap 8% `ERR_PDF_002`, Chuẩn hóa A4 vector `ERR_PDF_003`, Bóc bảng sang Excel `ERR_XLSX_007`, Tổ chức trang trực quan kèm chèn trang trắng A4, Chuyển đổi 2 chiều Ảnh ↔ PDF, Ký tên điện tử & đóng dấu bù góc xoay `page.derotation_matrix`, Làm phẳng 2 chế độ Vector Bake & Strict Raster kèm dọn sạch metadata ẩn `doc.scrub`, Quét và điền biểu mẫu tương tác AcroForms `inspect_pdf_form_fields` & `fill_pdf_form_fields`, và `convert_to_pdfa` nhúng stream ICC sRGB IEC61966-2.1 `/DestOutputProfile` + kiểm kê font).
-  - `core/copilot/` (Universal FTS5 RAG & Hybrid AI Copilot Engine):
-    - `copilot_provider.py`: Kết nối đa hình Hybrid LLM (`BaseCopilotProvider`, `LocalOllamaProvider` tại `localhost:11434`, `GoogleGeminiProvider` ngữ cảnh 1M+ tokens, và `CopilotOrchestrator`) kèm tổng hợp RAG ngoại tuyến và sinh Thẻ Hành Động Tin học Văn phòng (`CopilotActionCard`).
-    - `universal_rag.py`: Động cơ lập chỉ mục và truy xuất ngữ nghĩa đa định dạng (`UniversalRAGEngine`) dùng SQLite FTS5 (`unicode61 remove_diacritics 2`, chế độ WAL) cho các tệp PDF, DOCX, XLSX, CSV, JSON, và Markdown.
+  - `core/copilot/` (Hybrid FTS5 + Vector RAG & Streaming AI Copilot Engine):
+    - `vector_store.py` (v6.0.0): Lưu trữ embedding IEEE-754 `float32` BLOB thuần stdlib SQLite + Ollama `/api/embeddings`, kết hợp **Reciprocal Rank Fusion (`rrf_merge`)** giữa SQLite FTS5 BM25 và Cosine Similarity, tự động fallback về FTS5 thuần khi Ollama ngoại tuyến (0 gói pip mới).
+    - `copilot_provider.py`: Kết nối đa hình Hybrid LLM (`BaseCopilotProvider`, `LocalOllamaProvider` hỗ trợ SSE `stream_response`, `GoogleGeminiProvider`, và `CopilotOrchestrator.stream_chat`) kèm tổng hợp RAG ngoại tuyến và sinh Thẻ Hành Động Tin học Văn phòng thực thi 1-Click (`execute_tool` & điều hướng UI).
+    - `universal_rag.py`: Động cơ lập chỉ mục và truy xuất ngữ nghĩa đa định dạng (`UniversalRAGEngine`) dùng SQLite FTS5 + `VectorEmbeddingStore` tại `.web_outputs/universal_rag_fts.db`.
   - `core/printing/` (Enterprise Printing Engine):
     - `printer_manager.py`: Bộ điều phối máy in doanh nghiệp, giao tiếp trực tiếp Windows Spooler API qua `win32print` + `win32gui.CreateDC("WINSPOOL", ...)`, hỗ trợ truy vấn trạng thái phần cứng và hàng đợi (`get_printer_status`), cấu hình `DEVMODE` cục bộ từng lệnh in qua `DocumentProperties` (`build_devmode`, không đòi `PRINTER_ALL_ACCESS` / `SetPrinter`), chốt chặn **G2 (`DeviceCapabilities DC_BINS` / `DC_DUPLEX` pre-check)**, in ngầm GDI 600 DPI / thang xám `fitz.csGRAY` Mode `"L"`, dọn tệp PDF tạm đồng bộ, Edge Headless và Virtual Spool fallback.
     - `print_optimizer.py`: Bộ tiền xử lý tài liệu in ấn bằng PyMuPDF (`fitz`): Phân tích cú pháp dải trang thông minh (`parse_page_ranges`) hỗ trợ biểu thức `1-5, 8, 11-20` và trích xuất trang (`doc.select`), chuẩn hóa khổ giấy đích (`A4`, `Letter`, `A3`) và căn chỉnh lề an toàn (`fit` thu vừa vùng in máy in chống mất mép viền bảng biểu `ERR_PRINT_001` vs `actual` giữ 100% kích thước gốc), chuyển đổi thang xám Vector nguyên bản (`_apply_vector_grayscale` chuyển toán tử màu sang `/DeviceGray` bảo toàn 100% font chữ vector), bố cục ghép trang đa trang N-Up (2-Up / 4-Up), sắp xếp thứ tự trang in đóng sách kèm bù trượt lề gáy sách (`_apply_booklet_imposition` Shingling Creep Compensation $\Delta x = k \times \text{thickness\_pt}$), dấu thủy ấn bảo mật (Confidential Watermark), và chốt chặn an toàn lề in chống mất chữ `ERR_PRINT_001` (Margin Safety Guard $\ge 5\text{mm}$).
@@ -122,10 +127,11 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
     - `editor.py`: Trình biên tập Canvas tương tác 2 chiều.
     - `legacy/`: Các renderer kế thừa (`canvas`, `plantuml`, `mermaid`).
 
-### 2.2. `server/` — Tầng Giao Thức & Cung Cấp Dịch Vụ (Web API, MCP, SSE)
+### 2.2. `server/` — Tầng Giao Thức & Cung Cấp Dịch Vụ (Web API, MCP v2, SSE)
 
-- `app.py`: Lõi điều phối HTTP Server thuần thư viện chuẩn Python (`127.0.0.1:8000`), quản lý bảo mật Origin/Auth/Sandbox, upload/download, phục vụ Vite static bundle và phân phối các tác vụ nền SSE (`_dispatch_job_submission` hỗ trợ `convert`, `batch-convert`, `ocr-scan`, `mail-merge`, `pipeline-run`, `docx-to-pptx`, `pdf-to-pptx`, `render-diagram`).
-- `mcp_server.py`: Model Context Protocol Server (STDIO JSON-RPC 2.0) tương thích với Claude Desktop, Cursor, và Antigravity IDE. Đăng ký **60 tools** chuẩn (gồm 44 tools v5.0, 12 tools Deep Pure Office IT v5.1.0, và `doc_image_enhance` v5.2.0):
+- `app.py`, `middleware.py`, `schema_validator.py`: HTTP/SSE Server thuần Python (`127.0.0.1:8000`) tổ chức theo `MiddlewareChain` với **Ephemeral 256-bit Session Token** mặc định (`X-Session-Token` / `HttpOnly; SameSite=Strict` cookie, chặn `?api_key=` trên URL), Origin firewall, kiểm định payload theo `core/contracts.py`, và phân hệ routes đã phân rã (`system_routes`, `file_routes`, `history_routes`, `job_routes`, ...).
+- `mcp/` & facade `mcp_server.py`: Model Context Protocol v2 Server (STDIO JSON-RPC 2.0 + HTTP/SSE `/api/mcp`) gồm 7 module tool (`tools_*`), hỗ trợ `resources/list` + `resources/read`, `prompts/list` + `prompts/get`, và `notifications/progress`. Đăng ký **60 tools** chuẩn với 100% `__all__` backward-compatibility tại `server/mcp_server.py`.
+- `job_queue.py` & `jobs/runners.py`: Hàng đợi tác vụ bền bỉ trên SQLite WAL hỗ trợ cả `thread` và `ProcessPoolExecutor` với hủy tác vụ `cancel_job` qua SQLite WAL (`is_job_cancelled`).
   - Macro Tools (11): `env_doctor`, `doc_convert`, `doc_inspect`, `doc_insert_diagram`, `diagram_render`, `pptx_synthesize`, `docx_apply_preset`, `doc_mail_merge`, `doc_redline_diff`, `doc_ocr_scan`, `pdf_quick_tools`.
   - Atomic Office Tools (8): `xlsx_set_cell`, `xlsx_set_range`, `xlsx_insert_rows`, `xlsx_find_anchor`, `docx_inspect_placeholders`, `docx_replace_text`, `docx_insert_paragraph`, `docx_insert_table`.
   - Excel Power Suite & Diff Tools (6): `xlsx_power_clean`, `xlsx_transform_columns`, `xlsx_pivot_chart`, `xlsx_xlookup_join`, `xlsx_split_by_column`, `xlsx_diff_visual`.
@@ -167,10 +173,10 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
 - `validate-project`: Bộ kiểm định hợp nhất toàn project (`tools/validate_project.py` & `npm run validate`) qua 6 cổng mặc định (`python_static`, `env_doctor`, `version_sync`, `docs_sync`, `frontend`, `pytest`) và cổng tùy chọn `--e2e` (`playwright_e2e`).
 - `qa-audit`: Master QA diagnostic and repair pipeline 13 Cổng (`tools/unified_qa_diagnostic.py`).
 
-### 2.4. `ui/` & `src/` — Tầng Giao Diện Người Dùng (Desktop GUI & Web Studio)
+### 2.4. `ui/` & `src/` — Tầng Giao Diện Người Dùng (Native WebView Default & Web Studio)
 
-- `ui/`: Desktop GUI Tkinter độc lập (`main.py`) hỗ trợ `.xlsx`/`.xls`, Windows HiDPI awareness (`_enable_windows_dpi_awareness`), kéo-thả an toàn đường dẫn chứa khoảng trắng (`_parse_dropped_paths`), tab `Enterprise` bố cục lưới co giãn kèm chọn Preset Word / Excel Brief (Word/PDF/MD), Quick Print có xác nhận và Native WebView App Mode (`ui/webview_launcher.py`) chạy offline không cần trình duyệt.
-- `src/`: Web Studio theo ngôn ngữ **Modern Office Clean (`v5.2.0`)** trên nền **React 18 + TypeScript + Tailwind CSS v3 + `lucide-react` + Vite 6** (Light `#F4F6F9` + Dark `#0B1120`, tiêm động `__APP_VERSION__` từ `package.json`, thuần Local `127.0.0.1:8000` với 0 thư viện npm ngoài bổ sung):
+- `ui/`: Kể từ `v6.0.0`, `python main.py` mặc định khởi chạy **Native WebView App Mode** (`ui/webview_launcher.py`) dùng chung 100% React Studio với vòng đời profile `--user-data-dir` cô lập (`ERR_UI_001`) và tiêm `EPHEMERAL_SESSION_TOKEN` qua URL hash. Giao diện Tkinter cũ (`ui/desktop_app.py`) được chuyển sau cờ `--legacy-tk` (deprecated trong v6.0.0, dự kiến loại bỏ ở v6.1.0).
+- `src/`: Web Studio theo ngôn ngữ **Modern Office Clean (`v6.0.0`)** trên nền **React 18 + TypeScript + Tailwind CSS v3 + `lucide-react` + Vite 6 + Vitest** (Light `#F4F6F9` + Dark `#0B1120`, đồng bộ schema từ `core/contracts.py` sang `src/types/api.ts`, SSE Copilot streaming & `execute_tool` Action Cards, Side-by-Side Diff Viewer trên `WordDiffPage`, và Snapshot Undo Stack trên `SessionFilesContext`):
   - `src/App.tsx`, `src/main.tsx`, `src/styles/index.css`: Root Workstation Shell (`100vh` desktop lock, Điều hướng 2 tầng **Icon Rail 6 trụ cột + Contextual Sub-Sidebar** tự gập thành Drawer ở màn `< 1024px`, `HeaderBar` kèm **Storage Status Pill** trực tiếp từ `/api/session/storage-stats` và `Ctrl+K` Command Palette, `SessionFileTray`, `AI Copilot Dock` khóa Local RAG mặc định).
   - `src/context/`, `src/hooks/useExcelSchema.ts`, `src/services/api.ts`, `src/types/`, `src/config/`: `ThemeContext`, `ToastContext`, `SessionFilesContext`, `WorkspaceContext` (`activeDomain`, `mobileNavOpen`), hook đọc & cache cấu trúc Sheet/Cột Excel (`/api/xlsx/inspect-schema`), typed API client & navigation/diagram registries.
   - `src/components/`: UI primitives (`ui/` gồm `ExcelColumnPicker` & `ExcelSheetPicker` hỗ trợ chọn chip/tìm kiếm), layout (`SplitWorkspace` kéo giãn tỷ lệ trái/phải lưu `localStorage` + `topToolbar` + `stickyFooter`), `InlinePreviewPane` đã tách thành 3 viewers độc lập (`viewers/DocxAstViewer.tsx`, `viewers/XlsxGridViewer.tsx`, `viewers/PdfAndMediaViewer.tsx`) kèm công tắc đối chiếu **`[ Bản gốc | Kết quả ]`** và **Fullscreen Preview Modal**, cùng các modals toàn cục (`CopilotSidebar`, `PrintStudioModal`, `HistoryDrawer`, `SystemDiagnosticsModal`, `QuickGuideModal`).
@@ -182,7 +188,8 @@ Tầng này chứa 100% logic thuật toán xử lý dữ liệu và tạo lập
 - `tools/unified_qa_diagnostic.py`: Động cơ chẩn đoán toàn diện 13 Cổng cho DOCX, XLSX, PPTX, Draw.io, và ảnh scan với khả năng tự sửa lỗi (Safe Non-destructive Repair).
 - `tools/validate_project.py`: Trình kiểm định hợp nhất toàn project (6 cổng mặc định: `python_static`, `env_doctor`, `version_sync`, `docs_sync`, `frontend`, `pytest` + cổng tùy chọn `--e2e` cho Playwright).
 - `tools/format_diff_excel.py`: Tiện ích so khớp định dạng 12 cổng bảng tính Excel.
-- `tools/bump_version.py` & `tools/sync_core_docs.py`: Tự động đồng bộ 10 điểm neo phiên bản (`ERR_VER_001`) và kiểm định đối xứng ngữ nghĩa bộ tài liệu lõi (`ERR_DOC_SYNC_001`).
+- `tools/bump_version.py`, `tools/sync_core_docs.py`, `tools/export_ts_contracts.py` & `tools/gen_docs_catalog.py`: Tự động đồng bộ 10+ điểm neo phiên bản (`ERR_VER_001`), kiểm định đối xứng ngữ nghĩa bộ tài liệu lõi (`ERR_DOC_SYNC_001`), đồng bộ schema `core/contracts.py -> src/types/api.ts`, và tự sinh danh mục `docs/MCP_AND_CLI_CATALOG.md`.
+- `tools/package_desktop.py`: Bộ đóng gói **Portable Desktop Release** (`deliverables/AntigravityOfficeStudio-Portable-v<ver>/`) kèm launcher 1-click `.bat`/`.sh` và tùy chọn `.zip`.
 - `tools/gen_*.py`: Các bộ sinh sơ đồ kỹ thuật chuẩn (`gen_canvas_erd.py`, `gen_hub_spoke_flow.py`, `gen_master_erd.py`, `gen_usecase_diagram.py`, `gen_illustration_assets.py`).
 - `tools/deliverables/`: Lưu trữ riêng các scripts xuất báo cáo/đồ án cá nhân (được loại trừ trong `.gitignore` để giữ kho mã nguồn chính luôn gọn sạch).
 

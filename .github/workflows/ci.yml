@@ -1,0 +1,50 @@
+name: Antigravity Office Studio CI
+
+on:
+  push:
+    branches: [main, master, "feat/**"]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Install Frontend dependencies
+        run: npm ci
+
+      - name: Check Python <-> TypeScript Contract Parity
+        run: python tools/export_ts_contracts.py --check
+
+      - name: Run Frontend Typecheck, Vitest Unit Tests & Build
+        run: |
+          npm run typecheck
+          npm run test:unit
+          npm run build
+
+      - name: Check Auto-Generated MCP & CLI Docs Catalog
+        run: python tools/gen_docs_catalog.py --check
+
+      - name: Run Unified Project Validation Gates
+        run: python tools/validate_project.py --json

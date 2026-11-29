@@ -65,12 +65,15 @@ class UniversalRAGEngine:
     Universal Office Document Knowledge Base powered by SQLite FTS5 and Semantic Chunking.
     """
 
-    def __init__(self, db_path: Optional[str] = None) -> None:
+    def __init__(self, db_path: Optional[str] = None, embed_client: Optional[Any] = None) -> None:
         resolved = os.path.abspath(db_path or DEFAULT_RAG_DB_PATH)
         if db_path is None:
             _migrate_legacy_rag_db_if_needed(resolved)
         self.db_path = resolved
         self._ensure_schema()
+        from .vector_store import VectorEmbeddingStore
+
+        self.vector_store = VectorEmbeddingStore(self.db_path, embed_client=embed_client)
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
@@ -343,14 +346,15 @@ class UniversalRAGEngine:
 
         raise ValueError(f"Unsupported file type for Universal RAG indexing: .{ext}")
 
-    def index_chunks(self, chunks: List[DocumentChunk]) -> int:
-        """Persists a list of DocumentChunks into the SQLite FTS5 table with retry backoff."""
+    def index_chunks(self, chunks: List[DocumentChunk], *, embed_vectors: bool = False) -> int:
+        """Persists a list of DocumentChunks into SQLite FTS5 (and optional Ollama vector store)."""
         if not chunks:
             return 0
 
         doc_id = chunks[0].doc_id
         filename = chunks[0].filename
         file_type = chunks[0].file_type
+        inserted_count = 0
 
         for attempt in range(5):
             conn = self._get_connection()
@@ -375,20 +379,38 @@ class UniversalRAGEngine:
                     (doc_id, filename, file_type, len(chunks), time.time()),
                 )
                 conn.commit()
-                return len(chunks)
+                inserted_count = len(chunks)
+                break
             except sqlite3.OperationalError:
                 if attempt == 4:
                     raise
                 time.sleep(0.05 * (2 ** attempt))
             finally:
                 conn.close()
-        return 0
 
-    def index_file(self, file_path: str, max_chars: int = 900) -> Dict[str, Any]:
-        """Extracts and indexes a single document into the FTS5 store."""
+        if embed_vectors and inserted_count > 0:
+            self.vector_store.delete_document(doc_id)
+            for c in chunks:
+                emb = self.vector_store.embed_client.embed_text(f"{c.section_title}\n{c.content}")
+                if emb is None:
+                    break
+                self.vector_store.upsert_embedding(
+                    doc_id=c.doc_id,
+                    filename=c.filename,
+                    file_type=c.file_type,
+                    section_title=c.section_title,
+                    chunk_index=c.chunk_index,
+                    content=c.content,
+                    embedding=emb,
+                )
+
+        return inserted_count
+
+    def index_file(self, file_path: str, max_chars: int = 900, *, embed_vectors: bool = False) -> Dict[str, Any]:
+        """Extracts and indexes a single document into FTS5 (and optionally vector store)."""
         t0 = time.perf_counter()
         chunks = self.extract_chunks_from_file(file_path, max_chars=max_chars)
-        count = self.index_chunks(chunks)
+        count = self.index_chunks(chunks, embed_vectors=embed_vectors)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return {
             "success": True,
@@ -434,6 +456,33 @@ class UniversalRAGEngine:
         return " OR ".join(f'"{t}"*' for t in filtered[:12])
 
     def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        file_type: Optional[str] = None,
+        mode: str = "fts5",
+    ) -> List[Dict[str, Any]]:
+        """
+        Search indexed chunks via SQLite FTS5 BM25, dense Ollama embeddings (`mode='vector'`),
+        or Reciprocal Rank Fusion (`mode='hybrid'`, falling back cleanly to FTS5 if Ollama offline).
+        """
+        if mode in ("hybrid", "vector") and self.vector_store.count_vectors() > 0:
+            query_vec = self.vector_store.embed_client.embed_text(query)
+            if query_vec:
+                vec_hits = self.vector_store.search_by_vector(
+                    query_vec, top_k=top_k, file_type=file_type
+                )
+                if mode == "vector":
+                    return vec_hits
+                fts_hits = self._search_fts_only(query, top_k=top_k * 2, file_type=file_type)
+                if vec_hits:
+                    from .vector_store import rrf_merge
+
+                    return rrf_merge(fts_hits, vec_hits, top_k=top_k)
+
+        return self._search_fts_only(query, top_k=top_k, file_type=file_type)
+
+    def _search_fts_only(
         self,
         query: str,
         top_k: int = 5,
@@ -519,6 +568,7 @@ class UniversalRAGEngine:
             return {
                 "total_documents": int(row["cnt"] if row else 0),
                 "total_chunks": int(row["total_chunks"] if row else 0),
+                "total_vectors": self.vector_store.count_vectors(),
                 "recent_documents": docs,
             }
         finally:
@@ -538,10 +588,11 @@ class UniversalRAGEngine:
             conn.close()
 
     def delete_document(self, doc_id: str) -> Dict[str, Any]:
-        """Removes a document and all of its chunks from FTS5 RAG storage."""
+        """Removes a document and all of its chunks from FTS5 & Vector RAG storage."""
         clean_id = (doc_id or "").strip()
         if not clean_id:
             return {"success": False, "error": "doc_id không được để trống", "removed": False}
+        self.vector_store.delete_document(clean_id)
         conn = self._get_connection()
         try:
             cursor = conn.cursor()
@@ -554,7 +605,8 @@ class UniversalRAGEngine:
             conn.close()
 
     def clear_all(self) -> Dict[str, Any]:
-        """Clears every indexed document and chunk from the FTS5 RAG vault."""
+        """Clears every indexed document and chunk from the FTS5 & Vector RAG vault."""
+        self.vector_store.clear_all()
         conn = self._get_connection()
         try:
             cursor = conn.cursor()

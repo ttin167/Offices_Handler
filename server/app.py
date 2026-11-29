@@ -28,7 +28,7 @@ from core.utils.runtime import configure_utf8_stdio
 
 configure_utf8_stdio()
 
-APP_VERSION = "5.2.0"
+APP_VERSION = "6.0.0"
 
 from core.converter.engine import convert_universal
 from core.converter.pdf_toolkit import (
