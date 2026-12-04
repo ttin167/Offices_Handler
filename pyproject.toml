@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-doc-handler"
-version = "4.6.0"
+version = "6.0.0"
 description = "Universal Office Document Studio & Precision Technical Diagram Engine for Antigravity AI and Developers"
 readme = "README.md"
 authors = [{ name = "YukiiMin" }]
@@ -40,6 +40,7 @@ dependencies = [
     "openpyxl>=3.1.5",
     "pillow>=10.0.0",
     "pyyaml>=6.0",
+    "numpy>=1.26.0",
 ]
 
 [project.optional-dependencies]
@@ -47,6 +48,30 @@ windows = [
     "pywin32>=311",
     "xlwings>=0.31.0",
     "tkinterdnd2>=0.6.3",
+]
+security = [
+    "cryptography>=42.0.0",
+    "python-pkcs11>=0.7.0",
+    "asn1crypto>=1.5.1",
+]
+legacy-xls = [
+    "xlrd>=2.0.1",
+    "xlwt>=1.3.0",
+]
+office-extra = [
+    "msoffcrypto-tool>=5.4.0",
+    "pyxlsb>=1.0.10",
+    "extract-msg>=0.48.0",
+]
+full = [
+    "cryptography>=42.0.0",
+    "python-pkcs11>=0.7.0",
+    "asn1crypto>=1.5.1",
+    "xlrd>=2.0.1",
+    "xlwt>=1.3.0",
+    "msoffcrypto-tool>=5.4.0",
+    "pyxlsb>=1.0.10",
+    "extract-msg>=0.48.0",
 ]
 
 [project.scripts]
@@ -57,10 +82,29 @@ spec-render = "ai_tools_cli:main_spec_render"
 docx-tools = "ai_tools_cli:main"
 diagram-editor = "diagram_editor:main"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["*"]
-exclude = ["tests*", "scratch*"]
+include = ["core*", "server*", "cli*", "ui*"]
+exclude = [
+    "tests*",
+    "scratch*",
+    "node_modules*",
+    ".web_uploads*",
+    ".web_outputs*",
+    "diagram_assets*",
+    "excel_assets*",
+    "mermaid_themes*",
+    "output*",
+    "public*",
+    "src*",
+    "docs*",
+    "presets*",
+    "specs*",
+    "legacy_engines*",
+]
 
 [tool.pyrefly]
 search-path = ["."]

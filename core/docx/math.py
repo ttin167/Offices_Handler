@@ -117,6 +117,64 @@ def replace_latex_symbols(text: str) -> str:
     return text
 
 
+_VIETNAMESE_DIACRITICS_RE = re.compile(
+    r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ"
+    r"ÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]"
+)
+_DATE_OR_FRACTION_RE = re.compile(r"^\s*\d{1,2}\s*/\s*\d{1,2}(?:\s*/\s*\d{2,4})?\s*$")
+_SNAKE_CODE_RE = re.compile(r"\b[A-Za-z0-9]+_[A-Za-z0-9]+_[A-Za-z0-9_]+\b")
+_WORD_SLASH_WORD_RE = re.compile(r"[A-Za-zÀ-ỹ]{2,}\s*/\s*[A-Za-zÀ-ỹ]{2,}")
+_CURRENCY_WORDS_RE = re.compile(r"\b(?:triệu|đồng|VNĐ|VND|USD|tháng|năm|ngày|tuần|giờ)\b", re.IGNORECASE)
+
+
+def is_valid_math_expression(expr: str) -> bool:
+    """
+    Guard clause to prevent math tokenizer over-triggering on normal dates,
+    percentages (150%, 300%), Vietnamese slash words (giờ/ngày, lễ/tết),
+    business terms, currency ranges, or code identifiers/assignments.
+    """
+    cleaned = (expr or "").strip()
+    if not cleaned:
+        return False
+
+    # 1. Reject percentage expressions or business formulas (e.g. 150%, 300%, 150% + 30% = 200%)
+    if re.search(r"\d+%", cleaned) and not any(m in cleaned for m in (r"\frac", r"\sqrt", r"\sum", r"\int")):
+        return False
+
+    # 2. Reject date strings like 31/03, 01/01, 30/04/2026
+    if _DATE_OR_FRACTION_RE.match(cleaned):
+        return False
+
+    # 3. Strip \text{...} before checking for Vietnamese prose or slash words
+    without_text_macro = re.sub(r"\\text\{[^}]*\}", "", cleaned)
+
+    # Reject Vietnamese diacritics or currency/time unit words outside \text{...}
+    if _VIETNAMESE_DIACRITICS_RE.search(without_text_macro):
+        return False
+    if _CURRENCY_WORDS_RE.search(without_text_macro):
+        return False
+    if _WORD_SLASH_WORD_RE.search(without_text_macro):
+        return False
+
+    # 4. Reject snake_case code identifiers or python code assignments
+    if _SNAKE_CODE_RE.search(without_text_macro):
+        return False
+    if re.search(r"\b[a-z0-9_]{2,}_[a-z0-9_]+\b", without_text_macro):
+        return False
+    if re.search(r"^[a-zA-Z0-9_]+\s*=\s*[a-zA-Z0-9_().*+\-/]+$", without_text_macro):
+        return False
+
+    # 5. Math expression must contain at least one LaTeX macro, power/exponent (^),
+    # or subscript identifier (_{...} or _[a-z0-9])
+    has_latex_macro = bool(re.search(r"\\[a-zA-Z]+", cleaned))
+    has_exp = "^" in cleaned
+    has_sub = bool(re.search(r"_[a-zA-Z0-9{]", cleaned))
+    if not (has_latex_macro or has_exp or has_sub):
+        return False
+
+    return True
+
+
 def parse_inline_math(expr: str) -> List[MathRunToken]:
     r"""
     Parses a LaTeX-style inline mathematical expression into structured tokens.
@@ -241,25 +299,44 @@ def parse_inline_math(expr: str) -> List[MathRunToken]:
     return merged
 
 
+def _infer_paragraph_font(paragraph: Any, fallback: str = "Calibri") -> str:
+    """Resolve active paragraph or document font name instead of hardcoding Arial."""
+    try:
+        st = getattr(paragraph, "style", None)
+        if st is not None and st.font and st.font.name:
+            return st.font.name
+        part = getattr(paragraph, "part", None)
+        doc = getattr(part, "document", None) if part is not None else None
+        if doc is not None:
+            from core.docx.design_system import resolve_document_font
+            return resolve_document_font(doc, fallback=fallback)
+    except Exception:
+        pass
+    return fallback
+
+
 def add_math_token_run(
     paragraph: Any,
     token: MathRunToken,
     base_font_size_pt: float = 11.0,
-    font_name: str = "Arial",
+    font_name: Optional[str] = None,
     color_rgb: Optional[RGBColor] = None,
     inherited_bold: bool = False
 ) -> Any:
     """Appends an individual MathRunToken as a styled OpenXML run to a paragraph."""
+    from core.docx.design_system import apply_run_font
+
+    eff_font = font_name or _infer_paragraph_font(paragraph)
     run = paragraph.add_run(token.text)
-    run.font.name = font_name
-    run.italic = token.is_italic
-    run.bold = token.is_bold or inherited_bold
-
     effective_pt = base_font_size_pt * token.scale_size
-    run.font.size = Pt(effective_pt)
-
-    if color_rgb:
-        run.font.color.rgb = color_rgb
+    apply_run_font(
+        run,
+        eff_font,
+        effective_pt,
+        bold=(token.is_bold or inherited_bold),
+        italic=token.is_italic,
+        color_rgb=color_rgb,
+    )
 
     # Apply vertical alignment for subscript / superscript
     if token.is_subscript or token.is_superscript:
@@ -330,7 +407,7 @@ SYMBOL_FALLBACK_REGEX = re.compile(
 def _add_run_with_font_fallback(
     paragraph: Any,
     text: str,
-    base_font: str = "Arial",
+    base_font: Optional[str] = None,
     size_pt: float = 11.0,
     color_rgb: Optional[RGBColor] = None,
     bold: bool = False,
@@ -342,39 +419,31 @@ def _add_run_with_font_fallback(
     """
     if not text:
         return
+    from core.docx.design_system import apply_run_font
+
+    eff_base = base_font or _infer_paragraph_font(paragraph)
     is_win = sys.platform == "win32"
     tokens = SYMBOL_FALLBACK_REGEX.split(text)
     for tok in tokens:
         if not tok:
             continue
         run = paragraph.add_run(tok)
-        run.bold = bold
-        run.italic = italic
-        run.font.size = Pt(size_pt)
-        if color_rgb:
-            run.font.color.rgb = color_rgb
 
         if SYMBOL_FALLBACK_REGEX.match(tok):
             if tok in "↔→←↑↓↻⇄⇒⇌":
                 target_font = "Segoe UI Symbol" if is_win else "DejaVu Sans"
             else:
                 target_font = "Segoe UI Emoji" if is_win else "Noto Color Emoji"
-            run.font.name = target_font
-            try:
-                rPr = run._r.get_or_add_rPr()
-                rFonts = parse_xml(f'<w:rFonts xmlns:w="{W_NS}" w:ascii="{target_font}" w:hAnsi="{target_font}" w:cs="{target_font}"/>')
-                rPr.append(rFonts)
-            except Exception:
-                pass
+            apply_run_font(run, target_font, size_pt, bold=bold, italic=italic, color_rgb=color_rgb)
         else:
-            run.font.name = base_font
+            apply_run_font(run, eff_base, size_pt, bold=bold, italic=italic, color_rgb=color_rgb)
 
 
 def add_math_to_paragraph(
     paragraph: Any,
     text: str,
     base_font_size_pt: float = 11.0,
-    font_name: str = "Arial",
+    font_name: Optional[str] = None,
     color_rgb: Optional[RGBColor] = None,
     bold: bool = False
 ) -> None:
@@ -386,6 +455,8 @@ def add_math_to_paragraph(
     if not text:
         return
 
+    eff_font = font_name or _infer_paragraph_font(paragraph)
+
     # Split on $$block math$$ or $inline math$
     parts = re.split(r"(\$\$.*?\$\$|\$.*?\$)", text)
 
@@ -396,6 +467,17 @@ def add_math_to_paragraph(
         # Case 1: Block equation $$...$$
         if part.startswith("$$") and part.endswith("$$") and len(part) >= 4:
             math_expr = part[2:-2].strip()
+            if not is_valid_math_expression(math_expr):
+                _add_run_with_font_fallback(
+                    paragraph,
+                    part,
+                    base_font=eff_font,
+                    size_pt=base_font_size_pt,
+                    color_rgb=color_rgb,
+                    bold=bold,
+                    italic=False
+                )
+                continue
             # If complex fraction or user opted for block OMML, inject OMML element
             if r"\frac" in math_expr or len(math_expr) > 25:
                 omml_elem = create_omml_equation_element(math_expr)
@@ -407,7 +489,7 @@ def add_math_to_paragraph(
                         paragraph,
                         tok,
                         base_font_size_pt=base_font_size_pt,
-                        font_name=font_name,
+                        font_name=eff_font,
                         color_rgb=color_rgb,
                         inherited_bold=bold
                     )
@@ -416,51 +498,77 @@ def add_math_to_paragraph(
         # Case 2: Inline math $...$
         if part.startswith("$") and part.endswith("$") and len(part) >= 2:
             math_expr = part[1:-1].strip()
+            if not is_valid_math_expression(math_expr):
+                _add_run_with_font_fallback(
+                    paragraph,
+                    part,
+                    base_font=eff_font,
+                    size_pt=base_font_size_pt,
+                    color_rgb=color_rgb,
+                    bold=bold,
+                    italic=False
+                )
+                continue
             tokens = parse_inline_math(math_expr)
             for tok in tokens:
                 add_math_token_run(
                     paragraph,
                     tok,
                     base_font_size_pt=base_font_size_pt,
-                    font_name=font_name,
+                    font_name=eff_font,
                     color_rgb=color_rgb,
                     inherited_bold=bold
                 )
             continue
 
-        # Case 3: Regular text (clean inline code / backticks, then handle bold **text** and italic *text*)
-        clean_part = re.sub(r"`(.*?)`", r"\1", part).replace("`", "")
-        sub_tokens = re.split(r"(\*\*.*?\*\*|\*.*?\*)", clean_part)
-        for s_tok in sub_tokens:
-            if not s_tok:
+        # Case 3: Regular text (preserve inline code `...` as Consolas, then handle bold **text** and italic *text*)
+        code_splits = re.split(r"(`[^`]+`)", part)
+        for c_seg in code_splits:
+            if not c_seg:
                 continue
-            if s_tok.startswith("**") and s_tok.endswith("**") and len(s_tok) >= 4:
+            if c_seg.startswith("`") and c_seg.endswith("`") and len(c_seg) >= 2:
                 _add_run_with_font_fallback(
                     paragraph,
-                    s_tok[2:-2],
-                    base_font=font_name,
-                    size_pt=base_font_size_pt,
-                    color_rgb=color_rgb,
-                    bold=True,
-                    italic=False
-                )
-            elif s_tok.startswith("*") and s_tok.endswith("*") and len(s_tok) >= 2:
-                _add_run_with_font_fallback(
-                    paragraph,
-                    s_tok[1:-1],
-                    base_font=font_name,
-                    size_pt=base_font_size_pt,
-                    color_rgb=color_rgb,
-                    bold=bold,
-                    italic=True
-                )
-            else:
-                _add_run_with_font_fallback(
-                    paragraph,
-                    s_tok,
-                    base_font=font_name,
-                    size_pt=base_font_size_pt,
+                    c_seg[1:-1],
+                    base_font="Consolas",
+                    size_pt=max(8.5, base_font_size_pt - 1.0),
                     color_rgb=color_rgb,
                     bold=bold,
                     italic=False
                 )
+                continue
+            clean_part = c_seg.replace("`", "")
+            sub_tokens = re.split(r"(\*\*.*?\*\*|\*.*?\*)", clean_part)
+            for s_tok in sub_tokens:
+                if not s_tok:
+                    continue
+                if s_tok.startswith("**") and s_tok.endswith("**") and len(s_tok) >= 4:
+                    _add_run_with_font_fallback(
+                        paragraph,
+                        s_tok[2:-2],
+                        base_font=eff_font,
+                        size_pt=base_font_size_pt,
+                        color_rgb=color_rgb,
+                        bold=True,
+                        italic=False
+                    )
+                elif s_tok.startswith("*") and s_tok.endswith("*") and len(s_tok) >= 2:
+                    _add_run_with_font_fallback(
+                        paragraph,
+                        s_tok[1:-1],
+                        base_font=eff_font,
+                        size_pt=base_font_size_pt,
+                        color_rgb=color_rgb,
+                        bold=bold,
+                        italic=True
+                    )
+                else:
+                    _add_run_with_font_fallback(
+                        paragraph,
+                        s_tok,
+                        base_font=eff_font,
+                        size_pt=base_font_size_pt,
+                        color_rgb=color_rgb,
+                        bold=bold,
+                        italic=False
+                    )

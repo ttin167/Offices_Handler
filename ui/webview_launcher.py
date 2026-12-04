@@ -107,12 +107,14 @@ def launch_native_web_studio(
     and opens a frameless Desktop Native App window (`--app` mode with isolated `--user-data-dir`).
     When the user closes the window, automatically shuts down the server and cleans up the temp profile.
     """
-    from server.app import OfficeApiHandler
+    from server.app import OfficeApiHandler, init_ephemeral_session_token
 
+    session_token = init_ephemeral_session_token()
     bound_port = _find_free_port(port)
     server = ThreadingHTTPServer(("127.0.0.1", bound_port), OfficeApiHandler)
     actual_port = int(server.server_address[1])
-    app_url = f"http://127.0.0.1:{actual_port}"
+    base_url = f"http://127.0.0.1:{actual_port}"
+    app_url = f"{base_url}/#ag_token={session_token}" if session_token else base_url
 
     server_thread = threading.Thread(target=server.serve_forever, name="AntigravityWebStudioDaemon", daemon=True)
     server_thread.start()

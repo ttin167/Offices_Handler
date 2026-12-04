@@ -11,12 +11,15 @@ from .writer import (
     patch_docx_template,
     inject_content_into_docx,
     inject_diagram_into_docx,
+    insert_paragraph_at_anchor,
+    insert_table_at_anchor,
 )
 from .presets import (
     apply_preset_to_document,
     load_preset,
     list_available_presets,
     build_administrative_header,
+    build_administrative_signature_block,
 )
 from .advanced_engine import (
     inject_dynamic_page_numbers,
@@ -45,6 +48,38 @@ from .diff_engine import (
     compare_docx_documents,
 )
 from .post_processor import post_process_docx, calculate_heuristic_column_widths
+from .design_system import (
+    DocxTheme,
+    get_theme,
+    apply_document_typography,
+    apply_run_font,
+    resolve_document_font,
+    build_cover_page,
+    inject_native_toc,
+    setup_header_footer,
+    build_callout_box,
+    build_code_card,
+    format_table_modern_clean,
+    detect_column_alignment,
+    format_token_value,
+    number_to_vietnamese_words,
+    THEME_MODERN_TECH,
+    THEME_EXECUTIVE_CLASSIC,
+    THEME_NGHIDINH30,
+)
+from .toolkit import (
+    polish_docx_document,
+    merge_docx_files,
+    split_docx_by_heading,
+    apply_docx_watermark_and_hf,
+    accept_revisions_and_clean_comments,
+)
+from core.writing_style import (
+    analyze_docx_writing_style,
+    apply_writing_style_to_document,
+    apply_writing_style_to_docx,
+    list_writing_styles,
+)
 
 __all__ = [
     "read_docx",
@@ -54,6 +89,11 @@ __all__ = [
     "patch_docx_template",
     "inject_content_into_docx",
     "inject_diagram_into_docx",
+    "insert_paragraph_at_anchor",
+    "insert_table_at_anchor",
+    "apply_document_typography",
+    "apply_run_font",
+    "resolve_document_font",
     "inject_dynamic_page_numbers",
     "format_figure_captions",
     "rebuild_table_of_contents",
@@ -82,4 +122,13 @@ __all__ = [
     "tokenize_text",
     "diff_token_sequences",
     "compare_docx_documents",
+    "number_to_vietnamese_words",
+    "polish_docx_document",
+    "merge_docx_files",
+    "split_docx_by_heading",
+    "apply_docx_watermark_and_hf",
+    "analyze_docx_writing_style",
+    "apply_writing_style_to_document",
+    "apply_writing_style_to_docx",
+    "list_writing_styles",
 ]

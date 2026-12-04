@@ -1,6 +1,15 @@
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+const devApiToken = (process.env.ANTIGRAVITY_DEV_TOKEN || '').trim();
 
 export default defineConfig({
+  plugins: [react()],
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version || '5.2.0'),
+  },
   server: {
     port: 5173,
     host: '127.0.0.1',
@@ -13,12 +22,14 @@ export default defineConfig({
         '**/tests/**',
         '**/*.db',
         '**/*.db-journal',
+        '**/*.db-wal',
         '**/*.mmd',
         '**/*.png',
         '**/*.svg',
         '**/*.docx',
         '**/*.pptx',
         '**/*.pdf',
+        '**/*.xlsx',
         '**/*.tmp',
         '**/~$*',
         '**/.~lock.*',
@@ -29,6 +40,11 @@ export default defineConfig({
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
         configure: (proxy) => {
+          proxy.on('proxyReq', (proxyReq) => {
+            if (devApiToken && !proxyReq.getHeader('X-Session-Token')) {
+              proxyReq.setHeader('X-Session-Token', devApiToken);
+            }
+          });
           proxy.on('error', (err, _req, res) => {
             if (err.code === 'ECONNREFUSED' && res && !res.headersSent) {
               res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -41,14 +57,14 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    sourcemap: true,
+    sourcemap: false,
     rollupOptions: {
       output: {
-          manualChunks(id) {
-            if (id.includes('node_modules/three')) return 'three';
-            if (id.includes('node_modules/lucide')) return 'lucide';
-          },
+        manualChunks(id) {
+          if (id.includes('node_modules/react')) return 'react-vendor';
+          if (id.includes('node_modules/lucide-react')) return 'lucide';
         },
       },
     },
-  });
+  },
+});

@@ -16,6 +16,7 @@ from core.security.sanitizer import (
     redact_pii_text,
     sanitize_document,
 )
+from core.security.clean_before_send import clean_before_send
 
 __all__ = [
     "DocumentSecurityAuditor",
@@ -26,4 +27,5 @@ __all__ = [
     "audit_document_security",
     "redact_pii_text",
     "sanitize_document",
+    "clean_before_send",
 ]

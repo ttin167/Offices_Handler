@@ -1,0 +1,76 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-[#F4F6F9] text-slate-900 font-sans text-[13px] leading-relaxed selection:bg-indigo-100 selection:text-indigo-950 dark:bg-[#0B1120] dark:text-slate-100 dark:selection:bg-indigo-900/60 dark:selection:text-indigo-100;
+  }
+}
+
+@layer components {
+  .office-label {
+    @apply mb-1.5 block text-[12.5px] font-medium text-slate-700 dark:text-slate-200;
+  }
+
+  .office-input {
+    @apply w-full rounded-lg border border-slate-200/90 bg-white px-3 py-2 text-[13px] text-slate-900 shadow-subtle transition-colors placeholder:text-slate-400 hover:border-slate-300 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700/90 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:hover:border-slate-600;
+  }
+
+  .office-select {
+    @apply w-full rounded-lg border border-slate-200/90 bg-white px-2.5 py-2 text-[13px] text-slate-900 shadow-subtle transition-colors hover:border-slate-300 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700/90 dark:bg-slate-950 dark:text-slate-100 dark:hover:border-slate-600;
+  }
+
+  .office-subcard {
+    @apply space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800/90 dark:bg-slate-950/50;
+  }
+}
+
+/* Subtle Modern Office Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  @apply rounded-full bg-slate-300/75 hover:bg-slate-400 dark:bg-slate-700/75 dark:hover:bg-slate-600;
+}
+
+/* Shimmer loading animation (Guard G3) */
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.shimmer-bar {
+  background: linear-gradient(90deg, #e2e8f0 25%, #f1f5f9 50%, #e2e8f0 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s infinite linear;
+}
+
+html.dark .shimmer-bar {
+  background: linear-gradient(90deg, #1e293b 25%, #334155 50%, #1e293b 75%);
+  background-size: 200% 100%;
+}
+
+/* A4 Word Document Paper Preview (dynamic typography injected from DOCX metadata) */
+.docx-paper-sheet {
+  @apply mx-auto w-full max-w-[794px] bg-white text-slate-900 shadow-panel border border-slate-200/90 rounded-md px-8 py-8 dark:bg-slate-900 dark:text-slate-100 dark:border-slate-800;
+  font-family: 'Calibri', 'Segoe UI', system-ui, sans-serif;
+}

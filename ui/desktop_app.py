@@ -26,12 +26,32 @@ except (ImportError, ValueError):
     from core.converter.engine import convert_universal, get_pdf_page_count  # type: ignore
 
 
+def _enable_windows_dpi_awareness() -> bool:
+    """Enable Windows system DPI awareness before Tk initialization to avoid blurry font scaling."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        shcore = getattr(ctypes.windll, "shcore", None)
+        if shcore is not None and hasattr(shcore, "SetProcessDpiAwareness"):
+            shcore.SetProcessDpiAwareness(1)
+            return True
+        user32 = getattr(ctypes.windll, "user32", None)
+        if user32 is not None and hasattr(user32, "SetProcessDPIAware"):
+            user32.SetProcessDPIAware()
+            return True
+    except Exception:
+        pass
+    return False
+
+
 class UniversalDocStudioApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Universal Document Studio — PDF ↔ DOCX ↔ Markdown")
-        self.root.geometry("860x720")
-        self.root.minsize(800, 640)
+        self.root.title("Universal Document Studio v5.0 — PDF ↔ DOCX ↔ Markdown")
+        self.root.geometry("940x760")
+        self.root.minsize(880, 680)
 
         self.is_converting = False
         self.last_output_path = ""
@@ -48,6 +68,11 @@ class UniversalDocStudioApp:
             style.theme_use("vista")
         elif "clam" in available_themes:
             style.theme_use("clam")
+
+        style.configure(".", font=("Segoe UI", 9))
+        style.configure("TButton", padding=(10, 5), font=("Segoe UI", 9))
+        style.configure("TLabelframe.Label", font=("Segoe UI", 9, "bold"), foreground="#1e293b")
+        style.configure("TNotebook.Tab", padding=(12, 6), font=("Segoe UI", 9))
 
         self.root.configure(bg="#f8fafc")
 
@@ -113,7 +138,7 @@ class UniversalDocStudioApp:
 
     def _build_single_tab(self) -> None:
         # Source File Section
-        file_box = ttk.LabelFrame(self.tab_single, text=" Tệp Nguồn đầu vào (PDF / DOCX / MD) ", padding=10)
+        file_box = ttk.LabelFrame(self.tab_single, text=" Tệp Nguồn đầu vào (PDF / DOCX / MD / XLSX / XLS) ", padding=10)
         file_box.pack(fill=tk.X, pady=(0, 10))
 
         f_row = ttk.Frame(file_box)
@@ -126,8 +151,8 @@ class UniversalDocStudioApp:
         btn_browse_src = ttk.Button(f_row, text="Chọn Tệp...", command=self._browse_single_src)
         btn_browse_src.pack(side=tk.RIGHT)
 
-        dnd_text = "💡 Kéo & thả file (.pdf, .docx, .md) trực tiếp vào ô trên hoặc bấm 'Chọn Tệp...'" if HAS_DND else "💡 Bấm 'Chọn Tệp...' để duyệt tệp"
-        lbl_hint = tk.Label(master=file_box, text=dnd_text, font=("Segoe UI", 8), fg="#64748b", bg=self.root["bg"])
+        dnd_text = "💡 Kéo & thả file (.pdf, .docx, .md, .xlsx, .xls) trực tiếp vào ô trên hoặc bấm 'Chọn Tệp...'" if HAS_DND else "💡 Bấm 'Chọn Tệp...' để duyệt tệp"
+        lbl_hint = tk.Label(master=file_box, text=dnd_text, font=("Segoe UI", 9), fg="#64748b", bg=self.root["bg"])
         lbl_hint.pack(anchor=tk.W, pady=(4, 0))
 
         # Target Format & Output Path Section
@@ -146,10 +171,11 @@ class UniversalDocStudioApp:
                 "Word Document (.docx)",
                 "Markdown Document (.md - kèm CSS Meta)",
                 "PDF Document (.pdf)",
-                "PowerPoint Presentation (.pptx - Tự động tạo slide từ Word)"
+                "PowerPoint Presentation (.pptx - Tự động tạo slide từ Word)",
+                "Excel Spreadsheet (.xlsx - Bảng tính / Nâng cấp .xls)"
             ],
             state="readonly",
-            width=48
+            width=52
         )
         self.combo_target_fmt.pack(side=tk.LEFT)
         self.combo_target_fmt.current(0)
@@ -175,7 +201,7 @@ class UniversalDocStudioApp:
         ttk.Label(e_row, text="Chế độ xử lý:").pack(side=tk.LEFT, padx=(0, 8))
         lbl_badge = tk.Label(
             master=e_row,
-            text=" Flow Document Native + Smart Post-Processor v3 (Chuẩn ApowerPDF) ",
+            text=" v5.0.0 — Chuẩn A4 & Khóa Phông OpenXML 4 Kênh ",
             bg="#ecfdf5",
             fg="#047857",
             font=("Segoe UI", 9, "bold"),
@@ -222,7 +248,7 @@ class UniversalDocStudioApp:
         btn_browse_src.pack(side=tk.RIGHT)
 
         dnd_text = "💡 Kéo & thả file Word (.docx) trực tiếp vào ô trên hoặc bấm 'Chọn Tệp Word...'" if HAS_DND else "💡 Bấm 'Chọn Tệp Word...' để duyệt tệp"
-        lbl_hint = tk.Label(master=file_box, text=dnd_text, font=("Segoe UI", 8), fg="#64748b", bg=self.root["bg"])
+        lbl_hint = tk.Label(master=file_box, text=dnd_text, font=("Segoe UI", 9), fg="#64748b", bg=self.root["bg"])
         lbl_hint.pack(anchor=tk.W, pady=(4, 0))
 
         # Presentation Settings Section
@@ -392,7 +418,7 @@ class UniversalDocStudioApp:
         self.log_text = tk.Text(
             log_box,
             height=6,
-            font=("Consolas", 8),
+            font=("Consolas", 9),
             bg="#0f172a",
             fg="#e2e8f0",
             relief=tk.FLAT,
@@ -419,12 +445,30 @@ class UniversalDocStudioApp:
         except Exception as err:
             self.log(f"[WARN] DND Warning: {err}")
 
+    @staticmethod
+    def _parse_dropped_paths(raw_data: str, tcl_splitlist=None) -> List[str]:
+        """Parse TkDND dropped path payload safely without breaking paths containing spaces."""
+        text = (raw_data or "").strip()
+        if not text:
+            return []
+        valid_exts = (".pdf", ".docx", ".md", ".xlsx", ".xlsm", ".xls")
+        candidates: List[str] = []
+        if callable(tcl_splitlist):
+            try:
+                candidates = [str(item).strip() for item in tcl_splitlist(text) if str(item).strip()]
+            except Exception:
+                candidates = []
+        if not candidates:
+            if text.startswith("{") and text.endswith("}"):
+                text = text[1:-1]
+            candidates = [text] if text.lower().endswith(valid_exts) else text.split()
+        return [os.path.normpath(p) for p in candidates if p.lower().endswith(valid_exts)]
+
     def _handle_drop(self, event) -> None:
-        data = event.data.strip()
-        if data.startswith("{") and data.endswith("}"):
-            data = data[1:-1]
-        valid_exts = (".pdf", ".docx", ".md")
-        files = [f.strip() for f in data.split() if f.strip().lower().endswith(valid_exts)]
+        files = self._parse_dropped_paths(
+            getattr(event, "data", ""),
+            tcl_splitlist=getattr(self.root.tk, "splitlist", None),
+        )
         if not files:
             return
 
@@ -436,6 +480,9 @@ class UniversalDocStudioApp:
                 self.set_pptx_file(files[0])
             else:
                 self.log(f"[CẢNH BÁO] Tab Tạo Slide yêu cầu file Word (.docx), nhận được: {os.path.basename(files[0])}")
+        elif current_tab == 3:
+            self.ent_src_var.set(files[0])
+            self.log(f"[PURE OFFICE] Đã nạp tệp mục tiêu: {os.path.basename(files[0])}")
         else:
             for f in files:
                 if f not in self.batch_files and os.path.isfile(f):
@@ -464,6 +511,14 @@ class UniversalDocStudioApp:
             self.combo_target_fmt.current(0)  # Word (.docx)
             self.entry_pages.config(state=tk.DISABLED)
             self.log(f"[FILE] Đã chọn Markdown: {os.path.basename(file_path)}")
+        elif src_ext == ".xls":
+            self.combo_target_fmt.current(4)  # Excel (.xlsx)
+            self.entry_pages.config(state=tk.DISABLED)
+            self.log(f"[FILE] Đã chọn Excel Legacy (.xls): {os.path.basename(file_path)}")
+        elif src_ext in (".xlsx", ".xlsm"):
+            self.combo_target_fmt.current(2)  # PDF (.pdf)
+            self.entry_pages.config(state=tk.DISABLED)
+            self.log(f"[FILE] Đã chọn Excel: {os.path.basename(file_path)}")
 
         self._update_output_path()
 
@@ -502,6 +557,8 @@ class UniversalDocStudioApp:
         val = self.combo_target_fmt.get().lower()
         if "powerpoint" in val or ".pptx" in val:
             return ".pptx"
+        elif "excel" in val or ".xlsx" in val:
+            return ".xlsx"
         elif "word" in val or ".docx" in val:
             return ".docx"
         elif "markdown" in val or ".md" in val:
@@ -525,9 +582,10 @@ class UniversalDocStudioApp:
         selected = filedialog.askopenfilename(
             title="Chọn tệp nguồn cần chuyển đổi",
             filetypes=[
-                ("Supported Documents (*.pdf, *.docx, *.md)", "*.pdf;*.docx;*.md"),
+                ("Supported Office Documents", "*.pdf;*.docx;*.md;*.xlsx;*.xlsm;*.xls"),
                 ("PDF Documents (*.pdf)", "*.pdf"),
                 ("Word Documents (*.docx)", "*.docx"),
+                ("Excel Spreadsheets (*.xlsx, *.xls)", "*.xlsx;*.xlsm;*.xls"),
                 ("Markdown Documents (*.md)", "*.md"),
                 ("All Files (*.*)", "*.*")
             ]
@@ -589,8 +647,8 @@ class UniversalDocStudioApp:
         if self.is_converting:
             return
 
-        current_tab = self.notebook.index(self.notebook.select())
-        if current_tab == 0:
+        selected_tab = str(self.notebook.select())
+        if selected_tab == str(self.tab_single):
             src_path = self.single_src_var.get().strip()
             if not src_path or not os.path.isfile(src_path):
                 messagebox.showerror("Lỗi", "Vui lòng chọn một tệp nguồn hợp lệ trước khi chuyển đổi.")
@@ -606,9 +664,9 @@ class UniversalDocStudioApp:
                 args=(src_path, out_path, target_ext, page_range),
                 daemon=True
             ).start()
-        elif current_tab == 1:
+        elif selected_tab == str(self.tab_pptx):
             self._start_pptx_synthesis()
-        else:
+        elif selected_tab == str(self.tab_batch):
             if not self.batch_files:
                 messagebox.showerror("Lỗi", "Danh sách batch đang trống. Vui lòng thêm ít nhất một tệp.")
                 return
@@ -620,6 +678,11 @@ class UniversalDocStudioApp:
                 args=(list(self.batch_files), target_ext),
                 daemon=True
             ).start()
+        else:
+            messagebox.showinfo(
+                "Tác Vụ Pure Office",
+                "Vui lòng chọn tệp mục tiêu và bấm nút chức năng tương ứng ngay trong tab, hoặc mở Web Studio đầy đủ.",
+            )
 
     def _start_pptx_synthesis(self) -> None:
         src_path = self.pptx_src_var.get().strip()
@@ -818,10 +881,10 @@ class UniversalDocStudioApp:
         threading.Thread(target=launch_native_web_studio, daemon=True).start()
 
     def _build_enterprise_tab(self) -> None:
-        """Builds the v4.6 Enterprise Quick Actions Tab (Deep CDR, Excel-to-Brief, PDF/A, Code-to-Diagram)."""
+        """Builds the Pure Office & Enterprise Quick Actions Tab (CDR, Word NĐ30, Excel AST/Brief, PDF/A, Print)."""
         box = ttk.LabelFrame(
             self.tab_enterprise,
-            text=" Tác Vụ Doanh Nghiệp Nhanh (Deep CDR, PII Redact, Excel-to-Brief, PDF/A-2b) ",
+            text=" Tác Vụ Văn Phòng Pure Office & Doanh Nghiệp Nhanh ",
             padding=12,
         )
         box.pack(fill=tk.BOTH, expand=True)
@@ -837,30 +900,88 @@ class UniversalDocStudioApp:
             row1,
             text="Chọn Tệp...",
             command=lambda: self.ent_src_var.set(
-                filedialog.askopenfilename(title="Chọn tài liệu cần xử lý") or self.ent_src_var.get()
+                filedialog.askopenfilename(
+                    title="Chọn tài liệu cần xử lý",
+                    filetypes=[
+                        ("Office & PDF Files", "*.pdf;*.docx;*.xlsx;*.xlsm;*.xls"),
+                        ("All Files (*.*)", "*.*"),
+                    ],
+                )
+                or self.ent_src_var.get()
             ),
         ).pack(side=tk.RIGHT)
 
+        opt_row = ttk.Frame(box)
+        opt_row.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(opt_row, text="Preset Word:").pack(side=tk.LEFT, padx=(0, 6))
+        self.ent_word_preset_var = tk.StringVar(value="nd30")
+        ttk.Combobox(
+            opt_row,
+            textvariable=self.ent_word_preset_var,
+            values=["nd30", "modern_tech", "corporate_report", "executive_classic", "academic_thesis"],
+            state="readonly",
+            width=18,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+
+        ttk.Label(opt_row, text="Excel Brief:").pack(side=tk.LEFT, padx=(0, 6))
+        self.ent_brief_fmt_var = tk.StringVar(value="docx")
+        ttk.Combobox(
+            opt_row,
+            textvariable=self.ent_brief_fmt_var,
+            values=["docx", "pdf", "md"],
+            state="readonly",
+            width=7,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        self.ent_brief_theme_var = tk.StringVar(value="modern_tech")
+        ttk.Combobox(
+            opt_row,
+            textvariable=self.ent_brief_theme_var,
+            values=["modern_tech", "nghidinh30", "executive_classic"],
+            state="readonly",
+            width=17,
+        ).pack(side=tk.LEFT)
+
         btn_grid = ttk.Frame(box)
-        btn_grid.pack(fill=tk.X, pady=8)
+        btn_grid.pack(fill=tk.X, pady=(4, 4))
+        for col in range(3):
+            btn_grid.columnconfigure(col, weight=1, uniform="ent_btn")
 
         ttk.Button(
             btn_grid,
             text="🛡️ Deep CDR & Che Mờ PII",
             command=self._run_quick_cdr_pii,
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        ).grid(row=0, column=0, sticky="ew", padx=4, pady=4)
 
         ttk.Button(
             btn_grid,
-            text="📊 Excel ➔ Word Brief (.docx)",
+            text="📊 Excel ➔ Brief (Word/PDF)",
             command=self._run_quick_excel_brief,
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        ).grid(row=0, column=1, sticky="ew", padx=4, pady=4)
 
         ttk.Button(
             btn_grid,
-            text="🔏 Ký Số PAdES & Xuất PDF/A-2b",
+            text="🔏 Ký Số PAdES & PDF/A-2b",
             command=self._run_quick_pdfa_sign,
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        ).grid(row=0, column=2, sticky="ew", padx=4, pady=4)
+
+        ttk.Button(
+            btn_grid,
+            text="📝 Chuẩn hóa Word (Preset)",
+            command=self._run_quick_word_polish,
+        ).grid(row=1, column=0, sticky="ew", padx=4, pady=4)
+
+        ttk.Button(
+            btn_grid,
+            text="🧮 Excel Tính Cache (<v>)",
+            command=self._run_quick_excel_eval,
+        ).grid(row=1, column=1, sticky="ew", padx=4, pady=4)
+
+        ttk.Button(
+            btn_grid,
+            text="🖨️ In Tài Liệu Nhanh",
+            command=self._run_quick_print,
+        ).grid(row=1, column=2, sticky="ew", padx=4, pady=4)
 
     def _run_quick_cdr_pii(self) -> None:
         src = self.ent_src_var.get().strip()
@@ -877,15 +998,28 @@ class UniversalDocStudioApp:
 
     def _run_quick_excel_brief(self) -> None:
         src = self.ent_src_var.get().strip()
-        if not src or not os.path.isfile(src) or not src.lower().endswith(".xlsx"):
-            messagebox.showwarning("Thiếu tệp Excel", "Vui lòng chọn tệp .xlsx để xuất báo cáo Word Brief.")
+        ext = os.path.splitext(src)[1].lower()
+        if not src or not os.path.isfile(src) or ext not in (".xlsx", ".xlsm", ".xls"):
+            messagebox.showwarning("Thiếu tệp Excel", "Vui lòng chọn tệp .xlsx / .xlsm / .xls để xuất báo cáo Brief.")
             return
-        from core.xlsx.reporting import excel_to_brief
 
-        res = excel_to_brief(src, target_format="docx")
-        self.last_output_path = res["output_path"]
-        self.log(f"[EXCEL-TO-BRIEF] Hoàn tất: {res['output_path']}")
-        messagebox.showinfo("Hoàn tất Excel-to-Brief", f"Báo cáo Word đã lưu tại:\n{res['output_path']}")
+        brief_fmt = (getattr(self, "ent_brief_fmt_var", None).get() if hasattr(self, "ent_brief_fmt_var") else "docx") or "docx"
+        brief_theme = (getattr(self, "ent_brief_theme_var", None).get() if hasattr(self, "ent_brief_theme_var") else "modern_tech") or "modern_tech"
+
+        if ext == ".xls":
+            out_brief = f"{os.path.splitext(src)[0]}_brief.{brief_fmt}"
+            ok, out_path, _elap = convert_universal(src, out_brief)
+            if not ok:
+                messagebox.showerror("Thất bại", f"Không thể xuất Brief từ .xls:\n{out_path}")
+                return
+            self.last_output_path = out_path
+        else:
+            from core.xlsx.reporting import excel_to_brief
+            res = excel_to_brief(src, target_format=brief_fmt, theme=brief_theme)
+            self.last_output_path = res["output_path"]
+
+        self.log(f"[EXCEL-TO-BRIEF] Hoàn tất ({brief_fmt.upper()} / {brief_theme}): {self.last_output_path}")
+        messagebox.showinfo("Hoàn tất Excel-to-Brief", f"Báo cáo đã lưu tại:\n{self.last_output_path}")
 
     def _run_quick_pdfa_sign(self) -> None:
         src = self.ent_src_var.get().strip()
@@ -902,8 +1036,79 @@ class UniversalDocStudioApp:
         self.log(f"[PDF/A-2b & PAdES] Hoàn tất: {res['output_path']}")
         messagebox.showinfo("Hoàn tất Ký Số & PDF/A-2b", f"Tệp lưu trữ đã lưu tại:\n{res['output_path']}")
 
+    def _run_quick_word_polish(self) -> None:
+        src = self.ent_src_var.get().strip()
+        if not src or not os.path.isfile(src) or not src.lower().endswith(".docx"):
+            messagebox.showwarning("Thiếu tệp Word", "Vui lòng chọn tệp .docx để chuẩn hóa bố cục & phông chữ.")
+            return
+        from core.docx.toolkit import polish_docx_document
+
+        preset = (getattr(self, "ent_word_preset_var", None).get() if hasattr(self, "ent_word_preset_var") else "nd30") or "nd30"
+        out_path = f"{os.path.splitext(src)[0]}_{preset}.docx"
+        res = polish_docx_document(src, out_path, preset=preset)
+        final_out = res.get("output_path") or out_path
+        self.last_output_path = final_out
+        self.log(f"[WORD POLISH] Đã chuẩn hóa ({preset}): {final_out}")
+        messagebox.showinfo("Hoàn tất Word Polish", f"Tệp chuẩn ({preset}) đã lưu tại:\n{final_out}")
+
+    def _run_quick_excel_eval(self) -> None:
+        src = self.ent_src_var.get().strip()
+        if not src or not os.path.isfile(src) or not src.lower().endswith((".xlsx", ".xlsm")):
+            messagebox.showwarning("Thiếu tệp Excel", "Vui lòng chọn tệp .xlsx hoặc .xlsm để tính cache công thức <v>.")
+            return
+        import openpyxl
+        from core.xlsx.formula_evaluator import ASTFormulaEvaluator
+
+        out_path = f"{os.path.splitext(src)[0]}_evaluated.xlsx"
+        wb = openpyxl.load_workbook(src, data_only=False)
+        try:
+            eval_map = ASTFormulaEvaluator(wb).evaluate_all()
+        finally:
+            wb.close()
+        count = sum(len(cells) for cells in eval_map.values())
+        final_out = ASTFormulaEvaluator.populate_cached_values(src, out_path)
+        self.last_output_path = final_out
+        self.log(f"[AST EVAL] Đã tính {count} công thức -> {self.last_output_path}")
+        messagebox.showinfo(
+            "Hoàn tất AST Formula Evaluator",
+            f"Đã nạp giá trị <v> cho {count} công thức:\n{self.last_output_path}",
+        )
+
+    def _run_quick_print(self) -> None:
+        src = self.ent_src_var.get().strip()
+        if not src or not os.path.isfile(src):
+            messagebox.showwarning("Thiếu tệp", "Vui lòng chọn tệp (.pdf, .docx, .xlsx) cần gửi in.")
+            return
+        from core.printing.printer_manager import PrinterManager
+
+        printer = PrinterManager.get_default_printer() or "Virtual Spooler (PDF Buffer)"
+        confirmed = messagebox.askyesno(
+            "Xác nhận in tài liệu",
+            f"Gửi lệnh in tệp:\n{os.path.basename(src)}\n\nMáy in mặc định: {printer}\n\nTiếp tục?",
+        )
+        if not confirmed:
+            return
+        try:
+            res = PrinterManager.print_file(src, printer_name=printer)
+        except Exception as exc:
+            self.log(f"[PRINT ERROR] {exc}")
+            messagebox.showerror("Không thể in tài liệu", str(exc))
+            return
+
+        self.log(f"[PRINT] {res.get('mode')} -> {res.get('printer')} ({res.get('status')})")
+        detail = (
+            f"Trạng thái: {res.get('status')} ({res.get('mode')})\n"
+            f"Máy in: {res.get('printer')}"
+        )
+        if res.get("hardware_warning"):
+            detail += f"\n\nCảnh báo: {res.get('hardware_warning')}"
+            messagebox.showwarning("Hoàn tất gửi lệnh in (Có cảnh báo)", detail)
+            return
+        messagebox.showinfo("Hoàn tất gửi lệnh in", detail)
+
 
 def launch_gui(initial_file: Optional[str] = None) -> None:
+    _enable_windows_dpi_awareness()
     if HAS_DND:
         root = TkinterDnD.Tk()
     else:

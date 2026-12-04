@@ -10,6 +10,8 @@ Capabilities:
 
 from __future__ import annotations
 
+import ast
+import copy
 import csv
 import datetime
 import io
@@ -26,8 +28,10 @@ from docx import Document
 
 try:
     from .writer import patch_docx_template, _replace_text_in_paragraph
+    from .design_system import format_token_value
 except (ImportError, ValueError):
     from core.docx.writer import patch_docx_template, _replace_text_in_paragraph  # type: ignore
+    from core.docx.design_system import format_token_value  # type: ignore
 
 try:
     import openpyxl
@@ -37,7 +41,7 @@ except ImportError:
 
 
 # Regex patterns for token discovery and conditional blocks
-TOKEN_REGEX = re.compile(r"\{\{([A-Za-z0-9_\.\-]+)\}\}")
+TOKEN_REGEX = re.compile(r"\{\{([A-Za-z0-9_\.\-\s]+(?::[A-Za-z0-9_\.\-#/,]+)?)\}\}")
 CONDITIONAL_FULL_REGEX = re.compile(r"\{\{IF:\s*([^\}]+?)\}\}(.*?)(?:\{\{ELSE\}\}(.*?))?\{\{ENDIF\}\}", re.DOTALL)
 BLOCK_REGEX = re.compile(r"\{\{BLOCK:([A-Za-z0-9_\.\-]+)\}\}")
 
@@ -91,27 +95,68 @@ def inspect_template_tokens(template_path: str) -> Dict[str, Any]:
 
     combined_text = "\n".join(all_text_fragments)
 
-    # Discover variables
+    # Discover variables (stripping optional :format_spec suffix for field mapping)
     raw_tokens = TOKEN_REGEX.findall(combined_text)
     clean_vars: Set[str] = set()
+    formatted_tokens: List[Dict[str, str]] = []
+    seen_raw: Set[str] = set()
     for tok in raw_tokens:
         tok_upper = tok.upper()
-        if not tok_upper.startswith("IF:") and not tok_upper.startswith("BLOCK:") and tok_upper != "ELSE" and tok_upper != "ENDIF":
+        if tok_upper.startswith("IF:") or tok_upper.startswith("BLOCK:") or tok_upper in {"ELSE", "ENDIF"}:
+            continue
+        if ":" in tok:
+            field_part, spec_part = tok.split(":", 1)
+            field_name = field_part.strip()
+            spec_name = spec_part.strip()
+            if field_name:
+                clean_vars.add(field_name)
+                if tok not in seen_raw:
+                    seen_raw.add(tok)
+                    formatted_tokens.append({"token": tok, "field": field_name, "spec": spec_name})
+        else:
             clean_vars.add(tok)
 
     # Discover conditionals
     conditionals = [m.group(1).strip() for m in CONDITIONAL_FULL_REGEX.finditer(combined_text)]
 
-    # Discover blocks
+    # Discover blocks ({{BLOCK:id}}) and nested repeating table blocks ({{#TABLE:key}} / {{#ROWS:key}})
     blocks = BLOCK_REGEX.findall(combined_text)
+    nested_table_re = re.compile(r"\{\{#(?:TABLE|ROWS)?:?\s*([A-Za-z0-9_\.\-]+)\}\}", re.IGNORECASE)
+    nested_tables = nested_table_re.findall(combined_text)
 
     return {
         "template_file": os.path.basename(template_path),
         "variables": sorted(list(clean_vars)),
+        "formatted_tokens": formatted_tokens,
         "conditionals": list(dict.fromkeys(conditionals)),
         "blocks": sorted(list(set(blocks))),
+        "nested_tables": sorted(list(set(nested_tables))),
         "total_unique_tokens": len(clean_vars),
     }
+
+
+def _parse_membership_items(raw_rhs: str) -> Optional[List[str]]:
+    """
+    Parse list/tuple literal RHS for `in` membership expressions such as
+    `['Admin', 'Manager']` or `("A", "B")`. Returns None if RHS is not a sequence literal.
+    """
+    trimmed = raw_rhs.strip()
+    if not (
+        (trimmed.startswith("[") and trimmed.endswith("]"))
+        or (trimmed.startswith("(") and trimmed.endswith(")"))
+    ):
+        return None
+    try:
+        parsed = ast.literal_eval(trimmed)
+        if isinstance(parsed, (list, tuple, set)):
+            return [str(x).strip() for x in parsed]
+    except Exception:
+        pass
+
+    inner = trimmed[1:-1].strip()
+    if not inner:
+        return []
+    return [part.strip().strip("'\"") for part in inner.split(",") if part.strip()]
 
 
 def evaluate_condition(condition_str: str, record: Dict[str, Any]) -> bool:
@@ -139,7 +184,6 @@ def evaluate_condition(condition_str: str, record: Dict[str, Any]) -> bool:
         if op in cond:
             left_part, right_part = cond.split(op, 1)
             left_key = left_part.strip().strip("'\"")
-            right_val_raw = right_part.strip().strip("'\"")
 
             # Extract left value from record (case-insensitive fallback)
             left_val = record.get(left_key)
@@ -148,6 +192,16 @@ def evaluate_condition(condition_str: str, record: Dict[str, Any]) -> bool:
                     if k.lower() == left_key.lower():
                         left_val = v
                         break
+
+            if op == " in ":
+                items = _parse_membership_items(right_part)
+                s_left = str(left_val if left_val is not None else "").strip()
+                if items is not None:
+                    return s_left in items
+                rhs_scalar = right_part.strip().strip("'\"")
+                return bool(s_left) and (s_left in rhs_scalar)
+
+            right_val_raw = right_part.strip().strip("'\"")
 
             # Handle type coercion for numeric comparison
             try:
@@ -248,6 +302,7 @@ def read_data_source(
         # Find header row
         header_row_idx = None
         headers: List[str] = []
+
         for r in range(1, min(ws.max_row, 15) + 1):
             row_vals = [str(ws.cell(r, c).value or "").strip() for c in range(1, ws.max_column + 1)]
             non_empty = [v for v in row_vals if v]
@@ -306,10 +361,132 @@ def read_data_source(
         raise ValueError(f"Unsupported data source extension: {ext}. Expected .xlsx, .csv, or .json")
 
 
+def inspect_data_columns(
+    data_source: Union[str, List[Dict[str, Any]]],
+    sheet_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Inspects dataset (CSV, XLSX, JSON) and returns column headers, record count, and sample rows.
+    """
+    records = read_data_source(data_source, sheet_name=sheet_name)
+    columns: List[str] = []
+    if records:
+        col_set = set()
+        for r in records[:10]:
+            for k in r.keys():
+                if k not in col_set:
+                    col_set.add(k)
+                    columns.append(k)
+    return {
+        "success": True,
+        "columns": columns,
+        "total_records": len(records),
+        "sample": records[:5],
+    }
+
+
 def _sanitize_filename(name: str) -> str:
     """Removes invalid filesystem characters for Windows, Linux, and macOS."""
     cleaned = re.sub(r'[\\/*?:"<>|]', "", name)
     return cleaned.strip() or "document"
+
+
+def _process_nested_table_blocks(doc: Document, record: Dict[str, Any]) -> None:
+    """
+    Finds and expands dynamic table repeating rows.
+    Supports:
+      1. {{#TABLE:key}} or {{#ROWS:key}} or {{#key}} in row, where record[key] is a list of dicts.
+      2. Rows containing {{key.field}} or {{item.field}} where record[key] is a list of dicts.
+      3. Automatic parsing if record[key] is a JSON string representing a list of dicts.
+    """
+    try:
+        from docx.table import _Row
+    except ImportError:
+        return
+
+    table_block_re = re.compile(r"\{\{#(?:TABLE|ROWS)?:?\s*([A-Za-z0-9_\.\-]+)\}\}", re.IGNORECASE)
+    table_end_re = re.compile(r"\{\{/(?:TABLE|ROWS)?:?\s*([A-Za-z0-9_\.\-]+)\}\}", re.IGNORECASE)
+
+    # Normalize record lists from JSON strings if needed
+    normalized_record: Dict[str, Any] = dict(record)
+    for k, v in record.items():
+        if isinstance(v, str) and v.strip().startswith("[") and v.strip().endswith("]"):
+            try:
+                parsed = json.loads(v)
+                if isinstance(parsed, list):
+                    normalized_record[k] = parsed
+            except Exception:
+                pass
+
+    for table in doc.tables:
+        rows_to_remove = []
+        for row in list(table.rows):
+            row_text = "".join(cell.text for cell in row.cells)
+            match = table_block_re.search(row_text)
+            list_key: Optional[str] = None
+            if match:
+                list_key = match.group(1).strip()
+            else:
+                for k, v in normalized_record.items():
+                    if isinstance(v, list) and v and isinstance(v[0], dict):
+                        if f"{{{{{k}." in row_text or f"{{{k}." in row_text or "{{item." in row_text or "{item." in row_text:
+                            list_key = k
+                            break
+
+            if not list_key or list_key not in normalized_record:
+                continue
+
+            raw_items = normalized_record[list_key]
+            if not isinstance(raw_items, list):
+                continue
+
+            parent = row._tr.getparent()
+            if parent is None:
+                continue
+
+            row_idx = parent.index(row._tr)
+
+            for item_idx, item in enumerate(raw_items, start=1):
+                if not isinstance(item, dict):
+                    continue
+
+                cloned_tr = copy.deepcopy(row._tr)
+                parent.insert(row_idx, cloned_tr)
+                row_idx += 1
+                cloned_row = _Row(cloned_tr, table)
+
+                item_replacements: Dict[str, str] = {
+                    "{{index}}": str(item_idx),
+                    "{index}": str(item_idx),
+                    "{{stt}}": str(item_idx),
+                    "{stt}": str(item_idx),
+                }
+
+                if match:
+                    item_replacements[match.group(0)] = ""
+                for end_m in table_end_re.finditer(row_text):
+                    item_replacements[end_m.group(0)] = ""
+
+                for ik, iv in item.items():
+                    str_iv = str(iv)
+                    item_replacements[f"{{{{{ik}}}}}"] = str_iv
+                    item_replacements[f"{{{ik}}}"] = str_iv
+                    item_replacements[f"{{{{{list_key}.{ik}}}}}"] = str_iv
+                    item_replacements[f"{{{list_key}.{ik}}}"] = str_iv
+                    item_replacements[f"{{{{item.{ik}}}}}"] = str_iv
+                    item_replacements[f"{{item.{ik}}}"] = str_iv
+
+                for cell in cloned_row.cells:
+                    for p in cell.paragraphs:
+                        _replace_text_in_paragraph(p, item_replacements)
+
+            rows_to_remove.append(row)
+
+        for r in rows_to_remove:
+            p_elem = r._tr.getparent()
+            if p_elem is not None:
+                p_elem.remove(r._tr)
+
 
 
 def execute_mail_merge(
@@ -324,6 +501,7 @@ def execute_mail_merge(
     progress_callback: Optional[Callable[[float, str], None]] = None,
     template_docx: Optional[str] = None,
     zip_output: Optional[Union[str, bool]] = None,
+    field_mapping: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Executes high-fidelity batch mail merge:
@@ -358,6 +536,16 @@ def execute_mail_merge(
     fn_pattern = filename_pattern or "doc_{index}.docx"
 
     records = read_data_source(data_source, sheet_name=sheet_name)
+    if field_mapping and isinstance(field_mapping, dict):
+        mapped_records = []
+        for r in records:
+            mapped_row = dict(r)
+            for token, col_name in field_mapping.items():
+                if col_name in r:
+                    mapped_row[token] = r[col_name]
+            mapped_records.append(mapped_row)
+        records = mapped_records
+
     total_records = len(records)
     if total_records == 0:
         return {
@@ -368,6 +556,9 @@ def execute_mail_merge(
             "elapsed_seconds": 0.0,
             "message": "Data source is empty; 0 documents generated."
         }
+
+    token_inspection = inspect_template_tokens(t_path)
+    formatted_specs = token_inspection.get("formatted_tokens", [])
 
     generated_files: List[str] = []
 
@@ -387,8 +578,16 @@ def execute_mail_merge(
         fname = _sanitize_filename(fname)
         doc_out_path = os.path.join(out_d, fname)
 
-        # 2. Build replacements dictionary
+        # 2. Build replacements dictionary (preserving {{Field:spec}} filters)
         text_replacements: Dict[str, str] = {}
+        for spec_entry in formatted_specs:
+            raw_tok = spec_entry["token"]
+            f_name = spec_entry["field"]
+            spec_str = spec_entry["spec"]
+            if f_name in record:
+                rendered_val = format_token_value(record[f_name], spec_str)
+                text_replacements[f"{{{{{raw_tok}}}}}"] = rendered_val
+                text_replacements[f"{{{raw_tok}}}"] = rendered_val
         for k, v in record.items():
             text_replacements[f"{{{{{k}}}}}"] = str(v)
             text_replacements[f"{{{k}}}"] = str(v)
@@ -396,12 +595,19 @@ def execute_mail_merge(
         # 3. Open fresh copy of template
         doc = Document(t_path)
 
-        # 4. Resolve conditional logic in paragraphs
+        # 4. Resolve conditional logic in paragraphs while preserving run formatting
         def _resolve_paragraph_conditionals(p):
-            if "{{IF:" in p.text and "{{ENDIF}}" in p.text:
-                new_text = resolve_conditional_text(p.text, record)
-                if new_text != p.text:
-                    p.text = new_text
+            p_text = p.text
+            if "{{IF:" not in p_text or "{{ENDIF}}" not in p_text:
+                return
+            for m in list(CONDITIONAL_FULL_REGEX.finditer(p_text)):
+                block_raw = m.group(0)
+                evaluated = resolve_conditional_text(block_raw, record)
+                if evaluated != block_raw and block_raw in p.text:
+                    replaced = _replace_text_in_paragraph(p, {block_raw: evaluated})
+                    if replaced == 0:
+                        p.text = resolve_conditional_text(p.text, record)
+                        break
 
         for p in doc.paragraphs:
             _resolve_paragraph_conditionals(p)
@@ -418,6 +624,9 @@ def execute_mail_merge(
             for p in s.footer.paragraphs:
                 _resolve_paragraph_conditionals(p)
 
+        # 4.5. Resolve Nested Repeating Table Rows ({{#TABLE:...}} or {{#ROWS:...}})
+        _process_nested_table_blocks(doc, record)
+
         # 5. Apply Token Replacements using run-merging
         for p in doc.paragraphs:
             _replace_text_in_paragraph(p, text_replacements)
@@ -431,8 +640,18 @@ def execute_mail_merge(
         for s in doc.sections:
             for p in s.header.paragraphs:
                 _replace_text_in_paragraph(p, text_replacements)
+            for t in s.header.tables:
+                for row in t.rows:
+                    for cell in row.cells:
+                        for p in cell.paragraphs:
+                            _replace_text_in_paragraph(p, text_replacements)
             for p in s.footer.paragraphs:
                 _replace_text_in_paragraph(p, text_replacements)
+            for t in s.footer.tables:
+                for row in t.rows:
+                    for cell in row.cells:
+                        for p in cell.paragraphs:
+                            _replace_text_in_paragraph(p, text_replacements)
 
         # 6. Resolve Dynamic Blocks ({{BLOCK:id}})
         if block_providers:

@@ -82,17 +82,22 @@ def _extract_diagram_title(code: str, lang: str) -> Optional[str]:
 
 
 def render_diagram_code_to_png(
-    code: str,
+    code: Union[str, Dict[str, Any]],
     lang: str,
     output_png: Optional[str] = None,
     base_dir: Optional[str] = None,
-    scale: int = 2,
+    scale: int = 3,
 ) -> Optional[Dict[str, Any]]:
     """
-    Renders diagram source code into a high-res PNG file.
+    Renders diagram source code into a high-res PNG file (300+ DPI default scale=3).
     Returns metadata dict on success, None on failure.
     """
-    clean_code = code.strip()
+    raw_dict = code if isinstance(code, dict) else None
+    if raw_dict is not None:
+        clean_code = json.dumps(raw_dict, ensure_ascii=False)
+    else:
+        clean_code = (code or "").strip()
+
     if not clean_code:
         return None
 
@@ -104,8 +109,8 @@ def render_diagram_code_to_png(
         else:
             return None
 
-    # Compute content hash for disk caching
-    code_hash = hashlib.md5(clean_code.encode("utf-8")).hexdigest()[:12]
+    # Compute content hash (including scale) for disk caching so low-res renders are invalidated
+    code_hash = hashlib.md5(f"{clean_code}_s{scale}".encode("utf-8")).hexdigest()[:12]
 
     # Destination PNG path
     if not output_png:
@@ -263,7 +268,7 @@ def render_diagram_file_to_png(
     file_path: str,
     output_png: Optional[str] = None,
     base_dir: Optional[str] = None,
-    scale: int = 2,
+    scale: int = 3,
 ) -> Optional[Dict[str, Any]]:
     """
     Renders or resolves a diagram file (.json, .puml, .mmd, .drawio, .xml, .png)

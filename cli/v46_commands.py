@@ -157,6 +157,136 @@ def cmd_desktop_web(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_xlsx_eval(args: argparse.Namespace) -> int:
+    from core.xlsx.formula_evaluator import ASTFormulaEvaluator, populate_cached_values
+    import openpyxl
+
+    src = os.path.abspath(args.file)
+    if not os.path.isfile(src):
+        print(f"[ERROR] Excel workbook not found: {src}", file=sys.stderr)
+        return 1
+
+    out_path = os.path.abspath(args.output) if getattr(args, "output", None) else src
+    try:
+        if out_path != src:
+            import shutil
+            shutil.copy2(src, out_path)
+
+        wb = openpyxl.load_workbook(out_path, data_only=False)
+        evaluator = ASTFormulaEvaluator(wb)
+        eval_map = evaluator.evaluate_workbook()
+        total_formulas = sum(len(sheet_vals) for sheet_vals in eval_map.values())
+        populated = populate_cached_values(out_path)
+        res = {
+            "success": True,
+            "file": out_path,
+            "formulas_evaluated": total_formulas,
+            "xml_cached_values_injected": populated,
+            "sheets": eval_map,
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+        else:
+            print(
+                f"[OK] AST Formula Evaluator: Evaluated {total_formulas} formula(s) & injected {populated} OpenXML <v> cached value(s) -> {out_path}"
+            )
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] xlsx-eval failed: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_rag_index(args: argparse.Namespace) -> int:
+    from core.copilot.universal_rag import UniversalRAGEngine
+
+    src = os.path.abspath(args.file)
+    if not os.path.isfile(src):
+        print(f"[ERROR] File to index not found: {src}", file=sys.stderr)
+        return 1
+
+    try:
+        rag = UniversalRAGEngine(db_path=getattr(args, "db", None))
+        res = rag.index_file(src)
+        if getattr(args, "json", False):
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            ext_label = os.path.splitext(res.get("filename", src))[1].lstrip(".").upper() or "DOC"
+            print(
+                f"[OK] Universal FTS5 RAG Indexed: {res['filename']} ({ext_label}, {res['chunks_indexed']} chunks) -> doc_id={res['doc_id']}"
+            )
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] rag-index failed: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_rag_search(args: argparse.Namespace) -> int:
+    from core.copilot.universal_rag import UniversalRAGEngine
+
+    try:
+        rag = UniversalRAGEngine(db_path=getattr(args, "db", None))
+        if getattr(args, "index_file", None):
+            rag.index_file(os.path.abspath(args.index_file))
+        hits = rag.search(
+            query=args.query,
+            top_k=int(getattr(args, "top_k", 5)),
+            file_type=getattr(args, "type", None),
+        )
+        res = {
+            "success": True,
+            "query": args.query,
+            "count": len(hits),
+            "results": hits,
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"[OK] Universal RAG FTS5 Search ('{args.query}') -> {len(hits)} hit(s):")
+            for idx, h in enumerate(hits, start=1):
+                ftype = str(h.get("file_type", "doc")).upper()
+                fname = h.get("filename", "")
+                sec = h.get("section_title", "")
+                content_preview = str(h.get("content", ""))[:140]
+                print(f"  {idx}. [{ftype}] {fname} ({sec}) — {content_preview}...")
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] rag-search failed: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_copilot_chat(args: argparse.Namespace) -> int:
+    from core.copilot.copilot_provider import CopilotOrchestrator
+    from core.copilot.universal_rag import UniversalRAGEngine
+
+    try:
+        rag = UniversalRAGEngine(db_path=getattr(args, "db", None))
+        if getattr(args, "index_file", None):
+            rag.index_file(os.path.abspath(args.index_file))
+        rag_hits = rag.search(args.prompt, top_k=int(getattr(args, "top_k", 5)))
+
+        mode = getattr(args, "provider", "hybrid")
+        orchestrator = CopilotOrchestrator(default_mode=mode)
+        resp = orchestrator.chat(
+            prompt=args.prompt,
+            context_chunks=rag_hits,
+            mode=mode,
+        )
+        out = resp.to_dict()
+        if getattr(args, "json", False):
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"[COPILOT ({resp.provider} / {resp.model} — {resp.latency_ms:.1f}ms)]")
+            print(resp.answer)
+            if resp.action_cards:
+                print("\n[ACTION CARDS]")
+                for c in resp.action_cards:
+                    print(f"  * [{c.command_type}] {c.title}: {c.description}")
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] copilot-chat failed: {exc}", file=sys.stderr)
+        return 2
+
+
 def wrap_pdf_tools_handler(orig_handler: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
     """Extends cmd_pdf_tools with `crypto-sign` and `pdfa` actions."""
     def _wrapped(args: argparse.Namespace) -> int:
@@ -176,6 +306,9 @@ def wrap_pdf_tools_handler(orig_handler: Callable[[argparse.Namespace], int]) ->
                 location=getattr(args, "location", None) or "Việt Nam",
                 pfx_path=getattr(args, "pfx", None),
                 pfx_password=getattr(args, "pfx_pwd", None),
+                cert_thumbprint=getattr(args, "thumbprint", None),
+                pkcs11_library=getattr(args, "pkcs11_lib", None),
+                pkcs11_pin=getattr(args, "pkcs11_pin", None),
                 stamp_image=getattr(args, "stamp", None) or getattr(args, "signature", None),
                 page=getattr(args, "page", "last"),
             )
@@ -196,6 +329,47 @@ def wrap_pdf_tools_handler(orig_handler: Callable[[argparse.Namespace], int]) ->
                 conformance=getattr(args, "pdfa_conf", "B") or "B",
             )
             print(f"[OK] Converted PDF to archival {res['pdfa_standard']}: {res['output_path']}")
+            return 0
+
+        if action in ("inspect-form", "inspect_form", "form-inspect"):
+            from core.converter.pdf_toolkit import inspect_pdf_form_fields
+
+            if not args.input:
+                print("[ERROR] 'inspect-form' requires an input file (-i file.pdf)", file=sys.stderr)
+                return 1
+            res = inspect_pdf_form_fields(args.input)
+            if getattr(args, "json", False):
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"[OK] Found {res['total_fields']} form field(s) in: {args.input}")
+                for f in res["fields"]:
+                    print(f"  * [P.{f['page']}] {f['field_name']} ({f['field_type']}): value={repr(f['field_value'])}")
+            return 0
+
+        if action in ("fill-form", "fill_form", "form-fill"):
+            from core.converter.pdf_toolkit import fill_pdf_form_fields
+
+            if not args.input:
+                print("[ERROR] 'fill-form' requires an input file (-i file.pdf)", file=sys.stderr)
+                return 1
+            raw_data = getattr(args, "form_data", None) or getattr(args, "data", None)
+            form_dict = {}
+            if raw_data:
+                if os.path.isfile(raw_data):
+                    with open(raw_data, "r", encoding="utf-8") as f:
+                        form_dict = json.load(f)
+                else:
+                    try:
+                        form_dict = json.loads(raw_data)
+                    except Exception:
+                        pass
+            out = args.output or os.path.splitext(args.input)[0] + "_filled.pdf"
+            flatten = bool(getattr(args, "flatten", False))
+            res = fill_pdf_form_fields(args.input, out, form_dict, flatten=flatten)
+            if getattr(args, "json", False):
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"[OK] Filled {res['total_filled']} form field(s) (flattened={res['flattened']}) -> {res['output_path']}")
             return 0
 
         return orig_handler(args)
@@ -242,7 +416,7 @@ def register_v46_subcommands(
     for act in p_pdft._actions:
         if act.dest == "action" and act.choices is not None:
             choices_list = list(act.choices)
-            for extra in ("crypto-sign", "pdfa"):
+            for extra in ("crypto-sign", "pdfa", "inspect-form", "fill-form"):
                 if extra not in choices_list:
                     choices_list.append(extra)
             act.choices = choices_list
@@ -251,8 +425,13 @@ def register_v46_subcommands(
     p_pdft.add_argument("--location", default="Việt Nam", help="Signing location")
     p_pdft.add_argument("--pfx", default=None, help="Optional PKCS#12 (.pfx/.p12) certificate path")
     p_pdft.add_argument("--pfx-pwd", default=None, help="Optional PKCS#12 password")
+    p_pdft.add_argument("--thumbprint", default=None, help="Windows MY Store / USB Token SHA-1 thumbprint")
+    p_pdft.add_argument("--pkcs11-lib", default=None, help="Optional PKCS#11 DLL path for hardware token")
+    p_pdft.add_argument("--pkcs11-pin", default=None, help="PIN for direct PKCS#11 token session")
     p_pdft.add_argument("--pdfa-part", type=int, default=2, choices=[1, 2, 3], help="PDF/A standard part (default: 2)")
     p_pdft.add_argument("--pdfa-conf", default="B", choices=["A", "B", "U"], help="PDF/A conformance level (default: B)")
+    p_pdft.add_argument("--form-data", default=None, help="JSON string or file path containing field_name: value mapping for fill-form")
+    p_pdft.add_argument("--flatten", action="store_true", help="Flatten form widgets into static vectors after fill-form")
     p_pdft.set_defaults(func=wrap_pdf_tools_handler(orig_pdf_func))
 
     # 2. Extend doc-security flags
@@ -311,4 +490,38 @@ def register_v46_subcommands(
     p_dw.add_argument("--dry-run", action="store_true", help="Verify server & print command without blocking on UI")
     p_dw.add_argument("--json", action="store_true", help="Output JSON launch info")
     p_dw.set_defaults(func=cmd_desktop_web)
+
+    # 8. Subcommand: xlsx-eval (v5.0 Offline AST Formula Evaluator)
+    p_xeval = sub.add_parser("xlsx-eval", help="Evaluate Excel formulas offline via AST and populate OpenXML <v> cached values")
+    p_xeval.add_argument("file", help="Path to .xlsx workbook")
+    p_xeval.add_argument("-o", "--output", default=None, help="Optional output .xlsx path (default: in-place update)")
+    p_xeval.add_argument("--json", action="store_true", help="Output JSON evaluation summary")
+    p_xeval.set_defaults(func=cmd_xlsx_eval)
+
+    # 9. Subcommand: rag-index (v5.0 Universal FTS5 RAG Indexer)
+    p_ridx = sub.add_parser("rag-index", help="Index a document (PDF/DOCX/XLSX/CSV/JSON/MD) into the Universal SQLite FTS5 RAG store")
+    p_ridx.add_argument("file", help="Path to document file to index")
+    p_ridx.add_argument("--db", default=None, help="Optional custom FTS5 database path")
+    p_ridx.add_argument("--json", action="store_true", help="Output JSON index summary")
+    p_ridx.set_defaults(func=cmd_rag_index)
+
+    # 10. Subcommand: rag-search (v5.0 Universal FTS5 RAG Search)
+    p_rsrch = sub.add_parser("rag-search", help="Search the Universal SQLite FTS5 RAG store (supports unaccented Vietnamese)")
+    p_rsrch.add_argument("query", help="Search query or keywords")
+    p_rsrch.add_argument("-k", "--top-k", type=int, default=5, help="Max results to return (default: 5)")
+    p_rsrch.add_argument("-t", "--type", default=None, choices=["pdf", "docx", "xlsx", "csv", "json", "md"], help="Filter by document format")
+    p_rsrch.add_argument("--index-file", default=None, help="Optional file to index immediately before searching")
+    p_rsrch.add_argument("--db", default=None, help="Optional custom FTS5 database path")
+    p_rsrch.add_argument("--json", action="store_true", help="Output JSON search results")
+    p_rsrch.set_defaults(func=cmd_rag_search)
+
+    # 11. Subcommand: copilot-chat (v5.0 Hybrid AI Copilot Workspace)
+    p_cop = sub.add_parser("copilot-chat", help="Query the Hybrid AI Copilot (Local Ollama / Cloud Gemini / Deterministic RAG) with Action Cards")
+    p_cop.add_argument("prompt", help="User question or instruction for the AI Copilot")
+    p_cop.add_argument("-p", "--provider", default="hybrid", choices=["hybrid", "local", "cloud"], help="Connector mode: hybrid, local (Ollama), or cloud (Gemini)")
+    p_cop.add_argument("-k", "--top-k", type=int, default=5, help="Number of RAG context chunks to retrieve")
+    p_cop.add_argument("--index-file", default=None, help="Optional document file to index into RAG before querying")
+    p_cop.add_argument("--db", default=None, help="Optional custom FTS5 database path")
+    p_cop.add_argument("--json", action="store_true", help="Output JSON response with citations and Action Cards")
+    p_cop.set_defaults(func=cmd_copilot_chat)
 

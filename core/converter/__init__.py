@@ -37,6 +37,7 @@ from .ocr_pipeline import (
     detect_skew_angle,
     deskew_image,
     run_tesseract_ocr,
+    run_ocr_with_fallback,
     find_tesseract_binary,
     VietnameseOcrPipeline,
 )
@@ -44,6 +45,11 @@ from .pdf_renderer import (
     UniversalPdfRenderer,
     convert_document_to_pdf,
     find_libreoffice_binary,
+)
+from .image_enhancer import (
+    detect_document_corners,
+    deringed_richardson_lucy,
+    enhance_document_or_photo,
 )
 
 __all__ = [
@@ -77,9 +83,13 @@ __all__ = [
     "detect_skew_angle",
     "deskew_image",
     "run_tesseract_ocr",
+    "run_ocr_with_fallback",
     "find_tesseract_binary",
     "VietnameseOcrPipeline",
     "UniversalPdfRenderer",
     "convert_document_to_pdf",
     "find_libreoffice_binary",
+    "detect_document_corners",
+    "deringed_richardson_lucy",
+    "enhance_document_or_photo",
 ]

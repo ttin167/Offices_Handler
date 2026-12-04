@@ -78,8 +78,15 @@ class WorkflowPipeline:
         if act == "xlsx_to_brief":
             t_fmt = str(params.get("target_format") or "docx").strip().lower().lstrip(".")
             return f".{t_fmt}"
-        if act in ("pdf_watermark", "pdf_giap_lai", "pdf_sign", "pdf_crypto_sign", "pdf_flatten", "pdf_to_pdfa"):
+        if act in ("pdf_watermark", "pdf_giap_lai", "pdf_sign", "pdf_crypto_sign", "pdf_flatten", "pdf_to_pdfa", "pdf_dynamic_stamp"):
             return ".pdf"
+        if act == "clean_before_send":
+            if current_ext == ".docm":
+                return ".docx"
+            if current_ext == ".xlsm":
+                return ".xlsx"
+            if current_ext == ".pptm":
+                return ".pptx"
         return current_ext
 
     def _execute_single_step(
@@ -108,25 +115,43 @@ class WorkflowPipeline:
             return {"output_file": out_p, "elapsed": elapsed}
 
         if act == "docx_sanitize_vietnamese":
-            from core.docx.vietnamese_sanitizer import sanitize_docx_vietnamese
+            from docx import Document
+            from core.docx.advanced_engine import safe_save_docx, sanitize_vietnamese_typography
 
-            shutil.copy2(input_file, output_file)
-            res = sanitize_docx_vietnamese(output_file, output_path=output_file)
-            return {"output_file": output_file, "details": res}
+            doc = Document(input_file)
+            modified_runs = sanitize_vietnamese_typography(doc)
+            saved = safe_save_docx(doc, output_file)
+            return {"output_file": saved, "details": {"modified_runs": modified_runs}}
 
         if act == "docx_apply_preset":
-            from core.docx.nd30_preset import apply_nd30_preset
+            from docx import Document
+            from core.docx.advanced_engine import safe_save_docx
+            from core.docx.presets import apply_preset_to_document, build_administrative_header
 
-            shutil.copy2(input_file, output_file)
-            res = apply_nd30_preset(
-                output_file,
-                output_path=output_file,
-                org_name=params.get("org_name", "CƠ QUAN CHỦ QUẢN"),
-                dept_name=params.get("dept_name", "ĐƠN VỊ BAN HÀNH"),
-                doc_number=params.get("doc_number", "01/BC-ĐV"),
-                location_date=params.get("location_date"),
+            doc = Document(input_file)
+            preset_name = str(params.get("preset", "nd30")).strip() or "nd30"
+            res = apply_preset_to_document(
+                doc,
+                preset=preset_name,
+                normalize_existing_runs=bool(params.get("normalize_existing_runs", True)),
             )
-            return {"output_file": output_file, "details": res}
+            add_hdr_raw = params.get("add_header")
+            should_add_hdr = (
+                bool(add_hdr_raw)
+                if add_hdr_raw is not None
+                else any(k in params for k in ("org_name", "dept_name", "doc_number"))
+            )
+            if should_add_hdr:
+                build_administrative_header(
+                    doc,
+                    agency_parent=str(params.get("org_name", "CƠ QUAN CHỦ QUẢN")),
+                    agency_name=str(params.get("dept_name", "ĐƠN VỊ BAN HÀNH")),
+                    document_no=str(params.get("doc_number", "01/BC-ĐV")),
+                    location_date=params.get("location_date") or "Hà Nội, ngày 18 tháng 10 năm 2026",
+                    insert_at_top=True,
+                )
+            saved = safe_save_docx(doc, output_file)
+            return {"output_file": saved, "details": res}
 
         if act == "docx_replace":
             from core.docx.writer import patch_docx_template
@@ -256,6 +281,69 @@ class WorkflowPipeline:
             audit_res = audit_document_security(output_file)
             return {"output_file": output_file, "audit": audit_res}
 
+        if act in ("docx_clean_revisions", "accept_revisions"):
+            from core.docx.toolkit import accept_revisions_and_clean_comments
+
+            res = accept_revisions_and_clean_comments(
+                input_file,
+                output_path=output_file,
+                accept_track_changes=bool(params.get("accept_track_changes", True)),
+                strip_comments=bool(params.get("strip_comments", True)),
+            )
+            return {"output_file": res["output_path"], "details": res}
+
+        if act == "clean_before_send":
+            from core.security.clean_before_send import clean_before_send
+
+            res = clean_before_send(
+                input_file,
+                output_path=output_file,
+                redact_pii=bool(params.get("redact_pii", False)),
+                paste_excel_values=bool(params.get("paste_excel_values", False)),
+                strip_pptx_notes=bool(params.get("strip_pptx_notes", False)),
+                convert_pdfa=bool(params.get("convert_pdfa", False)),
+            )
+            return {"output_file": res["output_path"], "details": res}
+
+        if act in ("xlsx_unmerge_fill", "unmerge_fill"):
+            from core.xlsx.office_ops import unmerge_and_fill_down
+
+            res = unmerge_and_fill_down(
+                input_file,
+                output_path=output_file,
+                sheet_name=params.get("sheet_name"),
+                all_sheets=bool(params.get("all_sheets", False)),
+            )
+            return {"output_file": res["output_path"], "details": res}
+
+        if act == "pptx_compress":
+            from core.pptx.toolkit import compress_pptx_images
+
+            res = compress_pptx_images(
+                input_file,
+                output_path=output_file,
+                max_dimension=int(params.get("max_dimension", 1600)),
+                jpeg_quality=int(params.get("jpeg_quality", 80)),
+            )
+            return {"output_file": res["output_path"], "details": res}
+
+        if act == "pdf_dynamic_stamp":
+            from core.converter.pdf_toolkit import stamp_business_badge_pdf
+
+            res = stamp_business_badge_pdf(
+                input_file,
+                output_file,
+                preset=str(params.get("preset", "DA_THANH_TOAN")),
+                custom_text=params.get("custom_text"),
+                subtitle=params.get("subtitle"),
+                include_date=bool(params.get("include_date", True)),
+                position=str(params.get("position", "top_right")),
+                color=params.get("color"),
+                angle=float(params.get("angle", -12.0)),
+                pages=params.get("pages", "all"),
+            )
+            return {"output_file": res["output_path"], "details": res}
+
         raise ValueError(f"Unsupported pipeline step action: '{action}'")
 
     def run(
@@ -354,10 +442,11 @@ def run_pipeline(
     input_path: str,
     pipeline_spec: Union[Dict[str, Any], str],
     output_path: Optional[str] = None,
+    work_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Convenience wrapper to run a WorkflowPipeline on a single input file."""
     pipeline = WorkflowPipeline(pipeline_spec)
-    return pipeline.run(input_path, output_path=output_path)
+    return pipeline.run(input_path, output_path=output_path, work_dir=work_dir)
 
 
 def run_bulk_directory_pipeline(

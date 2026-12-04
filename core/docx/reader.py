@@ -14,7 +14,9 @@ via docx_writer.py.
 
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import os
 from typing import Any
 
@@ -23,10 +25,54 @@ from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
+from .design_system import resolve_document_font
+
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _extract_rpr_font_name(el: Any) -> str | None:
+    """Extract primary font family from a `<w:r>` or style element `<w:rPr>/<w:rFonts>`."""
+    if el is None:
+        return None
+    rPr = el.find(qn("w:rPr"))
+    if rPr is None:
+        return None
+    rf = rPr.find(qn("w:rFonts"))
+    if rf is None:
+        return None
+    for attr in ("w:ascii", "w:hAnsi", "w:cs"):
+        val = rf.get(qn(attr))
+        if val and val.strip():
+            return val.strip()
+    return None
+
+
+def _resolve_doc_default_size_pt(doc: Document) -> float:
+    """Resolve effective document base font size (pt) from Normal style or docDefaults."""
+    try:
+        normal_st = doc.styles["Normal"]
+        sz = _pt_to_num(normal_st.font.size)
+        if sz:
+            return sz
+    except Exception:
+        pass
+    try:
+        doc_defaults = doc.styles.element.find(qn("w:docDefaults"))
+        if doc_defaults is not None:
+            rPr_def = doc_defaults.find(qn("w:rPrDefault"))
+            if rPr_def is not None:
+                rPr = rPr_def.find(qn("w:rPr"))
+                if rPr is not None:
+                    sz_el = rPr.find(qn("w:sz"))
+                    if sz_el is not None:
+                        val = sz_el.get(qn("w:val"))
+                        if val:
+                            return round(float(val) / 2.0, 2)
+    except Exception:
+        pass
+    return 11.0
 
 def _emu_to_cm(emu: int | None) -> float | None:
     """Convert EMU (English Metric Units) to centimetres."""
@@ -96,13 +142,16 @@ def _get_paragraph_hyperlinks(paragraph) -> list[dict]:
 # Run serialisation
 # ---------------------------------------------------------------------------
 
-def _serialise_run(run, run_index: int) -> dict[str, Any]:
+def _serialise_run(run, run_index: int, style_font: str | None = None, style_size: float | None = None) -> dict[str, Any]:
     font = run.font
     color = None
     try:
         color = _rgb_to_hex(font.color.rgb) if font.color.type is not None else None
     except Exception:
         pass
+
+    run_font = font.name or _extract_rpr_font_name(run._r) or style_font
+    run_size = _pt_to_num(font.size) if font.size else style_size
 
     return {
         "run_index": run_index,
@@ -111,8 +160,8 @@ def _serialise_run(run, run_index: int) -> dict[str, Any]:
         "italic": run.italic,
         "underline": run.underline,
         "strike": font.strike,
-        "font_name": font.name,
-        "font_size": _pt_to_num(font.size) if font.size else None,
+        "font_name": run_font,
+        "font_size": run_size,
         "font_color": color,
         "highlight_color": str(font.highlight_color) if font.highlight_color else None,
     }
@@ -145,7 +194,17 @@ def _serialise_paragraph(paragraph, element_index: int) -> dict[str, Any]:
     except Exception:
         pass
 
-    runs = [_serialise_run(run, i) for i, run in enumerate(paragraph.runs)]
+    style_font = None
+    style_size = None
+    try:
+        st = paragraph.style
+        if st is not None:
+            style_font = st.font.name or _extract_rpr_font_name(st._element)
+            style_size = _pt_to_num(st.font.size)
+    except Exception:
+        pass
+
+    runs = [_serialise_run(run, i, style_font=style_font, style_size=style_size) for i, run in enumerate(paragraph.runs)]
     hyperlinks = _get_paragraph_hyperlinks(paragraph)
 
     return {
@@ -248,8 +307,8 @@ _NS_A  = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _NS_WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 
 
-def _serialise_image(drawing_element, element_index: int) -> dict[str, Any] | None:
-    """Extract image metadata from a <w:drawing> element."""
+def _serialise_image(drawing_element, element_index: int, doc: Any = None) -> dict[str, Any] | None:
+    """Extract image metadata (and inline data_uri under 1.5MB) from a <w:drawing> element."""
     inline = drawing_element.find(f"{{{_NS_WP}}}inline")
     anchor = drawing_element.find(f"{{{_NS_WP}}}anchor")
     container = inline if inline is not None else anchor
@@ -271,6 +330,17 @@ def _serialise_image(drawing_element, element_index: int) -> dict[str, Any] | No
             "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
         )
 
+    data_uri = None
+    if r_id and doc is not None:
+        try:
+            part = doc.part.related_parts.get(r_id)
+            blob = getattr(part, "blob", None) if part is not None else None
+            if isinstance(blob, (bytes, bytearray)) and 0 < len(blob) <= 1_500_000:
+                mime = getattr(part, "content_type", None) or mimetypes.guess_type(str(getattr(part, "partname", "")))[0] or "image/png"
+                data_uri = f"data:{mime};base64,{base64.b64encode(blob).decode('ascii')}"
+        except Exception:
+            data_uri = None
+
     return {
         "element_index": element_index,
         "type": "image",
@@ -279,6 +349,7 @@ def _serialise_image(drawing_element, element_index: int) -> dict[str, Any] | No
         "alt_text": alt_text,
         "width_cm":  _emu_to_cm(width_emu),
         "height_cm": _emu_to_cm(height_emu),
+        **({"data_uri": data_uri} if data_uri else {}),
     }
 
 
@@ -286,21 +357,31 @@ def _serialise_image(drawing_element, element_index: int) -> dict[str, Any] | No
 # Section serialisation
 # ---------------------------------------------------------------------------
 
+def _extract_hf_text(hf_part: Any) -> str:
+    """Collect visible text from both direct paragraphs and layout tables inside a header/footer."""
+    if hf_part is None:
+        return ""
+    lines: list[str] = []
+    try:
+        for p in getattr(hf_part, "paragraphs", []):
+            txt = p.text.strip()
+            if txt:
+                lines.append(txt)
+        for tbl in getattr(hf_part, "tables", []):
+            for row in tbl.rows:
+                row_parts = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+                if row_parts:
+                    lines.append(" | ".join(row_parts))
+    except Exception:
+        pass
+    return "\n".join(lines).strip()
+
+
 def _serialise_sections(doc: Document) -> list[dict[str, Any]]:
     sections_data = []
     for s_idx, section in enumerate(doc.sections):
-        header_text = ""
-        footer_text = ""
-        try:
-            if section.header and section.header.paragraphs:
-                header_text = "\n".join(p.text for p in section.header.paragraphs)
-        except Exception:
-            pass
-        try:
-            if section.footer and section.footer.paragraphs:
-                footer_text = "\n".join(p.text for p in section.footer.paragraphs)
-        except Exception:
-            pass
+        header_text = _extract_hf_text(getattr(section, "header", None))
+        footer_text = _extract_hf_text(getattr(section, "footer", None))
 
         sections_data.append({
             "section_index":    s_idx,
@@ -310,8 +391,8 @@ def _serialise_sections(doc: Document) -> list[dict[str, Any]]:
             "margin_bottom_cm": _emu_to_cm(section.bottom_margin),
             "margin_left_cm":   _emu_to_cm(section.left_margin),
             "margin_right_cm":  _emu_to_cm(section.right_margin),
-            "header_text": header_text.strip(),
-            "footer_text": footer_text.strip(),
+            "header_text": header_text,
+            "footer_text": footer_text,
         })
     return sections_data
 
@@ -340,7 +421,7 @@ def _iter_body_elements(doc: Document) -> list[dict[str, Any]]:
             drawings = child.findall(f".//{qn('w:drawing')}")
             if drawings:
                 for drawing in drawings:
-                    img = _serialise_image(drawing, element_index)
+                    img = _serialise_image(drawing, element_index, doc=doc)
                     if img:
                         result.append(img)
                         element_index += 1
@@ -378,6 +459,8 @@ def read_docx(docx_path: str) -> dict[str, Any]:
     return {
         "source_file": os.path.abspath(docx_path),
         "snapshot_version": "1.0",
+        "default_font": resolve_document_font(doc, fallback="Calibri"),
+        "default_size_pt": _resolve_doc_default_size_pt(doc),
         "sections": _serialise_sections(doc),
         "body": _iter_body_elements(doc),
     }

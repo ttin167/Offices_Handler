@@ -20,6 +20,7 @@ Provides native OpenXML ECMA-376 list formatting:
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -30,6 +31,8 @@ from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Pt, Inches, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+from core.docx.design_system import resolve_document_font
 
 NS_W = nsdecls("w")
 
@@ -208,7 +211,7 @@ class ListContextTracker:
         return None
 
 
-def ensure_numbering_definitions(doc: DocumentType) -> None:
+def ensure_numbering_definitions(doc: DocumentType, font_name: Optional[str] = None) -> None:
     """
     Registers standard ECMA-376 abstractNum definitions in numbering.xml:
     - ABSTRACT_NUM_DECIMAL_ID (2001): 3 levels (1., a., i.)
@@ -218,6 +221,12 @@ def ensure_numbering_definitions(doc: DocumentType) -> None:
     n_part = getattr(doc.part, "numbering_part", None)
     if not n_part:
         return
+
+    eff_font = html.escape(font_name or resolve_document_font(doc, fallback="Calibri"), quote=True)
+    rfonts_xml = (
+        f'<w:rPr><w:rFonts w:ascii="{eff_font}" w:hAnsi="{eff_font}" '
+        f'w:eastAsia="{eff_font}" w:cs="{eff_font}"/></w:rPr>'
+    )
 
     n_el = n_part.element
     existing_abs = {
@@ -237,6 +246,7 @@ def ensure_numbering_definitions(doc: DocumentType) -> None:
             f'    <w:lvlText w:val="%1."/>'
             f'    <w:lvlJc w:val="left"/>'
             f'    <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>'
+            f'    {rfonts_xml}'
             f'  </w:lvl>'
             f'  <w:lvl w:ilvl="1">'
             f'    <w:start w:val="1"/>'
@@ -244,6 +254,7 @@ def ensure_numbering_definitions(doc: DocumentType) -> None:
             f'    <w:lvlText w:val="%2."/>'
             f'    <w:lvlJc w:val="left"/>'
             f'    <w:pPr><w:ind w:left="1440" w:hanging="360"/></w:pPr>'
+            f'    {rfonts_xml}'
             f'  </w:lvl>'
             f'  <w:lvl w:ilvl="2">'
             f'    <w:start w:val="1"/>'
@@ -251,6 +262,7 @@ def ensure_numbering_definitions(doc: DocumentType) -> None:
             f'    <w:lvlText w:val="%3."/>'
             f'    <w:lvlJc w:val="left"/>'
             f'    <w:pPr><w:ind w:left="2160" w:hanging="360"/></w:pPr>'
+            f'    {rfonts_xml}'
             f'  </w:lvl>'
             f'</w:abstractNum>'
         )
@@ -266,21 +278,21 @@ def ensure_numbering_definitions(doc: DocumentType) -> None:
             f'    <w:lvlText w:val="&#x2022;"/>'
             f'    <w:lvlJc w:val="left"/>'
             f'    <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>'
-            f'    <w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr>'
+            f'    {rfonts_xml}'
             f'  </w:lvl>'
             f'  <w:lvl w:ilvl="1">'
             f'    <w:numFmt w:val="bullet"/>'
             f'    <w:lvlText w:val="&#x25CB;"/>'
             f'    <w:lvlJc w:val="left"/>'
             f'    <w:pPr><w:ind w:left="1440" w:hanging="360"/></w:pPr>'
-            f'    <w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr>'
+            f'    {rfonts_xml}'
             f'  </w:lvl>'
             f'  <w:lvl w:ilvl="2">'
             f'    <w:numFmt w:val="bullet"/>'
             f'    <w:lvlText w:val="&#x25A0;"/>'
             f'    <w:lvlJc w:val="left"/>'
             f'    <w:pPr><w:ind w:left="2160" w:hanging="360"/></w:pPr>'
-            f'    <w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr>'
+            f'    {rfonts_xml}'
             f'  </w:lvl>'
             f'</w:abstractNum>'
         )

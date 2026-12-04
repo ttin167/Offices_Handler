@@ -24,6 +24,7 @@ try:
         pdf_to_markdown,
         docx_to_markdown,
         markdown_to_docx,
+        markdown_to_html,
         docx_to_pdf,
         markdown_to_pdf,
     )
@@ -34,6 +35,7 @@ except (ImportError, ValueError):
             pdf_to_markdown,
             docx_to_markdown,
             markdown_to_docx,
+            markdown_to_html,
             docx_to_pdf,
             markdown_to_pdf,
         )
@@ -43,6 +45,7 @@ except (ImportError, ValueError):
             pdf_to_markdown,
             docx_to_markdown,
             markdown_to_docx,
+            markdown_to_html,
             docx_to_pdf,
             markdown_to_pdf,
         )
@@ -235,6 +238,10 @@ def convert_universal(
     style_path: Optional[str] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
     deck_scope: Optional[str] = None,
+    theme: Optional[str] = None,
+    cover_page: bool = False,
+    enable_math: bool = False,
+    page_size: Optional[str] = None,
 ) -> Tuple[bool, str, float]:
     """
     Universal multi-way conversion router between PDF, DOCX, Markdown, PPTX, and Excel (.xlsx).
@@ -253,7 +260,7 @@ def convert_universal(
         target_path = os.path.splitext(source_path)[0] + dest_ext
     else:
         # Default fallback transitions
-        default_next = {".pdf": ".docx", ".docx": ".md", ".md": ".docx"}
+        default_next = {".pdf": ".docx", ".docx": ".md", ".md": ".docx", ".xls": ".xlsx"}
         dest_ext = default_next.get(src_ext, ".docx")
         target_path = os.path.splitext(source_path)[0] + dest_ext
 
@@ -289,12 +296,41 @@ def convert_universal(
 
         # Route 5: MD -> DOCX
         elif src_ext == ".md" and dest_ext == ".docx":
-            ok, res = markdown_to_docx(source_path, target_path, style_yaml_path=style_path, progress_callback=progress_callback)
+            ok, res = markdown_to_docx(
+                source_path,
+                target_path,
+                style_yaml_path=style_path,
+                progress_callback=progress_callback,
+                theme=theme,
+                cover_page=cover_page,
+                enable_math=enable_math,
+                page_size=page_size,
+            )
             return ok, res, time.time() - start_time
 
         # Route 6: MD -> PDF
         elif src_ext == ".md" and dest_ext == ".pdf":
-            ok, res = markdown_to_pdf(source_path, target_path, style_yaml_path=style_path, progress_callback=progress_callback)
+            ok, res = markdown_to_pdf(
+                source_path,
+                target_path,
+                style_yaml_path=style_path,
+                progress_callback=progress_callback,
+                theme=theme,
+                cover_page=cover_page,
+                enable_math=enable_math,
+                page_size=page_size,
+            )
+            return ok, res, time.time() - start_time
+
+        # Route 6b: MD -> HTML5
+        elif src_ext in (".md", ".markdown") and dest_ext in (".html", ".htm"):
+            ok, res = markdown_to_html(
+                source_path,
+                target_path,
+                style_yaml_path=style_path,
+                progress_callback=progress_callback,
+                theme=theme,
+            )
             return ok, res, time.time() - start_time
 
         # Route 7: DOCX -> PPTX (Cross-Format Presentation Synthesis)
@@ -386,19 +422,180 @@ def convert_universal(
                 progress_callback(100.0, f"Hoàn tất trích xuất {count} bảng sang Excel!")
             return True, res_path, time.time() - start_time
 
-        # Route 13: XLSX -> DOCX / MD / PDF (Excel-to-Brief Reporting Engine)
-        elif src_ext == ".xlsx" and dest_ext in (".docx", ".md", ".markdown", ".pdf"):
-            from core.xlsx.reporting import excel_to_brief
+        # Route 13: XLSX / XLSM / XLS / XLSB -> PDF / DOCX / MD / XLSX
+        elif src_ext in (".xlsx", ".xlsm", ".xls", ".xlsb") and dest_ext in (".docx", ".md", ".markdown", ".pdf", ".xlsx"):
+            if src_ext == ".xls" and dest_ext == ".xlsx":
+                from core.converter.pdf_renderer import convert_xls_to_xlsx
+                if progress_callback:
+                    progress_callback(30.0, "Đang nâng cấp bảng tính .xls sang chuẩn .xlsx...")
+                out_xlsx = convert_xls_to_xlsx(source_path, target_path)
+                if progress_callback:
+                    progress_callback(100.0, "Hoàn tất nâng cấp .xls sang .xlsx!")
+                return True, out_xlsx, time.time() - start_time
+
+            if src_ext == ".xlsb" and dest_ext == ".xlsx":
+                from core.xlsx.advanced_formats import convert_xlsb_to_xlsx
+                if progress_callback:
+                    progress_callback(30.0, "Đang chuyển đổi bảng tính nhị phân .xlsb sang chuẩn .xlsx...")
+                out_xlsx = convert_xlsb_to_xlsx(source_path, target_path)
+                if progress_callback:
+                    progress_callback(100.0, "Hoàn tất chuyển đổi .xlsb sang .xlsx!")
+                return True, out_xlsx, time.time() - start_time
+
+            if dest_ext == ".pdf":
+                try:
+                    from core.converter.pdf_renderer import UniversalPdfRenderer
+                    if progress_callback:
+                        progress_callback(35.0, "Đang xuất PDF trực tiếp qua Excel COM / LibreOffice...")
+                    pdf_out = UniversalPdfRenderer().convert_xlsx_to_pdf(source_path, target_path)
+                    if os.path.isfile(pdf_out) and os.path.getsize(pdf_out) > 0:
+                        if progress_callback:
+                            progress_callback(100.0, "Hoàn tất xuất PDF từ bảng tính Excel!")
+                        return True, pdf_out, time.time() - start_time
+                except Exception:
+                    pass
+
+            temp_xlsx: Optional[str] = None
+            brief_source = source_path
+            try:
+                if src_ext in (".xls", ".xlsb"):
+                    import tempfile
+                    fd, temp_xlsx = tempfile.mkstemp(prefix=".ag_xls_", suffix=".xlsx")
+                    os.close(fd)
+                    if src_ext == ".xls":
+                        from core.converter.pdf_renderer import convert_xls_to_xlsx
+                        convert_xls_to_xlsx(source_path, temp_xlsx)
+                    else:
+                        from core.xlsx.advanced_formats import convert_xlsb_to_xlsx
+                        convert_xlsb_to_xlsx(source_path, temp_xlsx)
+                    brief_source = temp_xlsx
+
+                from core.xlsx.reporting import excel_to_brief
+                if progress_callback:
+                    progress_callback(30.0, f"Đang tổng hợp báo cáo từ Excel sang {dest_ext.upper()}...")
+                res = excel_to_brief(
+                    brief_source,
+                    output_path=target_path,
+                    target_format=dest_ext.lstrip("."),
+                )
+                if progress_callback:
+                    progress_callback(100.0, "Hoàn tất tổng hợp báo cáo từ bảng tính Excel!")
+                return True, res["output_path"], time.time() - start_time
+            finally:
+                if temp_xlsx and os.path.isfile(temp_xlsx):
+                    try:
+                        os.remove(temp_xlsx)
+                    except OSError:
+                        pass
+
+        # Route 13b: XLSX / XLSM / XLS / XLSB -> CSV / JSON
+        elif src_ext in (".xlsx", ".xlsm", ".xls", ".xlsb") and dest_ext in (".csv", ".json"):
+            temp_xlsx = None
+            eval_src = source_path
+            try:
+                if src_ext in (".xls", ".xlsb"):
+                    import tempfile
+                    fd, temp_xlsx = tempfile.mkstemp(prefix=".ag_xls_", suffix=".xlsx")
+                    os.close(fd)
+                    if src_ext == ".xls":
+                        from core.converter.pdf_renderer import convert_xls_to_xlsx
+                        convert_xls_to_xlsx(source_path, temp_xlsx)
+                    else:
+                        from core.xlsx.advanced_formats import convert_xlsb_to_xlsx
+                        convert_xlsb_to_xlsx(source_path, temp_xlsx)
+                    eval_src = temp_xlsx
+                from core.converter.html_data import xlsx_to_csv_or_json
+
+                if progress_callback:
+                    progress_callback(40.0, f"Đang xuất bảng tính sang {dest_ext.upper()}...")
+                ok, res = xlsx_to_csv_or_json(eval_src, target_path, dest_ext)
+                return ok, res, time.time() - start_time
+            finally:
+                if temp_xlsx and os.path.isfile(temp_xlsx):
+                    try:
+                        os.remove(temp_xlsx)
+                    except OSError:
+                        pass
+
+        # Route 14: PPTX -> PDF (PowerPoint COM / LibreOffice -> Pure Python fallback)
+        elif src_ext == ".pptx" and dest_ext == ".pdf":
             if progress_callback:
-                progress_callback(30.0, f"Đang tổng hợp báo cáo từ Excel sang {dest_ext.upper()}...")
-            res = excel_to_brief(
-                source_path,
-                output_path=target_path,
-                target_format=dest_ext.lstrip("."),
-            )
+                progress_callback(30.0, "Đang chuyển đổi PowerPoint sang PDF...")
+            try:
+                from core.converter.pdf_renderer import UniversalPdfRenderer
+
+                pdf_out = UniversalPdfRenderer().convert_pptx_to_pdf(source_path, target_path)
+                if os.path.isfile(pdf_out) and os.path.getsize(pdf_out) > 0:
+                    if progress_callback:
+                        progress_callback(100.0, "Hoàn tất chuyển đổi PPTX sang PDF!")
+                    return True, pdf_out, time.time() - start_time
+            except Exception:
+                pass
+
+            # Pure-Python offline fallback via slide text/notes -> Markdown -> PDF
+            import tempfile
+            from core.pptx.toolkit import extract_pptx_notes_and_text
+
+            fd, tmp_md = tempfile.mkstemp(prefix=".ag_pptx_pdf_", suffix=".md")
+            os.close(fd)
+            try:
+                extract_pptx_notes_and_text(source_path, tmp_md, target_format="md")
+                ok, res = markdown_to_pdf(tmp_md, target_path, theme=theme or "modern_tech", page_size=page_size or "A4")
+                return ok, res, time.time() - start_time
+            finally:
+                if os.path.isfile(tmp_md):
+                    try:
+                        os.remove(tmp_md)
+                    except OSError:
+                        pass
+
+        # Route 15: PPTX -> MD / DOCX
+        elif src_ext == ".pptx" and dest_ext in (".md", ".markdown", ".docx"):
+            from core.pptx.toolkit import extract_pptx_notes_and_text
+
             if progress_callback:
-                progress_callback(100.0, "Hoàn tất tổng hợp báo cáo từ bảng tính Excel!")
+                progress_callback(40.0, f"Đang trích xuất nội dung & Speaker Notes PPTX sang {dest_ext.upper()}...")
+            fmt = "docx" if dest_ext == ".docx" else "md"
+            res = extract_pptx_notes_and_text(source_path, target_path, target_format=fmt)
             return True, res["output_path"], time.time() - start_time
+
+        # Route 16: HTML / HTM -> MD / DOCX / PDF
+        elif src_ext in (".html", ".htm") and dest_ext in (".md", ".markdown", ".docx", ".pdf"):
+            from core.converter.html_data import html_to_docx, html_to_markdown, html_to_pdf
+
+            if progress_callback:
+                progress_callback(35.0, f"Đang chuyển đổi HTML sang {dest_ext.upper()}...")
+            if dest_ext in (".md", ".markdown"):
+                ok, res = html_to_markdown(source_path, target_path)
+            elif dest_ext == ".docx":
+                ok, res = html_to_docx(source_path, target_path, theme=theme, page_size=page_size)
+            else:
+                ok, res = html_to_pdf(source_path, target_path, theme=theme, page_size=page_size)
+            return ok, res, time.time() - start_time
+
+        # Route 17: CSV / JSON -> XLSX
+        elif src_ext in (".csv", ".json") and dest_ext == ".xlsx":
+            from core.converter.html_data import tabular_to_xlsx
+
+            if progress_callback:
+                progress_callback(40.0, f"Đang chuyển đổi {src_ext.upper()} sang bảng tính Excel chuẩn...")
+            ok, res = tabular_to_xlsx(source_path, target_path)
+            return ok, res, time.time() - start_time
+
+        # Route 18: Email EML / MSG -> PDF / DOCX / MD / HTML
+        elif src_ext in (".eml", ".msg") and dest_ext in (".pdf", ".docx", ".md", ".markdown", ".html", ".htm"):
+            from core.converter.email_handler import convert_email_to_document
+
+            if progress_callback:
+                progress_callback(35.0, f"Đang phân tích Email {src_ext.upper()} và chuyển sang {dest_ext.upper()}...")
+            ok, res = convert_email_to_document(
+                source_path,
+                target_path,
+                target_ext=dest_ext,
+                theme=theme,
+                page_size=page_size,
+            )
+            return ok, res, time.time() - start_time
 
         # Same format or unsupported
         elif src_ext == dest_ext:

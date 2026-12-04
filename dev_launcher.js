@@ -6,13 +6,16 @@
 import fs from 'fs';
 import path from 'path';
 import net from 'net';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { spawn, spawnSync, execSync } from 'child_process';
 import process from 'process';
 
+const DEV_SESSION_TOKEN = crypto.randomBytes(32).toString('base64url');
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-let pkgVersion = '4.6.0';
+let pkgVersion = '6.0.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
   if (pkg && pkg.version) {
@@ -119,6 +122,7 @@ function startApiServer() {
   apiProcess = spawn(pythonCmd, ['web_api_server.py', '8000'], {
     stdio: ['ignore', 'inherit', 'inherit'],
     shell: false,
+    env: { ...process.env, ANTIGRAVITY_DEV_TOKEN: DEV_SESSION_TOKEN },
   });
 
   apiProcess.on('error', (err) => {
@@ -144,11 +148,13 @@ function startViteServer() {
     viteProcess = spawn(process.execPath, [viteBin], {
       stdio: ['pipe', 'inherit', 'inherit'],
       shell: false,
+      env: { ...process.env, ANTIGRAVITY_DEV_TOKEN: DEV_SESSION_TOKEN },
     });
   } else {
     viteProcess = spawn('npx', ['vite'], {
       stdio: ['pipe', 'inherit', 'inherit'],
       shell: process.platform === 'win32',
+      env: { ...process.env, ANTIGRAVITY_DEV_TOKEN: DEV_SESSION_TOKEN },
     });
   }
 

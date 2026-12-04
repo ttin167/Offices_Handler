@@ -36,6 +36,24 @@ from .reporting import (
     consolidate_workbooks,
     _evaluate_basic_excel_formula,
 )
+from .power_tools import (
+    clean_and_standardize_workbook,
+    transform_workbook_columns,
+    build_pivot_summary_and_chart,
+    xlookup_join_workbooks,
+    split_workbook_by_column,
+    diff_workbooks_visual,
+)
+from .office_ops import (
+    unmerge_and_fill_down,
+    unpivot_worksheet,
+    reconcile_workbooks_by_key,
+    enrich_vietnamese_columns,
+    strip_vietnamese_diacritics,
+    merge_or_split_sheets,
+    cleanup_and_finalize_workbook,
+)
+from .tracker import OfficeWorkTracker
 
 __all__ = [
     "UniversalExcelEngine",
@@ -63,6 +81,20 @@ __all__ = [
     "excel_to_brief",
     "consolidate_workbooks",
     "_evaluate_basic_excel_formula",
+    "clean_and_standardize_workbook",
+    "transform_workbook_columns",
+    "build_pivot_summary_and_chart",
+    "xlookup_join_workbooks",
+    "split_workbook_by_column",
+    "diff_workbooks_visual",
+    "unmerge_and_fill_down",
+    "unpivot_worksheet",
+    "reconcile_workbooks_by_key",
+    "enrich_vietnamese_columns",
+    "strip_vietnamese_diacritics",
+    "merge_or_split_sheets",
+    "cleanup_and_finalize_workbook",
+    "OfficeWorkTracker",
 ]
 
 

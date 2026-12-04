@@ -50,6 +50,21 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_history_created 
             ON conversion_history(created_at DESC);
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS office_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'chung',
+                doc_type TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                tags TEXT DEFAULT '',
+                filename TEXT NOT NULL,
+                stored_path TEXT NOT NULL,
+                file_size INTEGER DEFAULT 0,
+                usage_count INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT (datetime('now', 'localtime'))
+            );
+        """)
         conn.commit()
 
 

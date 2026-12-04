@@ -37,6 +37,15 @@ from .engine import (
 )
 from .math import add_math_text_to_paragraph, parse_inline_math
 from .docx_to_pptx import convert_docx_to_pptx, convert_pdf_to_pptx
+from .toolkit import (
+    inspect_pptx_tokens,
+    patch_pptx_template,
+    batch_mail_merge_pptx,
+    compress_pptx_images,
+    merge_pptx_files,
+    split_pptx_slides,
+    extract_pptx_notes_and_text,
+)
 
 __all__ = [
     "read_pptx",
@@ -69,4 +78,11 @@ __all__ = [
     "parse_inline_math",
     "convert_docx_to_pptx",
     "convert_pdf_to_pptx",
+    "inspect_pptx_tokens",
+    "patch_pptx_template",
+    "batch_mail_merge_pptx",
+    "compress_pptx_images",
+    "merge_pptx_files",
+    "split_pptx_slides",
+    "extract_pptx_notes_and_text",
 ]

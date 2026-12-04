@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from docx import Document
 from docx.document import Document as DocumentType
-from docx.shared import Pt, RGBColor, Cm, Inches
+from docx.shared import Pt, RGBColor, Cm, Inches, Mm
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.section import WD_SECTION, WD_ORIENT
 from docx.oxml.ns import qn, nsdecls
@@ -49,18 +49,69 @@ SYMBOL_FALLBACK_REGEX = re.compile(
 from PIL import Image as PILImage
 
 try:
-    from .post_processor import calculate_heuristic_column_widths
+    from .post_processor import calculate_heuristic_column_widths, safe_save_docx
     from .math import add_math_to_paragraph
     from .lists import ListContextTracker, apply_list_formatting, ensure_numbering_definitions
+    from .design_system import (
+        CODE_FONT_NAMES,
+        SYMBOL_FONT_NAMES,
+        DocxTheme,
+        THEME_EXECUTIVE_CLASSIC,
+        THEME_MODERN_TECH,
+        THEME_NGHIDINH30,
+        apply_document_typography,
+        apply_run_font,
+        format_token_value,
+        format_table_modern_clean,
+        get_theme,
+        render_inline_markdown_runs,
+        resolve_document_font,
+        set_cell_properties_clean,
+        set_element_rfonts,
+    )
 except (ImportError, ValueError):
     try:
-        from core.docx.post_processor import calculate_heuristic_column_widths
+        from core.docx.post_processor import calculate_heuristic_column_widths, safe_save_docx
         from core.docx.math import add_math_to_paragraph
         from core.docx.lists import ListContextTracker, apply_list_formatting, ensure_numbering_definitions
+        from core.docx.design_system import (
+            CODE_FONT_NAMES,
+            SYMBOL_FONT_NAMES,
+            DocxTheme,
+            THEME_EXECUTIVE_CLASSIC,
+            THEME_MODERN_TECH,
+            THEME_NGHIDINH30,
+            apply_document_typography,
+            apply_run_font,
+            format_token_value,
+            format_table_modern_clean,
+            get_theme,
+            render_inline_markdown_runs,
+            resolve_document_font,
+            set_cell_properties_clean,
+            set_element_rfonts,
+        )
     except (ImportError, ValueError):
-        from core.docx.post_processor import calculate_heuristic_column_widths  # type: ignore
+        from core.docx.post_processor import calculate_heuristic_column_widths, safe_save_docx  # type: ignore
         from core.docx.math import add_math_to_paragraph  # type: ignore
         from core.docx.lists import ListContextTracker, apply_list_formatting, ensure_numbering_definitions  # type: ignore
+        from core.docx.design_system import (  # type: ignore
+            CODE_FONT_NAMES,
+            SYMBOL_FONT_NAMES,
+            DocxTheme,
+            THEME_EXECUTIVE_CLASSIC,
+            THEME_MODERN_TECH,
+            THEME_NGHIDINH30,
+            apply_document_typography,
+            apply_run_font,
+            format_token_value,
+            format_table_modern_clean,
+            get_theme,
+            render_inline_markdown_runs,
+            resolve_document_font,
+            set_cell_properties_clean,
+            set_element_rfonts,
+        )
 
 __all__ = [
     "write_docx",
@@ -68,6 +119,8 @@ __all__ = [
     "patch_docx_template",
     "inject_content_into_docx",
     "inject_diagram_into_docx",
+    "insert_paragraph_at_anchor",
+    "insert_table_at_anchor",
 ]
 
 # Maximum sane Pt value Word accepts (≈ 1584pt = 22 inches)
@@ -114,8 +167,8 @@ def _hex_to_rgb(hex_color: str | None) -> RGBColor | None:
         return None
 
 
-def _apply_run_format(run, run_data: dict[str, Any]) -> None:
-    """Apply formatting attributes from a run dict onto a python-docx Run."""
+def _apply_run_format(run, run_data: dict[str, Any], default_font: Optional[str] = None) -> None:
+    """Apply formatting attributes from a run dict onto a python-docx Run cleanly."""
     if run_data.get("bold") is not None:
         run.bold = bool(run_data["bold"])
     if run_data.get("italic") is not None:
@@ -124,18 +177,20 @@ def _apply_run_format(run, run_data: dict[str, Any]) -> None:
         run.underline = bool(run_data["underline"])
     if run_data.get("strike"):
         run.font.strike = True
-    if run_data.get("font_name"):
-        run.font.name = str(run_data["font_name"])
+
+    req_font = str(run_data["font_name"]).strip() if run_data.get("font_name") else default_font
+    if req_font:
+        apply_run_font(run, req_font)
+
     if run.text and SYMBOL_FALLBACK_REGEX.search(run.text):
         is_win = sys.platform == "win32"
         has_arrows = any(c in run.text for c in "↔→←↑↓↻⇄⇒⇌")
         target_font = "Segoe UI Symbol" if (has_arrows and is_win) else ("Segoe UI Emoji" if is_win else ("DejaVu Sans" if has_arrows else "Noto Color Emoji"))
         try:
-            rPr = run._r.get_or_add_rPr()
-            rFonts = parse_xml(f'<w:rFonts {NS_W} w:ascii="{target_font}" w:hAnsi="{target_font}" w:cs="{target_font}"/>')
-            rPr.append(rFonts)
+            apply_run_font(run, target_font)
         except Exception:
             pass
+
     size_pt = _safe_pt(run_data.get("font_size"))
     if size_pt is not None:
         run.font.size = size_pt
@@ -265,19 +320,16 @@ def _ensure_cell_has_paragraph(tc_elem) -> None:
     The Last Paragraph Rule (ERR_DOCX_001):
     OpenXML standard requires that every cell (<w:tc>) must terminate with at least one paragraph (<w:p>).
     """
-    paragraphs = tc_elem.findall(qn("w:p"))
-    if not paragraphs:
-        p = OxmlElement("w:p")
-        tc_elem.append(p)
+    from .oxml_helpers import ensure_cell_trailing_paragraph
+
+    ensure_cell_trailing_paragraph(tc_elem)
 
 
 def _set_row_flags(tr_elem, is_header: bool = False, cant_split: bool = True) -> None:
     """Set <w:tblHeader> and <w:cantSplit> in <w:trPr>."""
-    trPr = tr_elem.get_or_add_trPr()
-    if cant_split and trPr.find(qn("w:cantSplit")) is None:
-        trPr.append(OxmlElement("w:cantSplit"))
-    if is_header and trPr.find(qn("w:tblHeader")) is None:
-        trPr.append(OxmlElement("w:tblHeader"))
+    from .oxml_helpers import apply_row_pagination_flags
+
+    apply_row_pagination_flags(tr_elem, is_header=is_header, cant_split=cant_split)
 
 
 # ---------------------------------------------------------------------------
@@ -289,8 +341,10 @@ def _write_paragraph(
     para_data: dict[str, Any],
     anchor_para=None,
     list_tracker: Optional[ListContextTracker] = None,
+    base_font: Optional[str] = None,
 ) -> Any:
     """Writes a styled paragraph with run-level formatting, LaTeX math expressions, and OpenXML lists."""
+    eff_base = base_font or resolve_document_font(doc, fallback="Calibri")
     style_name = para_data.get("style_name", "Normal")
     style = _resolve_style(doc, style_name)
     if anchor_para is not None:
@@ -342,22 +396,21 @@ def _write_paragraph(
                     para,
                     clean_text,
                     base_font_size_pt=float(run_data.get("font_size_pt") or 11.0),
-                    font_name=str(run_data.get("font_name") or "Arial"),
+                    font_name=str(run_data.get("font_name") or eff_base),
                     color_rgb=_hex_to_rgb(run_data.get("font_color")),
                     bold=bool(run_data.get("bold", False))
                 )
             else:
                 run = para.add_run(clean_text)
-                _apply_run_format(run, run_data)
+                _apply_run_format(run, run_data, default_font=eff_base)
     elif para_data.get("text"):
         raw_text = str(para_data["text"])
         clean_text = re.sub(r"`(.*?)`", r"\1", raw_text).replace("`", "")
         if "$" in clean_text:
-            add_math_to_paragraph(para, clean_text)
+            add_math_to_paragraph(para, clean_text, font_name=eff_base)
         else:
             run = para.add_run(clean_text)
-            if SYMBOL_FALLBACK_REGEX.search(clean_text):
-                _apply_run_format(run, {})
+            _apply_run_format(run, {}, default_font=eff_base)
 
     return para
 
@@ -399,56 +452,74 @@ def _resolve_image_stream(img_data: dict[str, Any]) -> Tuple[Optional[io.BytesIO
     return None, "No path or Base64 data provided in image spec"
 
 
-def _write_fallback_card(doc: DocumentType, title: str, error_msg: str, width_cm: float = 14.0) -> None:
+def _write_fallback_card(
+    doc: DocumentType,
+    title: str,
+    error_msg: str,
+    width_cm: float = 14.0,
+    font_name: Optional[str] = None,
+) -> None:
     """Renders an elegant gray placeholder card when an image cannot be loaded."""
+    eff_font = font_name or resolve_document_font(doc, fallback="Calibri")
     table = doc.add_table(rows=1, cols=1)
     table.style = "Table Grid"
     cell = table.cell(0, 0)
     tc = cell._tc
-    _set_cell_shading(tc, "#F8FAFC")
-    _set_cell_margins(tc, top=200, bottom=200, left=240, right=240)
-    _set_cell_borders(tc, color_hex="94A3B8", sz="6")
-    _set_cell_valign(tc, "center")
+    set_cell_properties_clean(
+        tc,
+        border_color="94A3B8",
+        border_sz="6",
+        fill_hex="F8FAFC",
+        margins_dxa=(200, 200, 240, 240),
+        valign="center",
+    )
 
     for p in cell.paragraphs:
         tc.remove(p._p)
 
     p = cell.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r1 = p.add_run(f"📷 [Image Placeholder: {title}]\n")
-    r1.bold = True
-    r1.font.name = "Segoe UI"
-    r1.font.size = Pt(10)
-    r1.font.color.rgb = RGBColor(0x47, 0x55, 0x69)
+    p.paragraph_format.first_line_indent = Pt(0)
+    r1 = p.add_run(f"[Image Placeholder: {title}]\n")
+    apply_run_font(r1, eff_font, 10.0, bold=True, color_rgb=RGBColor(0x47, 0x55, 0x69))
 
     r2 = p.add_run(f"Status: {error_msg}")
-    r2.italic = True
-    r2.font.name = "Segoe UI"
-    r2.font.size = Pt(8.5)
-    r2.font.color.rgb = RGBColor(0x94, 0xA3, 0xB8)
+    apply_run_font(r2, eff_font, 8.5, italic=True, color_rgb=RGBColor(0x94, 0xA3, 0xB8))
     _ensure_cell_has_paragraph(tc)
 
 
-def _embed_image_element(doc: DocumentType, img_data: dict[str, Any], anchor_para=None) -> None:
+def _embed_image_element(
+    doc: DocumentType,
+    img_data: dict[str, Any],
+    anchor_para=None,
+    font_name: Optional[str] = None,
+) -> None:
     """
     Embeds a real image into the DOCX with printable margin constraint enforcement (ERR_DOCX_005)
-    and graceful fallback placeholder card.
+    across both width and height, plus graceful fallback placeholder card.
     """
+    eff_font = font_name or resolve_document_font(doc, fallback="Calibri")
     stream_or_path, err = _resolve_image_stream(img_data)
     alt = img_data.get("alt") or img_data.get("alt_text") or img_data.get("caption") or img_data.get("image_name") or "Image"
 
     if err or not stream_or_path:
-        _write_fallback_card(doc, alt, err or "Unknown image loading error")
+        _write_fallback_card(doc, alt, err or "Unknown image loading error", font_name=eff_font)
         return
 
-    # Calculate dimensions and enforce ERR_DOCX_005 (printable margin limit)
+    # Calculate dimensions and enforce ERR_DOCX_005 (printable margin width + height limit)
     current_sec = doc.sections[-1]
-    pw = current_sec.page_width or Cm(21.0)
-    lm = current_sec.left_margin or Cm(2.54)
-    rm = current_sec.right_margin or Cm(2.54)
+    pw = current_sec.page_width or Mm(210)
+    ph = current_sec.page_height or Mm(297)
+    lm = current_sec.left_margin or Cm(2.5)
+    rm = current_sec.right_margin or Cm(2.0)
+    tm = current_sec.top_margin or Cm(2.0)
+    bm = current_sec.bottom_margin or Cm(2.0)
     usable_width_cm = pw.cm - lm.cm - rm.cm
+    usable_height_cm = ph.cm - tm.cm - bm.cm - 2.0
     if usable_width_cm <= 0:
         usable_width_cm = 15.0
+    if usable_height_cm <= 5.0:
+        usable_height_cm = 20.0
 
     raw_w = img_data.get("width_cm")
     raw_h = img_data.get("height_cm")
@@ -456,7 +527,6 @@ def _embed_image_element(doc: DocumentType, img_data: dict[str, Any], anchor_par
     target_h_cm: Optional[float] = float(raw_h) if raw_h is not None else None
 
     try:
-        # Inspect image aspect ratio with PIL
         with PILImage.open(stream_or_path) as pil_img:
             img_w_px, img_h_px = pil_img.size
             aspect = img_w_px / max(1, img_h_px)
@@ -464,7 +534,6 @@ def _embed_image_element(doc: DocumentType, img_data: dict[str, Any], anchor_par
         if stream_or_path and isinstance(stream_or_path, io.BytesIO):
             stream_or_path.seek(0)
 
-        # Scale width to fit within printable margins
         if target_w_cm is None and target_h_cm is None:
             final_w_cm = min(usable_width_cm, 14.5)
             final_h_cm = final_w_cm / aspect
@@ -472,13 +541,18 @@ def _embed_image_element(doc: DocumentType, img_data: dict[str, Any], anchor_par
             final_w_cm = min(target_w_cm, usable_width_cm)
             final_h_cm = final_w_cm / aspect
         elif target_w_cm is None and target_h_cm is not None:
-            final_h_cm = target_h_cm
+            final_h_cm = min(target_h_cm, usable_height_cm)
             final_w_cm = min(final_h_cm * aspect, usable_width_cm)
-        elif target_w_cm is not None and target_h_cm is not None:
-            final_w_cm = min(target_w_cm, usable_width_cm)
-            final_h_cm = target_h_cm
+            final_h_cm = final_w_cm / aspect
         else:
-            final_w_cm = min(usable_width_cm, 14.5)
+            final_w_cm = min(target_w_cm, usable_width_cm)
+            final_h_cm = min(target_h_cm, usable_height_cm)
+
+        if final_h_cm > usable_height_cm:
+            final_h_cm = usable_height_cm
+            final_w_cm = final_h_cm * aspect
+        if final_w_cm > usable_width_cm:
+            final_w_cm = usable_width_cm
             final_h_cm = final_w_cm / aspect
 
         # Add image paragraph
@@ -493,9 +567,10 @@ def _embed_image_element(doc: DocumentType, img_data: dict[str, Any], anchor_par
         p.alignment = alignment
         p.paragraph_format.space_before = Pt(img_data.get("space_before_pt", 6.0))
         p.paragraph_format.space_after = Pt(img_data.get("space_after_pt", 4.0))
+        p.paragraph_format.first_line_indent = Pt(0)
 
         has_caption = bool(img_data.get("caption"))
-        if has_caption:
+        if has_caption or img_data.get("keep_next"):
             _set_keep_next(p)
 
         run = p.add_run()
@@ -511,24 +586,41 @@ def _embed_image_element(doc: DocumentType, img_data: dict[str, Any], anchor_par
             cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
             cp.paragraph_format.space_before = Pt(4.0)
             cp.paragraph_format.space_after = Pt(12.0)
+            cp.paragraph_format.first_line_indent = Pt(0)
             c_run = cp.add_run(img_data["caption"])
-            c_run.font.name = "Times New Roman"
-            c_run.font.size = Pt(10.0)
-            c_run.italic = True
-            c_run.font.color.rgb = RGBColor(0x47, 0x55, 0x69)
+            apply_run_font(c_run, eff_font, 10.0, italic=True, color_rgb=RGBColor(0x47, 0x55, 0x69))
 
     except Exception as ex:
-        _write_fallback_card(doc, alt, f"Failed to render image binary: {ex}")
+        _write_fallback_card(doc, alt, f"Failed to render image binary: {ex}", font_name=eff_font)
 
 
-def _write_table(doc: DocumentType, table_data: dict[str, Any], anchor_para=None) -> Any:
+def _is_dark_fill(color_hex: Optional[str]) -> bool:
+    if not color_hex:
+        return False
+    clean = color_hex.lstrip("#").strip()
+    if len(clean) != 6:
+        return False
+    try:
+        r, g, b = int(clean[0:2], 16), int(clean[2:4], 16), int(clean[4:6], 16)
+        return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 140
+    except Exception:
+        return False
+
+
+def _write_table(
+    doc: DocumentType,
+    table_data: dict[str, Any],
+    anchor_para=None,
+    base_font: Optional[str] = None,
+) -> Any:
     """
     Constructs a production-grade OpenXML table supporting:
     - Merged cells with colspan & rowspan via automated grid mapping.
     - Table OpenXML Invariants: cantSplit, tblHeader, vAlign="center".
     - Last Paragraph Rule (ERR_DOCX_001).
-    - Customizable header fills, zebra striping, and cell padding.
+    - Customizable header fills, zebra striping, cell padding, and inherited typography.
     """
+    eff_font = base_font or resolve_document_font(doc, fallback="Calibri")
     raw_rows = table_data.get("rows")
     cells_flat = table_data.get("cells", [])
     if isinstance(raw_rows, list):
@@ -603,6 +695,13 @@ def _write_table(doc: DocumentType, table_data: dict[str, Any], anchor_para=None
 
             tc = target_cell._tc
 
+            # Fill / shading (applied before vAlign via schema order)
+            fill_color = cell_data.get("fill_color")
+            if not fill_color and is_header_row:
+                fill_color = "#0F172A"  # Slate Dark Header Fill
+            if fill_color:
+                _set_cell_shading(tc, fill_color)
+
             # Apply cell styling invariants
             pad_top = int(cell_data.get("padding_top_pt", 6.0) * 20)
             pad_bottom = int(cell_data.get("padding_bottom_pt", 6.0) * 20)
@@ -611,13 +710,6 @@ def _write_table(doc: DocumentType, table_data: dict[str, Any], anchor_para=None
             _set_cell_margins(tc, top=pad_top, bottom=pad_bottom, left=pad_left, right=pad_right)
             _set_cell_borders(tc, color_hex=cell_data.get("border_color", "CBD5E1"), sz="4")
             _set_cell_valign(tc, valign=cell_data.get("valign", "center"))
-
-            # Fill / shading
-            fill_color = cell_data.get("fill_color")
-            if not fill_color and is_header_row:
-                fill_color = "#1F4E78"  # Enterprise Navy Header Fill
-            if fill_color:
-                _set_cell_shading(tc, fill_color)
 
             # Clear default paragraphs
             for p_elem in tc.findall(qn("w:p")):
@@ -632,6 +724,7 @@ def _write_table(doc: DocumentType, table_data: dict[str, Any], anchor_para=None
                     style = _resolve_style(doc, style_name)
                     p = target_cell.add_paragraph(style=style)
                     _apply_paragraph_format(p, para_data)
+                    p.paragraph_format.first_line_indent = Pt(0)
 
                     # List formatting for cell paragraphs
                     list_type = para_data.get("list_type")
@@ -667,14 +760,14 @@ def _write_table(doc: DocumentType, table_data: dict[str, Any], anchor_para=None
                                 p,
                                 text,
                                 base_font_size_pt=float(run_data.get("font_size_pt") or 10.0),
-                                font_name=str(run_data.get("font_name") or "Arial"),
-                                color_rgb=RGBColor(0xFF, 0xFF, 0xFF) if (is_header_row and fill_color in ("#1F4E78", "#2C3E50", "#000080", "#333399") and not run_data.get("font_color")) else _hex_to_rgb(run_data.get("font_color")),
-                                bold=True if (is_header_row and fill_color in ("#1F4E78", "#2C3E50", "#000080", "#333399")) else bool(run_data.get("bold", False))
+                                font_name=str(run_data.get("font_name") or eff_font),
+                                color_rgb=RGBColor(0xFF, 0xFF, 0xFF) if (is_header_row and _is_dark_fill(fill_color) and not run_data.get("font_color")) else _hex_to_rgb(run_data.get("font_color")),
+                                bold=True if (is_header_row and _is_dark_fill(fill_color)) else bool(run_data.get("bold", False))
                             )
                         else:
                             run = p.add_run(text)
-                            _apply_run_format(run, run_data)
-                            if is_header_row and fill_color in ("#1F4E78", "#2C3E50", "#000080", "#333399"):
+                            _apply_run_format(run, run_data, default_font=eff_font)
+                            if is_header_row and _is_dark_fill(fill_color):
                                 if not run_data.get("font_color"):
                                     run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
                                     run.bold = True
@@ -686,25 +779,36 @@ def _write_table(doc: DocumentType, table_data: dict[str, Any], anchor_para=None
                                 p,
                                 raw_text,
                                 base_font_size_pt=10.0,
-                                color_rgb=RGBColor(0xFF, 0xFF, 0xFF) if (is_header_row and fill_color in ("#1F4E78", "#2C3E50", "#000080", "#333399")) else None,
-                                bold=True if (is_header_row and fill_color in ("#1F4E78", "#2C3E50", "#000080", "#333399")) else False
+                                font_name=eff_font,
+                                color_rgb=RGBColor(0xFF, 0xFF, 0xFF) if (is_header_row and _is_dark_fill(fill_color)) else None,
+                                bold=True if (is_header_row and _is_dark_fill(fill_color)) else False
                             )
                         else:
                             run = p.add_run(raw_text)
-                            if is_header_row and fill_color in ("#1F4E78", "#2C3E50", "#000080", "#333399"):
-                                run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
-                                run.bold = True
+                            hdr_rgb = RGBColor(0xFF, 0xFF, 0xFF) if (is_header_row and _is_dark_fill(fill_color)) else None
+                            apply_run_font(
+                                run,
+                                eff_font,
+                                10.0,
+                                bold=(is_header_row and _is_dark_fill(fill_color)),
+                                color_rgb=hdr_rgb,
+                            )
             elif cell_data.get("text") is not None:
                 raw_cell_txt = str(cell_data["text"])
                 cell_lines = re.split(r"<br\s*/?>|\n", raw_cell_txt)
                 cell_lines = [cl for cl in cell_lines if cl.strip()]
                 if not cell_lines:
                     p = target_cell.add_paragraph()
+                    p.paragraph_format.first_line_indent = Pt(0)
                 else:
                     cell_tracker = ListContextTracker(doc)
                     for l_idx, c_line in enumerate(cell_lines):
                         p = target_cell.add_paragraph()
                         p.alignment = _ALIGN_MAP.get(str(cell_data.get("alignment", "LEFT")).upper(), WD_ALIGN_PARAGRAPH.LEFT)
+                        p.paragraph_format.first_line_indent = Pt(0)
+                        p.paragraph_format.space_before = Pt(2.0)
+                        p.paragraph_format.space_after = Pt(2.0)
+                        p.paragraph_format.line_spacing = 1.15
                         c_item = cell_tracker.parse_markdown_line(c_line)
                         if c_item:
                             num_id = cell_tracker.get_num_id_for_item(c_item)
@@ -718,16 +822,20 @@ def _write_table(doc: DocumentType, table_data: dict[str, Any], anchor_para=None
                                 p,
                                 c_line,
                                 base_font_size_pt=10.0,
-                                color_rgb=RGBColor(0xFF, 0xFF, 0xFF) if (is_header_row and fill_color in ("#1F4E78", "#2C3E50", "#000080", "#333399")) else None,
-                                bold=True if (is_header_row and fill_color in ("#1F4E78", "#2C3E50", "#000080", "#333399")) else bool(cell_data.get("font_bold"))
+                                font_name=eff_font,
+                                color_rgb=RGBColor(0xFF, 0xFF, 0xFF) if (is_header_row and _is_dark_fill(fill_color)) else None,
+                                bold=True if (is_header_row and _is_dark_fill(fill_color)) else bool(cell_data.get("font_bold"))
                             )
                         else:
                             run = p.add_run(c_line)
-                            if is_header_row and fill_color in ("#1F4E78", "#2C3E50", "#000080", "#333399"):
-                                run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
-                                run.bold = True
-                            elif cell_data.get("font_bold"):
-                                run.bold = True
+                            hdr_rgb = RGBColor(0xFF, 0xFF, 0xFF) if (is_header_row and _is_dark_fill(fill_color)) else None
+                            apply_run_font(
+                                run,
+                                eff_font,
+                                10.0,
+                                bold=((is_header_row and _is_dark_fill(fill_color)) or bool(cell_data.get("font_bold"))),
+                                color_rgb=hdr_rgb,
+                            )
 
             # Ensure ERR_DOCX_001
             _ensure_cell_has_paragraph(tc)
@@ -751,12 +859,12 @@ def _write_table(doc: DocumentType, table_data: dict[str, Any], anchor_para=None
 
         try:
             sec = doc.sections[-1]
-            pw = sec.page_width or Inches(8.5)
-            lm = sec.left_margin or Inches(1.0)
-            rm = sec.right_margin or Inches(1.0)
+            pw = sec.page_width or Mm(210)
+            lm = sec.left_margin or Cm(2.5)
+            rm = sec.right_margin or Cm(2.0)
             avail_w = int((int(pw) - int(lm) - int(rm)) / 635)
         except Exception:
-            avail_w = 9360
+            avail_w = 9355
 
         col_widths_twips = calculate_heuristic_column_widths(text_matrix, total_width_twips=avail_w)
 
@@ -784,16 +892,20 @@ def _write_table(doc: DocumentType, table_data: dict[str, Any], anchor_para=None
     return table
 
 
-def _apply_section_break(doc: DocumentType, sec_data: dict[str, Any]) -> Any:
+def _apply_section_break(
+    doc: DocumentType,
+    sec_data: dict[str, Any],
+    base_font: Optional[str] = None,
+) -> Any:
     """
     Inserts a new section break and configures orientation, margins, and header/footer.
     """
+    eff_font = sec_data.get("font_name") or base_font or resolve_document_font(doc, fallback="Calibri")
     new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
     orient_str = str(sec_data.get("orientation", "portrait")).strip().lower()
 
     if orient_str == "landscape":
         new_sec.orientation = WD_ORIENT.LANDSCAPE
-        # In python-docx, orientation switch requires explicitly swapping width and height
         w, h = new_sec.page_width, new_sec.page_height
         if w < h:
             new_sec.page_width = h
@@ -821,10 +933,9 @@ def _apply_section_break(doc: DocumentType, sec_data: dict[str, Any]) -> Any:
         header_p = new_sec.header.paragraphs[0] if new_sec.header.paragraphs else new_sec.header.add_paragraph()
         header_p.text = str(header_text)
         header_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        header_p.paragraph_format.first_line_indent = Pt(0)
         if header_p.runs:
-            header_p.runs[0].font.name = "Segoe UI"
-            header_p.runs[0].font.size = Pt(8.5)
-            header_p.runs[0].font.color.rgb = RGBColor(0x94, 0xA3, 0xB8)
+            apply_run_font(header_p.runs[0], eff_font, 8.5, color_rgb=RGBColor(0x94, 0xA3, 0xB8))
 
     # Dynamic page number in footer
     if sec_data.get("footer_page_number", False):
@@ -832,18 +943,17 @@ def _apply_section_break(doc: DocumentType, sec_data: dict[str, Any]) -> Any:
         footer_p = footer.paragraphs[0] if footer.paragraphs else footer.add_paragraph()
         footer_p.text = ""
         footer_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        footer_p.paragraph_format.first_line_indent = Pt(0)
 
         fldSimple = OxmlElement("w:fldSimple")
         fldSimple.set(qn("w:instr"), "PAGE")
         r = OxmlElement("w:r")
         rPr = OxmlElement("w:rPr")
-        rFonts = OxmlElement("w:rFonts")
-        rFonts.set(qn("w:ascii"), "Times New Roman")
-        rFonts.set(qn("w:hAnsi"), "Times New Roman")
-        rPr.append(rFonts)
-        sz = OxmlElement("w:sz")
-        sz.set(qn("w:val"), "20")  # 10pt
-        rPr.append(sz)
+        set_element_rfonts(rPr, eff_font)
+        for sz_tag in ("w:sz", "w:szCs"):
+            sz = OxmlElement(sz_tag)
+            sz.set(qn("w:val"), "20")  # 10pt
+            rPr.append(sz)
         t = OxmlElement("w:t")
         t.text = "1"
         r.append(rPr)
@@ -858,17 +968,88 @@ def _apply_section_break(doc: DocumentType, sec_data: dict[str, Any]) -> Any:
 # In-Place Template Patching Engine (Run-Merging Token Replacement)
 # ---------------------------------------------------------------------------
 
+def _set_run_text_with_breaks(run, text: str) -> None:
+    """Sets text on a run, replacing '\n' with proper OpenXML <w:br/> line breaks."""
+    if "\n" not in text:
+        run.text = text
+        return
+    parts = text.split("\n")
+    run.text = parts[0]
+    for p in parts[1:]:
+        run.add_break()
+        if p:
+            run.add_text(p)
+
+
+def _replace_image_in_paragraph(paragraph, img_key: str, img_spec: Union[str, Dict[str, Any]]) -> bool:
+    """
+    Replaces an image placeholder {{IMAGE:key}} or {{key}} inside paragraph with an inline picture.
+    Preserves paragraph alignment and formatting.
+    """
+    if img_key not in paragraph.text:
+        return False
+
+    img_path = ""
+    width_in = None
+    if isinstance(img_spec, str):
+        img_path = img_spec
+    elif isinstance(img_spec, dict):
+        img_path = img_spec.get("path", "")
+        width_in = img_spec.get("width_in") or img_spec.get("width")
+
+    if not img_path or not os.path.isfile(img_path):
+        return False
+
+    # Remove the placeholder text from runs
+    for r in paragraph.runs:
+        if img_key in r.text:
+            r.text = r.text.replace(img_key, "")
+
+    if img_key in paragraph.text:
+        paragraph.text = paragraph.text.replace(img_key, "")
+
+    # Add picture run
+    run = paragraph.add_run()
+    if width_in and isinstance(width_in, (int, float)):
+        run.add_picture(img_path, width=Inches(float(width_in)))
+    else:
+        run.add_picture(img_path, width=Inches(3.5))
+    return True
+
+
 def _replace_text_in_paragraph(paragraph, replacements: dict[str, str]) -> int:
     """
     Replaces {{KEY}} placeholders in a paragraph.
     Handles split runs by merging text into the first run of the match to preserve formatting.
+    Also supports dynamic token formatters: {{KEY:DATE}}, {{KEY:VND}}, {{KEY:NUM}}.
     """
     total_replaced = 0
     full_text = paragraph.text
     if not full_text:
         return 0
 
-    for key, val in replacements.items():
+    # Expand formatted tokens: e.g. {{SALARY:VND}} or {{START_DATE:DATE}}
+    active_rep = {}
+    fmt_matches = re.findall(r"\{\{([A-Za-z0-9_]+):([A-Za-z0-9_#.,/]+)\}\}", full_text)
+    for base_key, fmt_spec in fmt_matches:
+        full_tok = f"{{{{{base_key}:{fmt_spec}}}}}"
+        raw_val = None
+        if base_key in replacements:
+            raw_val = replacements[base_key]
+        elif f"{{{{{base_key}}}}}" in replacements:
+            raw_val = replacements[f"{{{{{base_key}}}}}"]
+        if raw_val is not None:
+            active_rep[full_tok] = format_token_value(raw_val, fmt_spec)
+
+    for k, v in replacements.items():
+        if k not in active_rep:
+            active_rep[k] = v
+
+    # Sort keys by descending length so formatted and longer tokens are prioritized
+    sorted_keys = sorted(active_rep.keys(), key=len, reverse=True)
+
+    for key in sorted_keys:
+        val = active_rep[key]
         if key not in full_text:
             continue
 
@@ -880,7 +1061,8 @@ def _replace_text_in_paragraph(paragraph, replacements: dict[str, str]) -> int:
         replaced_in_single_run = False
         for r in runs:
             if key in r.text:
-                r.text = r.text.replace(key, val)
+                new_text = r.text.replace(key, val)
+                _set_run_text_with_breaks(r, new_text)
                 replaced_in_single_run = True
                 total_replaced += 1
 
@@ -912,7 +1094,7 @@ def _replace_text_in_paragraph(paragraph, replacements: dict[str, str]) -> int:
                 # First run gets the replacement text
                 first_start, first_end, first_run = matching_runs[0]
                 prefix = first_run.text[:max(0, k_idx - first_start)]
-                first_run.text = prefix + val
+                _set_run_text_with_breaks(first_run, prefix + val)
 
                 # Subsequent overlapping runs have the matched slice stripped
                 for other_start, other_end, other_run in matching_runs[1:]:
@@ -962,8 +1144,34 @@ def patch_docx_template(
     doc = Document(template_path)
     text_rep = dict(text_replacements or {})
     block_rep = dict(block_replacements or {})
+    image_rep: Dict[str, Any] = {}
+    IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif", ".bmp"}
+
+    def _check_and_register_image(k: str, v: Any) -> bool:
+        if isinstance(v, dict) and v.get("type") == "image":
+            image_rep[k] = v
+            return True
+        if isinstance(v, str):
+            clean_v = v.strip()
+            _, ext = os.path.splitext(clean_v.lower())
+            if ext in IMAGE_EXTS and os.path.isfile(clean_v):
+                image_rep[k] = {"type": "image", "path": clean_v}
+                return True
+        k_upper = k.upper()
+        if ("IMAGE:" in k_upper or "IMG:" in k_upper) and isinstance(v, str) and os.path.isfile(v.strip()):
+            image_rep[k] = {"type": "image", "path": v.strip()}
+            return True
+        return False
+
+    # Filter incoming replacements
+    for k, v in list(text_rep.items()):
+        if _check_and_register_image(k, v):
+            del text_rep[k]
+
     if replacements:
         for k, v in replacements.items():
+            if _check_and_register_image(k, v):
+                continue
             if isinstance(v, (dict, list)):
                 block_rep[k] = v
             else:
@@ -998,6 +1206,37 @@ def patch_docx_template(
                     for cell in row.cells:
                         for p in cell.paragraphs:
                             _replace_text_in_paragraph(p, text_rep)
+
+    # 1.5. Rich-Media Image Replacements
+    if image_rep:
+        for p in doc.paragraphs:
+            for ik, iv in image_rep.items():
+                _replace_image_in_paragraph(p, ik, iv)
+        for table in doc.tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    for p in cell.paragraphs:
+                        for ik, iv in image_rep.items():
+                            _replace_image_in_paragraph(p, ik, iv)
+        for sec in doc.sections:
+            for p in sec.header.paragraphs:
+                for ik, iv in image_rep.items():
+                    _replace_image_in_paragraph(p, ik, iv)
+            for table in sec.header.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        for p in cell.paragraphs:
+                            for ik, iv in image_rep.items():
+                                _replace_image_in_paragraph(p, ik, iv)
+            for p in sec.footer.paragraphs:
+                for ik, iv in image_rep.items():
+                    _replace_image_in_paragraph(p, ik, iv)
+            for table in sec.footer.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        for p in cell.paragraphs:
+                            for ik, iv in image_rep.items():
+                                _replace_image_in_paragraph(p, ik, iv)
 
     # 2. Block Replacements (Anchors in Document Body)
     if block_rep:
@@ -1038,8 +1277,8 @@ def patch_docx_template(
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
-    doc.save(output_path)
-    return os.path.abspath(output_path)
+    saved_path = safe_save_docx(doc, output_path)
+    return os.path.abspath(saved_path)
 
 
 # ---------------------------------------------------------------------------
@@ -1050,6 +1289,8 @@ def write_docx(
     snapshot: dict[str, Any],
     output_path: str,
     template_path: str | None = None,
+    theme: str | None = None,
+    cover_page: bool = False,
 ) -> str:
     """
     Write a DOCX file from a JSON snapshot.
@@ -1058,20 +1299,39 @@ def write_docx(
         snapshot:      Dict produced by docx_reader.read_docx() or declarative generator.
         output_path:   Destination .docx path.
         template_path: Optional path to original DOCX used as style anchor.
+        theme:         Optional theme name ('modern_tech', 'executive_classic', 'nghidinh30').
+        cover_page:    Whether to inject an executive cover page.
 
     Returns:
         Absolute path of the written file.
     """
-    if template_path and os.path.isfile(template_path):
+    th = get_theme(theme)
+    has_template = bool(template_path and os.path.isfile(template_path))
+    if has_template:
         doc = Document(template_path)
-        # Clear body elements to prepare for generative reconstruction, keep styles & sections
         body = doc.element.body
         for child in list(body):
             tag = child.tag
             if tag not in (qn("w:sectPr"),):
                 body.remove(child)
+        active_font = resolve_document_font(doc, fallback=th.font_primary)
     else:
         doc = Document()
+        apply_document_typography(doc, theme=th, configure_page=True, page_size="A4")
+        active_font = th.font_primary
+
+    ensure_numbering_definitions(doc, font_name=active_font)
+
+    if cover_page:
+        try:
+            from .design_system import build_cover_page
+            meta = snapshot.get("metadata", {})
+            title_meta = meta.get("title") or "TÀI LIỆU KỸ THUẬT"
+            sub_meta = meta.get("subtitle", "")
+            auth_meta = meta.get("author", "Lead Solution Architect")
+            build_cover_page(doc, title=title_meta, subtitle=sub_meta, author=auth_meta, theme=th)
+        except Exception:
+            pass
 
     # Initial section layout
     sections_data = snapshot.get("sections", [])
@@ -1080,8 +1340,8 @@ def write_docx(
         sd = sections_data[0]
         if sd.get("orientation", "").lower() == "landscape":
             sec.orientation = WD_ORIENT.LANDSCAPE
-            w = sec.page_width or Inches(8.5)
-            h = sec.page_height or Inches(11.0)
+            w = sec.page_width or Mm(210)
+            h = sec.page_height or Mm(297)
             if int(w) < int(h):
                 sec.page_width = h
                 sec.page_height = w
@@ -1104,10 +1364,9 @@ def write_docx(
             header_p = sec.header.paragraphs[0] if sec.header.paragraphs else sec.header.add_paragraph()
             header_p.text = str(header_text)
             header_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            header_p.paragraph_format.first_line_indent = Pt(0)
             if header_p.runs:
-                header_p.runs[0].font.name = "Segoe UI"
-                header_p.runs[0].font.size = Pt(8.5)
-                header_p.runs[0].font.color.rgb = RGBColor(0x94, 0xA3, 0xB8)
+                apply_run_font(header_p.runs[0], active_font, 8.5, color_rgb=RGBColor(0x94, 0xA3, 0xB8))
 
         # Dynamic page number in footer
         if sd.get("footer_page_number", False):
@@ -1115,17 +1374,16 @@ def write_docx(
             footer_p = footer.paragraphs[0] if footer.paragraphs else footer.add_paragraph()
             footer_p.text = ""
             footer_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            footer_p.paragraph_format.first_line_indent = Pt(0)
             fldSimple = OxmlElement("w:fldSimple")
             fldSimple.set(qn("w:instr"), "PAGE")
             r = OxmlElement("w:r")
             rPr = OxmlElement("w:rPr")
-            rFonts = OxmlElement("w:rFonts")
-            rFonts.set(qn("w:ascii"), "Times New Roman")
-            rFonts.set(qn("w:hAnsi"), "Times New Roman")
-            rPr.append(rFonts)
-            sz = OxmlElement("w:sz")
-            sz.set(qn("w:val"), "20")
-            rPr.append(sz)
+            set_element_rfonts(rPr, active_font)
+            for sz_tag in ("w:sz", "w:szCs"):
+                sz = OxmlElement(sz_tag)
+                sz.set(qn("w:val"), "20")
+                rPr.append(sz)
             t = OxmlElement("w:t")
             t.text = "1"
             r.append(rPr)
@@ -1138,29 +1396,31 @@ def write_docx(
     for element in snapshot.get("body", []):
         elem_type = element.get("type")
         if elem_type == "paragraph":
-            _write_paragraph(doc, element, list_tracker=list_tracker)
+            _write_paragraph(doc, element, list_tracker=list_tracker, base_font=active_font)
         elif elem_type == "table":
             list_tracker.reset_all_lists()
-            _write_table(doc, element)
+            _write_table(doc, element, base_font=active_font)
         elif elem_type == "image":
             list_tracker.reset_all_lists()
-            _embed_image_element(doc, element)
+            _embed_image_element(doc, element, font_name=active_font)
         elif elem_type == "section_break":
             list_tracker.reset_all_lists()
-            _apply_section_break(doc, element)
+            _apply_section_break(doc, element, base_font=active_font)
 
     out_dir = os.path.dirname(os.path.abspath(output_path))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
-    doc.save(output_path)
-    return os.path.abspath(output_path)
+    saved_path = safe_save_docx(doc, output_path)
+    return os.path.abspath(saved_path)
 
 
 def write_docx_from_json_file(
     json_path: str,
     output_path: str,
     template_path: str | None = None,
+    theme: str | None = None,
+    cover_page: bool = False,
 ) -> str:
     """Load a JSON snapshot from file and write it to a DOCX."""
     if not os.path.isfile(json_path):
@@ -1169,7 +1429,7 @@ def write_docx_from_json_file(
     with open(json_path, "r", encoding="utf-8") as f:
         snapshot = json.load(f)
 
-    return write_docx(snapshot, output_path, template_path)
+    return write_docx(snapshot, output_path, template_path, theme=theme, cover_page=cover_page)
 
 
 # ---------------------------------------------------------------------------
@@ -1282,8 +1542,175 @@ def inject_content_into_docx(
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
-    doc.save(dest)
-    return dest
+    saved_dest = safe_save_docx(doc, dest)
+    return saved_dest
+
+
+def insert_paragraph_at_anchor(
+    doc_path: str,
+    text: str,
+    *,
+    after_heading: Optional[str] = None,
+    style: str = "Normal",
+    bold: bool = False,
+    italic: bool = False,
+    font_size: Optional[float] = None,
+    color: Optional[str] = None,
+    font_name: Optional[str] = None,
+    output_path: Optional[str] = None,
+) -> str:
+    """
+    Insert a paragraph cleanly after a matched heading (or at document end) while
+    inheriting the document's active 4-channel OpenXML font binding.
+    """
+    if not os.path.isfile(doc_path):
+        raise FileNotFoundError(f"Word document not found: {doc_path}")
+
+    doc = Document(doc_path)
+    eff_font = font_name or resolve_document_font(doc, fallback="Calibri")
+
+    target_idx: Optional[int] = None
+    if after_heading:
+        h_clean = after_heading.strip().lower()
+        for idx, p in enumerate(doc.paragraphs):
+            if p.text and h_clean in p.text.strip().lower():
+                target_idx = idx
+                break
+
+    resolved_style = _resolve_style(doc, style)
+    if target_idx is not None and target_idx < len(doc.paragraphs) - 1:
+        anchor_para = doc.paragraphs[target_idx + 1]
+        new_p = anchor_para.insert_paragraph_before(style=resolved_style)
+    else:
+        new_p = doc.add_paragraph(style=resolved_style)
+
+    run = new_p.add_run(str(text))
+    apply_run_font(
+        run,
+        eff_font,
+        size_pt=float(font_size) if font_size else None,
+        bold=bold if bold else None,
+        italic=italic if italic else None,
+        color_rgb=_hex_to_rgb(color),
+    )
+
+    dest = os.path.abspath(output_path or doc_path)
+    out_dir = os.path.dirname(dest)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    saved_path = safe_save_docx(doc, dest)
+    return os.path.abspath(saved_path)
+
+
+def insert_table_at_anchor(
+    doc_path: str,
+    headers: List[str],
+    rows: List[List[Any]],
+    *,
+    after_heading: Optional[str] = None,
+    theme: Optional[str] = None,
+    output_path: Optional[str] = None,
+) -> str:
+    """
+    Insert a clean, styled OpenXML table (with cantSplit, tblHeader, borders, padding,
+    heuristic widths, and inherited document typography) after a matched heading.
+    """
+    if not os.path.isfile(doc_path):
+        raise FileNotFoundError(f"Word document not found: {doc_path}")
+    if not isinstance(headers, list) or not isinstance(rows, list):
+        raise ValueError("'headers' and 'rows' must be lists")
+
+    doc = Document(doc_path)
+    doc_font = resolve_document_font(doc, fallback="Calibri")
+    if theme:
+        th = get_theme(theme)
+    else:
+        base_th = THEME_NGHIDINH30 if "times" in doc_font.lower() else THEME_MODERN_TECH
+        th = DocxTheme(
+            name=base_th.name,
+            font_primary=doc_font,
+            font_heading=doc_font,
+            font_code=base_th.font_code,
+            body_size_pt=base_th.body_size_pt,
+            color_primary=base_th.color_primary,
+            color_accent=base_th.color_accent,
+            color_body=base_th.color_body,
+            color_muted=base_th.color_muted,
+            table_header_fill=base_th.table_header_fill,
+            table_header_text=base_th.table_header_text,
+            table_zebra_fill=base_th.table_zebra_fill,
+            table_border_color=base_th.table_border_color,
+        )
+
+    num_cols = max(1, len(headers), max((len(r) for r in rows), default=1))
+    table = doc.add_table(rows=len(rows) + 1, cols=num_cols)
+    table.autofit = False
+
+    matrix_for_widths: List[List[str]] = [[str(h) for h in headers]]
+    for c_idx, h in enumerate(headers):
+        cell = table.rows[0].cells[c_idx]
+        p = cell.paragraphs[0]
+        for old_r in list(p.runs):
+            p._p.remove(old_r._r)
+        p.add_run(str(h))
+
+    for r_idx, data_row in enumerate(rows, start=1):
+        row_strs: List[str] = []
+        for c_idx in range(num_cols):
+            val = data_row[c_idx] if c_idx < len(data_row) else ""
+            s_val = str(val)
+            row_strs.append(s_val)
+            cell = table.rows[r_idx].cells[c_idx]
+            p = cell.paragraphs[0]
+            for old_r in list(p.runs):
+                p._p.remove(old_r._r)
+            render_inline_markdown_runs(
+                p,
+                s_val,
+                font_name=th.font_primary,
+                font_size_pt=9.0,
+                color_rgb=th.hex_to_rgb(th.color_body),
+                font_code=th.font_code,
+            )
+        matrix_for_widths.append(row_strs)
+
+    format_table_modern_clean(table, theme=th)
+
+    try:
+        sec = doc.sections[-1]
+        pw = sec.page_width or Mm(210)
+        lm = sec.left_margin or Cm(2.5)
+        rm = sec.right_margin or Cm(2.0)
+        avail_w = max(4000, int((int(pw) - int(lm) - int(rm)) / 635))
+    except Exception:
+        avail_w = 9355
+
+    col_widths_twips = calculate_heuristic_column_widths(matrix_for_widths, total_width_twips=avail_w)
+    if col_widths_twips:
+        tblGrid = table._tbl.tblGrid
+        if tblGrid is not None:
+            for cg in list(tblGrid):
+                tblGrid.remove(cg)
+            for w_tw in col_widths_twips:
+                tblGrid.append(parse_xml(f'<w:gridCol {NS_W} w:w="{w_tw}"/>'))
+        for row in table.rows:
+            for c_idx, cell in enumerate(row.cells):
+                if c_idx < len(col_widths_twips):
+                    cell.width = Inches(col_widths_twips[c_idx] / 1440.0)
+
+    if after_heading:
+        h_clean = after_heading.strip().lower()
+        for p in doc.paragraphs:
+            if p.text and h_clean in p.text.strip().lower():
+                p._p.addnext(table._tbl)
+                break
+
+    dest = os.path.abspath(output_path or doc_path)
+    out_dir = os.path.dirname(dest)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    saved_path = safe_save_docx(doc, dest)
+    return os.path.abspath(saved_path)
 
 
 def inject_diagram_into_docx(
@@ -1306,6 +1733,11 @@ def inject_diagram_into_docx(
     doc_target = source_docx_path or docx_path
     if not doc_target:
         raise ValueError("Missing required DOCX path (source_docx_path or docx_path)")
+
+    try:
+        doc_font = resolve_document_font(Document(doc_target), fallback="Calibri")
+    except Exception:
+        doc_font = "Calibri"
 
     if diagram_spec is None:
         diagram_spec = {}
@@ -1364,6 +1796,7 @@ def inject_diagram_into_docx(
             "path": image_path,
             "width_cm": width_cm_val,
             "height_cm": height_cm_val,
+            "keep_next": has_caption or has_description,
         }],
     })
 
@@ -1379,7 +1812,7 @@ def inject_diagram_into_docx(
                 "text": caption_text,
                 "bold": cap_style.get("caption_bold", False),
                 "italic": cap_style.get("caption_italic", True),
-                "font_name": cap_style.get("font_name", "Calibri"),
+                "font_name": cap_style.get("font_name", doc_font),
                 "font_size": cap_style.get("caption_font_size", 10.0),
                 "font_color": cap_style.get("caption_color", "#595959"),
             }],
@@ -1401,7 +1834,7 @@ def inject_diagram_into_docx(
                     "text": d_text,
                     "bold": False,
                     "italic": False,
-                    "font_name": desc_style.get("font_name", "Calibri"),
+                    "font_name": desc_style.get("font_name", doc_font),
                     "font_size": desc_style.get("font_size", 10.5),
                     "font_color": desc_style.get("font_color", "#262626"),
                 }],

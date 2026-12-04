@@ -86,16 +86,52 @@ class TestMCPServer(unittest.TestCase):
             "docx_insert_paragraph",
             "docx_insert_table",
             "xlsx_formula_helper",
-            "yearbook_auto_layout",
-            "yearbook_export",
             "doc_security_audit",
             "pdf_crypto_sign_and_pdfa",
             "xlsx_to_brief_report",
             "xlsx_consolidate_workbooks",
             "doc_run_pipeline",
             "diagram_from_code",
+            "doc_list_printers",
+            "doc_print_job",
+            "doc_printer_status",
+            "xlsx_evaluate_formulas",
+            "universal_rag_search",
+            "copilot_assist",
+            "system_maintenance",
+            "xlsx_power_clean",
+            "xlsx_transform_columns",
+            "xlsx_pivot_chart",
+            "xlsx_xlookup_join",
+            "xlsx_split_by_column",
+            "xlsx_diff_visual",
+            "docx_polish",
+            "docx_merge",
+            "docx_split",
+            "docx_watermark_hf",
+            "doc_writing_style",
+            "xlsx_unmerge_and_fill",
+            "xlsx_unpivot",
+            "xlsx_reconcile_key",
+            "xlsx_vn_enrich_and_sheets",
+            "xlsx_finalize_cleanup",
+            "xlsx_tracker_manage",
+            "docx_clean_revisions",
+            "pdf_verify_signature",
+            "pdf_advanced_split_stamp",
+            "pptx_template_patch",
+            "pptx_toolkit",
+            "doc_clean_before_send",
+            "doc_image_enhance",
+            "email_process",
+            "xlsx_security_lock",
+            "pdf_list_win_certs",
         ]
-        self.assertEqual(len(tools), 28)
+        self.assertEqual(len(tools), len(expected_tools))
+        for forbidden_prefix in ("ba_", "law_", "regulatory_"):
+            self.assertFalse(any(t.startswith(forbidden_prefix) for t in tool_names))
+        self.assertNotIn("hr_governance_blueprint", tool_names)
+
         for expected in expected_tools:
             self.assertIn(expected, tool_names)
 
@@ -238,6 +274,65 @@ class TestMCPServer(unittest.TestCase):
         finally:
             if os.path.exists(csv_path):
                 os.remove(csv_path)
+
+    def test_11_tools_call_system_maintenance(self):
+        req = {
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "system_maintenance",
+                "arguments": {
+                    "dry_run": True,
+                    "clean_locks": True,
+                    "reap_processes": False,
+                    "vacuum_db": True,
+                    "clear_cache": False,
+                }
+            }
+        }
+        res = handle_rpc_request(req)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["id"], 104)
+        self.assertIn("result", res)
+        self.assertFalse(res["result"]["isError"])
+        data = json.loads(res["result"]["content"][0]["text"])
+        self.assertTrue(data.get("dry_run"))
+        self.assertIn("vitals", data)
+        self.assertIn("databases_vacuumed", data)
+
+    def test_12_tools_call_doc_writing_style(self):
+        req_list = {
+            "jsonrpc": "2.0",
+            "id": 105,
+            "method": "tools/call",
+            "params": {"name": "doc_writing_style", "arguments": {"action": "list"}},
+        }
+        res_list = handle_rpc_request(req_list)
+        self.assertIsNotNone(res_list)
+        self.assertFalse(res_list["result"]["isError"])
+        data_list = json.loads(res_list["result"]["content"][0]["text"])
+        self.assertEqual(len(data_list["styles"]), 5)
+
+        req_refine = {
+            "jsonrpc": "2.0",
+            "id": 106,
+            "method": "tools/call",
+            "params": {
+                "name": "doc_writing_style",
+                "arguments": {
+                    "action": "refine",
+                    "style_id": "hanh_chinh",
+                    "text": "Tài liệu cái này ko đc thiếu nhé.",
+                },
+            },
+        }
+        res_refine = handle_rpc_request(req_refine)
+        self.assertIsNotNone(res_refine)
+        self.assertFalse(res_refine["result"]["isError"])
+        data_refine = json.loads(res_refine["result"]["content"][0]["text"])
+        self.assertTrue(data_refine["success"])
+        self.assertIn("không được", data_refine["refined_text"])
 
 
 if __name__ == "__main__":

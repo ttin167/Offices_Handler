@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -170,9 +171,25 @@ def render_plantuml_to_png(
 
     os.makedirs(os.path.dirname(output_png), exist_ok=True)
 
+    # Auto-enable pure-Java Smetana layout when Graphviz 'dot' is absent
+    effective_puml = plantuml_code.strip()
+    has_dot = bool(shutil.which("dot") or shutil.which("dot.exe"))
+    if (
+        not has_dot
+        and "@startuml" in effective_puml.lower()
+        and "!pragma layout" not in effective_puml.lower()
+    ):
+        effective_puml = re.sub(
+            r"(^@startuml[^\n]*\n)",
+            r"\1!pragma layout smetana\n",
+            effective_puml,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+
     # Windows Trap 2 & Trap 4: Create temp .puml, write with UTF-8, and close handle before subprocess
     tmp_puml = tempfile.NamedTemporaryFile(suffix=".puml", mode="w", encoding="utf-8", delete=False)
-    tmp_puml.write(plantuml_code.strip() + "\n")
+    tmp_puml.write(effective_puml + "\n")
     tmp_puml.close()
 
     temp_out_dir = tempfile.mkdtemp(prefix="plantuml_out_")
