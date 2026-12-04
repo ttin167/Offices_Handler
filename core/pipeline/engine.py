@@ -115,25 +115,43 @@ class WorkflowPipeline:
             return {"output_file": out_p, "elapsed": elapsed}
 
         if act == "docx_sanitize_vietnamese":
-            from core.docx.vietnamese_sanitizer import sanitize_docx_vietnamese
+            from docx import Document
+            from core.docx.advanced_engine import safe_save_docx, sanitize_vietnamese_typography
 
-            shutil.copy2(input_file, output_file)
-            res = sanitize_docx_vietnamese(output_file, output_path=output_file)
-            return {"output_file": output_file, "details": res}
+            doc = Document(input_file)
+            modified_runs = sanitize_vietnamese_typography(doc)
+            saved = safe_save_docx(doc, output_file)
+            return {"output_file": saved, "details": {"modified_runs": modified_runs}}
 
         if act == "docx_apply_preset":
-            from core.docx.nd30_preset import apply_nd30_preset
+            from docx import Document
+            from core.docx.advanced_engine import safe_save_docx
+            from core.docx.presets import apply_preset_to_document, build_administrative_header
 
-            shutil.copy2(input_file, output_file)
-            res = apply_nd30_preset(
-                output_file,
-                output_path=output_file,
-                org_name=params.get("org_name", "CƠ QUAN CHỦ QUẢN"),
-                dept_name=params.get("dept_name", "ĐƠN VỊ BAN HÀNH"),
-                doc_number=params.get("doc_number", "01/BC-ĐV"),
-                location_date=params.get("location_date"),
+            doc = Document(input_file)
+            preset_name = str(params.get("preset", "nd30")).strip() or "nd30"
+            res = apply_preset_to_document(
+                doc,
+                preset=preset_name,
+                normalize_existing_runs=bool(params.get("normalize_existing_runs", True)),
             )
-            return {"output_file": output_file, "details": res}
+            add_hdr_raw = params.get("add_header")
+            should_add_hdr = (
+                bool(add_hdr_raw)
+                if add_hdr_raw is not None
+                else any(k in params for k in ("org_name", "dept_name", "doc_number"))
+            )
+            if should_add_hdr:
+                build_administrative_header(
+                    doc,
+                    agency_parent=str(params.get("org_name", "CƠ QUAN CHỦ QUẢN")),
+                    agency_name=str(params.get("dept_name", "ĐƠN VỊ BAN HÀNH")),
+                    document_no=str(params.get("doc_number", "01/BC-ĐV")),
+                    location_date=params.get("location_date") or "Hà Nội, ngày 18 tháng 10 năm 2026",
+                    insert_at_top=True,
+                )
+            saved = safe_save_docx(doc, output_file)
+            return {"output_file": saved, "details": res}
 
         if act == "docx_replace":
             from core.docx.writer import patch_docx_template

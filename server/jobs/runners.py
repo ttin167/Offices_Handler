@@ -239,7 +239,7 @@ def execute_job_action(
         return res
 
     if act in ("pipeline-run", "pipeline_run"):
-        from core.pipeline import run_pipeline
+        from core.pipeline.engine import WorkflowPipeline
 
         input_param = (
             payload.get("input_path")
@@ -255,14 +255,20 @@ def execute_job_action(
             raise ValueError("pipeline_spec is required")
 
         _guarded_cb(25.0, "Đang thực thi chuỗi tác vụ Workflow Pipeline...")
-        res = run_pipeline(src, spec)
-        out_file = res.get("output_file", "")
+        pipe = WorkflowPipeline(spec)
+        final_ext = os.path.splitext(src)[1].lower()
+        for st in pipe.steps:
+            final_ext = pipe._determine_step_ext(final_ext, st.get("action", ""), st.get("params", {}))
+        stem = os.path.splitext(os.path.basename(src))[0]
+        target_out = os.path.join(output_dir, f"{stem}_pipeline_out{final_ext}")
+
+        res = pipe.run(src, output_path=target_out, work_dir=output_dir)
+        out_file = res.get("output_file", target_out)
         out_name = os.path.basename(out_file)
         if out_file and os.path.isfile(out_file):
-            dest_in_out = os.path.join(output_dir, out_name)
-            if os.path.abspath(out_file) != os.path.abspath(dest_in_out):
-                shutil.copy2(out_file, dest_in_out)
-            record_history("pipeline_run", os.path.basename(src), out_name, dest_in_out)
+            file_sz = os.path.getsize(out_file)
+            record_history("pipeline_run", os.path.basename(src), out_name, out_file, file_sz)
+        res["output_path"] = out_file
         res["filename"] = out_name
         res["download_url"] = f"/api/download/{urllib.parse.quote(out_name)}"
         return res

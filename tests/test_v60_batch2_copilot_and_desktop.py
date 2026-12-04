@@ -167,6 +167,7 @@ class TestBatch2CopilotAndRag(unittest.TestCase):
 
         import server.app as server_app
 
+        prev_tok = server_app.EPHEMERAL_SESSION_TOKEN
         token = server_app.init_ephemeral_session_token()
         server = ThreadingHTTPServer(("127.0.0.1", 0), server_app.OfficeApiHandler)
         port = server.server_address[1]
@@ -187,6 +188,7 @@ class TestBatch2CopilotAndRag(unittest.TestCase):
             self.assertIn('"type": "meta"', raw)
             self.assertIn('"type": "done"', raw)
         finally:
+            server_app.EPHEMERAL_SESSION_TOKEN = prev_tok
             server.shutdown()
             server.server_close()
 
@@ -249,6 +251,204 @@ class TestBatch2CopilotAndRag(unittest.TestCase):
             bdir = Path(res["bundle_dir"])
             self.assertTrue((bdir / "Launch_Antigravity_Studio.bat").is_file())
             self.assertTrue((bdir / "main.py").is_file())
+
+    def test_upload_post_drain_and_dev_token(self) -> None:
+        import http.client
+        import os
+        import threading
+        from http.server import ThreadingHTTPServer
+        import server.app as server_app
+
+        prev_env = os.environ.get("ANTIGRAVITY_DEV_TOKEN")
+        prev_tok = server_app.EPHEMERAL_SESSION_TOKEN
+        try:
+            os.environ["ANTIGRAVITY_DEV_TOKEN"] = "dev_test_token_123456"
+            tok = server_app.init_ephemeral_session_token(force_new=False)
+            self.assertEqual(tok, "dev_test_token_123456")
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), server_app.OfficeApiHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                # 1. Unauthorized multipart upload must return clean 401 JSON without TCP ECONNRESET
+                boundary = "----AgBoundary123"
+                mp_body = (
+                    f"--{boundary}\r\n"
+                    'Content-Disposition: form-data; name="file"; filename="hello.txt"\r\n'
+                    "Content-Type: text/plain\r\n\r\n"
+                    + ("A" * 8192)
+                    + f"\r\n--{boundary}--\r\n"
+                ).encode("utf-8")
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/upload",
+                    body=mp_body,
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                )
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 401)
+                self.assertIn("Unauthorized", raw)
+                conn.close()
+
+                # 2. Authorized upload with dev token succeeds with HTTP 200
+                conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn2.request(
+                    "POST",
+                    "/api/upload",
+                    body=mp_body,
+                    headers={
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                        "X-Session-Token": "dev_test_token_123456",
+                    },
+                )
+                resp2 = conn2.getresponse()
+                data2 = json.loads(resp2.read().decode("utf-8"))
+                self.assertEqual(resp2.status, 200)
+                self.assertTrue(data2["success"])
+                conn2.close()
+                uploaded_p = data2.get("file_path")
+                if uploaded_p and os.path.isfile(uploaded_p):
+                    os.remove(uploaded_p)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            if prev_env is None:
+                os.environ.pop("ANTIGRAVITY_DEV_TOKEN", None)
+            else:
+                os.environ["ANTIGRAVITY_DEV_TOKEN"] = prev_env
+            server_app.EPHEMERAL_SESSION_TOKEN = prev_tok
+
+    def test_pipeline_docx_sanitize_and_preset_steps(self) -> None:
+        import tempfile
+        from docx import Document
+        from core.pipeline.engine import run_pipeline
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "raw.docx"
+            out = Path(tmpdir) / "polished.docx"
+            doc = Document()
+            doc.add_paragraph("Kính gửi : Ông Nguyễn Văn A , từ 2020-2026 .")
+            doc.save(str(src))
+
+            res = run_pipeline(
+                str(src),
+                {
+                    "name": "DOCX NĐ30 Pipeline",
+                    "steps": [
+                        {"action": "docx_sanitize_vietnamese", "params": {}},
+                        {"action": "docx_apply_preset", "params": {"preset": "nd30", "add_header": True}},
+                    ],
+                },
+                output_path=str(out),
+                work_dir=tmpdir,
+            )
+            self.assertTrue(res["success"])
+            self.assertTrue(out.is_file())
+            self.assertEqual(res["steps_executed"], 2)
+
+    def test_all_remaining_pipeline_actions_and_render_route(self) -> None:
+        import tempfile
+        import fitz
+        import openpyxl
+        from pptx import Presentation
+        from docx import Document
+        from core.pipeline.engine import run_pipeline
+        from server.routes.visual_routes import _render_diagram_to_file
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tp = Path(tmpdir)
+            # 1. Word clean_revisions, qa_audit, doc_security_sanitize, doc_redact_pii, clean_before_send
+            d_path = tp / "sample.docx"
+            doc = Document()
+            doc.add_paragraph("Email: admin@example.com - SĐT: 0912345678")
+            doc.save(str(d_path))
+            res_doc = run_pipeline(
+                str(d_path),
+                {
+                    "steps": [
+                        {"action": "docx_clean_revisions"},
+                        {"action": "doc_redact_pii"},
+                        {"action": "doc_security_sanitize"},
+                        {"action": "qa_audit"},
+                        {"action": "clean_before_send"},
+                    ]
+                },
+                output_path=str(tp / "doc_out.docx"),
+                work_dir=tmpdir,
+            )
+            self.assertTrue(res_doc["success"])
+            self.assertTrue((tp / "doc_out.docx").is_file())
+
+            # 2. PDF watermark, dynamic_stamp, crypto_sign, flatten, pdfa
+            p_path = tp / "sample.pdf"
+            pdf = fitz.open()
+            pg = pdf.new_page()
+            pg.insert_text((72, 72), "Antigravity PDF Pipeline Test")
+            pdf.save(str(p_path))
+            pdf.close()
+            res_pdf = run_pipeline(
+                str(p_path),
+                {
+                    "steps": [
+                        {"action": "pdf_watermark", "params": {"text": "TEST"}},
+                        {"action": "pdf_dynamic_stamp", "params": {"preset": "DA_THANH_TOAN"}},
+                        {"action": "pdf_flatten"},
+                        {"action": "pdf_to_pdfa"},
+                        {"action": "pdf_crypto_sign", "params": {"signer_name": "Tester"}},
+                    ]
+                },
+                output_path=str(tp / "pdf_out.pdf"),
+                work_dir=tmpdir,
+            )
+            self.assertTrue(res_pdf["success"])
+            self.assertTrue((tp / "pdf_out.pdf").is_file())
+
+            # 3. Excel unmerge_fill & xlsx_to_brief + PPTX compress
+            x_path = tp / "sample.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws["A1"] = "Mục"
+            ws["B1"] = "Giá trị"
+            ws["A2"] = "Doanh thu"
+            ws["B2"] = 1000
+            wb.save(str(x_path))
+            res_xlsx = run_pipeline(
+                str(x_path),
+                {
+                    "steps": [
+                        {"action": "xlsx_unmerge_fill"},
+                        {"action": "xlsx_to_brief", "params": {"target_format": "docx"}},
+                    ]
+                },
+                output_path=str(tp / "brief.docx"),
+                work_dir=tmpdir,
+            )
+            self.assertTrue(res_xlsx["success"])
+            self.assertTrue((tp / "brief.docx").is_file())
+
+            pp_path = tp / "sample.pptx"
+            prs = Presentation()
+            prs.slides.add_slide(prs.slide_layouts[0])
+            prs.save(str(pp_path))
+            res_pp = run_pipeline(
+                str(pp_path),
+                {"steps": [{"action": "pptx_compress", "params": {"max_dimension": "1200", "jpeg_quality": "80"}}]},
+                output_path=str(tp / "pp_out.pptx"),
+                work_dir=tmpdir,
+            )
+            self.assertTrue(res_pp["success"])
+            self.assertTrue((tp / "pp_out.pptx").is_file())
+
+            # 4. _render_diagram_to_file calls render_diagram_code_to_png with valid output_png kwarg
+            fake_out = tp / "diag.png"
+            with patch("core.diagrams.bridge.render_diagram_code_to_png", return_value={"png_path": str(fake_out)}) as mock_render:
+                _render_diagram_to_file("json", {"nodes": []}, str(fake_out), scale=2)
+                mock_render.assert_called_once()
+                self.assertEqual(mock_render.call_args.kwargs.get("output_png"), str(fake_out))
 
 
 if __name__ == "__main__":

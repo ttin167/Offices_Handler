@@ -113,6 +113,7 @@ __all__ = [
     "inject_xml_values",
     "patch_workbook_xml_cached_values",
     "ASTFormulaEvaluator",
+    "populate_cached_values",
     "safe_populate_cached_values",
 ]
 
@@ -800,6 +801,8 @@ class ASTFormulaEvaluator:
                     results[sheet_name][coord] = self.get_cell_value(sheet_name, coord)
         return results
 
+    evaluate_workbook = evaluate_all
+
     @staticmethod
     def _inject_xml_values(sheet_xml: str, cell_values: Dict[str, Any]) -> str:
         """Backward-compatible static helper delegating to `formula_xml_cache.inject_xml_values`."""
@@ -822,6 +825,11 @@ class ASTFormulaEvaluator:
             wb.close()
 
         return patch_workbook_xml_cached_values(workbook_path, evaluated_results, dest_path)
+
+
+def populate_cached_values(workbook_path: str, output_path: Optional[str] = None) -> str:
+    """Module-level convenience alias for `ASTFormulaEvaluator.populate_cached_values`."""
+    return ASTFormulaEvaluator.populate_cached_values(workbook_path, output_path=output_path)
 
 
 def safe_populate_cached_values(workbook_path: str) -> str:

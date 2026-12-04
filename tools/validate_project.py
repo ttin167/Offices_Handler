@@ -323,8 +323,104 @@ def _run_optional_python_linter(workspace_root: str, timeout: int) -> Tuple[List
     return notes, failures
 
 
+_INTERNAL_PARITY_SCRIPT = r"""
+import ast, importlib, inspect, pathlib, sys
+sys.path.insert(0, ".")
+errors = []
+for root_dir in ("core", "server", "cli", "ui", "tools"):
+    rpath = pathlib.Path(root_dir)
+    if not rpath.is_dir():
+        continue
+    for p in sorted(rpath.rglob("*.py")):
+        tree = ast.parse(p.read_text(encoding="utf-8-sig", errors="ignore"))
+        def visit_imp(node, in_try=False):
+            if isinstance(node, ast.Try):
+                has_imp_h = any(
+                    h.type is None or (isinstance(h.type, ast.Name) and h.type.id in ("ImportError", "ModuleNotFoundError", "Exception"))
+                    or (isinstance(h.type, ast.Tuple) and any(isinstance(e, ast.Name) and e.id in ("ImportError", "ModuleNotFoundError", "Exception") for e in h.type.elts))
+                    for h in node.handlers
+                )
+                for b in node.body: visit_imp(b, in_try or has_imp_h)
+                for h in node.handlers: visit_imp(h, in_try)
+                for o in node.orelse: visit_imp(o, in_try)
+                for f in node.finalbody: visit_imp(f, in_try)
+                return
+            if not in_try and isinstance(node, ast.ImportFrom) and node.module:
+                tmod = node.module
+                if node.level > 0:
+                    parts = list(p.parts[:-1])
+                    up = node.level - 1
+                    base = parts[: len(parts) - up] if up < len(parts) else []
+                    tmod = ".".join(base + ([node.module] if node.module else []))
+                if tmod.split(".")[0] in ("core", "server", "cli", "ui", "tools"):
+                    try:
+                        mod = importlib.import_module(tmod)
+                        for al in node.names:
+                            if al.name != "*" and not hasattr(mod, al.name):
+                                errors.append(f"BAD_ATTR {p.as_posix()}:{node.lineno} -> {tmod}.{al.name}")
+                    except Exception as exc:
+                        errors.append(f"BAD_MOD {p.as_posix()}:{node.lineno} -> {tmod}: {exc}")
+            for ch in ast.iter_child_nodes(node):
+                if not isinstance(ch, ast.Try):
+                    visit_imp(ch, in_try)
+        visit_imp(tree, False)
+
+        # Verify keyword arguments against resolved internal function signatures
+        def scan_calls(stmts, scope_map):
+            lmap = dict(scope_map)
+            for node in stmts:
+                if isinstance(node, ast.ImportFrom) and node.module and node.level == 0 and node.module.startswith(("core.", "server.", "cli.", "ui.")):
+                    try:
+                        mod = importlib.import_module(node.module)
+                        for al in node.names:
+                            obj = getattr(mod, al.name, None)
+                            if obj is not None:
+                                lmap[al.asname or al.name] = (f"{node.module}.{al.name}", obj)
+                    except Exception:
+                        pass
+                elif isinstance(node, ast.FunctionDef): scan_calls(node.body, lmap)
+                elif isinstance(node, ast.If):
+                    scan_calls(node.body, lmap); scan_calls(node.orelse, lmap)
+                elif isinstance(node, ast.Try):
+                    scan_calls(node.body, lmap); scan_calls(node.orelse, lmap); scan_calls(node.finalbody, lmap)
+                    for h in node.handlers: scan_calls(h.body, lmap)
+                elif isinstance(node, ast.With): scan_calls(node.body, lmap)
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in lmap:
+                        fn_name, fn_obj = lmap[sub.func.id]
+                        if callable(fn_obj) and not inspect.isclass(fn_obj):
+                            try:
+                                sig = inspect.signature(fn_obj)
+                            except (TypeError, ValueError):
+                                continue
+                            has_vk = any(prm.kind == inspect.Parameter.VAR_KEYWORD for prm in sig.parameters.values())
+                            if not has_vk:
+                                valid_kw = {n for n, prm in sig.parameters.items() if prm.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)}
+                                for kw in sub.keywords:
+                                    if kw.arg is not None and kw.arg not in valid_kw:
+                                        errors.append(f"BAD_KWARG {p.as_posix()}:{sub.lineno} -> {fn_name}(..., {kw.arg}=...)")
+        scan_calls(tree.body, {})
+
+for e in sorted(set(errors)):
+    print(e)
+sys.exit(1 if errors else 0)
+"""
+
+
+def _audit_internal_imports_and_signatures(workspace_root: str, timeout: int) -> Tuple[int, str]:
+    """Run internal lazy-import and kwarg-signature parity audit inside isolated subprocess."""
+    if not os.path.isdir(os.path.join(workspace_root, "core")) or not os.path.isdir(os.path.join(workspace_root, "server")):
+        return 0, "skipped (synthetic workspace)"
+    return _run_subprocess(
+        [sys.executable, "-c", _INTERNAL_PARITY_SCRIPT],
+        cwd=workspace_root,
+        timeout=min(timeout, 60),
+        extra_env={"PYTHONPATH": workspace_root},
+    )[:2]
+
+
 def gate_python_static(workspace_root: str, timeout: int = 120) -> GateResult:
-    """Gate 1: Python AST syntax check, core/ layer isolation, smoke imports, optional linters."""
+    """Gate 1: Python AST syntax check, core/ layer isolation, internal import/kwarg parity, smoke imports, optional linters."""
     t0 = time.time()
     ast_audit = audit_python_ast_and_layers(workspace_root)
     syntax_errors: List[str] = ast_audit["syntax_errors"]
@@ -337,6 +433,7 @@ def gate_python_static(workspace_root: str, timeout: int = 120) -> GateResult:
         timeout=min(timeout, 60),
         extra_env={"PYTHONPATH": workspace_root},
     )
+    parity_rc, parity_out = _audit_internal_imports_and_signatures(workspace_root, timeout=timeout)
     linter_notes, linter_failures = _run_optional_python_linter(workspace_root, timeout=timeout)
 
     details: List[str] = [f"Scanned {ast_audit['files_scanned']} Python file(s) via AST."]
@@ -346,10 +443,14 @@ def gate_python_static(workspace_root: str, timeout: int = 120) -> GateResult:
         details.append(f"[IMPORT] Smoke import failed (exit {smoke_rc}): {_trim_output(smoke_out, max_lines=20)}")
     else:
         details.append(f"Smoke imports passed ({len(SMOKE_IMPORT_MODULES)} entry modules).")
+    if parity_rc != 0:
+        details.append(f"[PARITY] Internal import/kwarg mismatch:\n{_trim_output(parity_out, max_lines=20)}")
+    else:
+        details.append("Internal import & kwarg-signature parity passed.")
     details.extend(linter_notes)
     details.extend(linter_failures)
 
-    has_failure = bool(syntax_errors or layer_violations or smoke_rc != 0 or linter_failures)
+    has_failure = bool(syntax_errors or layer_violations or smoke_rc != 0 or parity_rc != 0 or linter_failures)
     elapsed = round(time.time() - t0, 3)
 
     if has_failure:

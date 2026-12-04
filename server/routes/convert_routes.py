@@ -11,7 +11,7 @@ import tempfile
 import time
 import urllib.parse
 import zipfile
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .base import (
     download_url_for,
@@ -290,16 +290,24 @@ def handle_pipeline_run(handler: Any) -> None:
         send_json(handler, {"success": False, "error": "pipeline_spec is required"}, status=400)
         return
 
-    res = run_pipeline(src, spec)
-    out_file = res.get("output_file", "")
-    out_name = os.path.basename(out_file)
     out_dir = get_output_dir()
-    if out_file and os.path.isfile(out_file):
-        dest_in_out = os.path.join(out_dir, out_name)
-        if os.path.abspath(out_file) != os.path.abspath(dest_in_out):
-            shutil.copy2(out_file, dest_in_out)
-        _record_safe("pipeline_run", os.path.basename(src), out_name, dest_in_out)
+    stem = os.path.splitext(os.path.basename(src))[0]
+    from core.pipeline.engine import WorkflowPipeline
 
+    pipe = WorkflowPipeline(spec)
+    final_ext = os.path.splitext(src)[1].lower()
+    for st in pipe.steps:
+        final_ext = pipe._determine_step_ext(final_ext, st.get("action", ""), st.get("params", {}))
+    out_name = f"{stem}_pipeline_out{final_ext}"
+    target_out = os.path.join(out_dir, out_name)
+
+    res = pipe.run(src, output_path=target_out, work_dir=out_dir)
+    out_file = res.get("output_file", target_out)
+    out_name = os.path.basename(out_file)
+    if out_file and os.path.isfile(out_file):
+        _record_safe("pipeline_run", os.path.basename(src), out_name, out_file)
+
+    res["output_path"] = out_file
     res["filename"] = out_name
     res["download_url"] = download_url_for(out_name)
     send_json(handler, res)

@@ -107,11 +107,16 @@ def init_ephemeral_session_token(*, force_new: bool = False) -> str:
     """
     Generate or return the runtime 256-bit Ephemeral Session Token for local server runs.
     Disabled only when `ANTIGRAVITY_DISABLE_LOCAL_TOKEN=1`.
+    Honors `ANTIGRAVITY_DEV_TOKEN` (set in-memory by `dev_launcher.js`) when `force_new=False`.
     """
     global EPHEMERAL_SESSION_TOKEN
     if os.environ.get("ANTIGRAVITY_DISABLE_LOCAL_TOKEN", "0").strip() == "1":
         EPHEMERAL_SESSION_TOKEN = ""
         return ""
+    dev_token = (os.environ.get("ANTIGRAVITY_DEV_TOKEN") or "").strip()
+    if dev_token and not force_new:
+        EPHEMERAL_SESSION_TOKEN = dev_token
+        return EPHEMERAL_SESSION_TOKEN
     if force_new or not EPHEMERAL_SESSION_TOKEN:
         EPHEMERAL_SESSION_TOKEN = generate_ephemeral_session_token()
     return EPHEMERAL_SESSION_TOKEN
@@ -403,9 +408,28 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json({"error": f"Internal server error: {str(exc)}"}, status=500)
 
+    def _drain_unread_request_body(self, max_bytes: int = 8 * 1024 * 1024) -> None:
+        """Drain bounded request body bytes before rejecting POST so proxies/browsers don't see TCP RST (ECONNRESET)."""
+        try:
+            content_length = int(self.headers.get("Content-Length", 0) or 0)
+        except (TypeError, ValueError):
+            content_length = 0
+        if content_length <= 0 or content_length > max_bytes:
+            return
+        remaining = content_length
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except Exception:
+            pass
+
     def do_POST(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         if not self._run_security_middleware("POST", path):
+            self._drain_unread_request_body()
             return
         try:
             if self._dispatch_modular_route("POST", path):

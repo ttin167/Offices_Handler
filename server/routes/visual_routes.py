@@ -85,7 +85,7 @@ def _render_diagram_to_file(engine: str, spec_content: Any, out_png: str, scale:
 
     from core.diagrams.bridge import render_diagram_code_to_png
 
-    res = render_diagram_code_to_png(str(spec_content), engine, output_path=out_png, scale=scale)
+    res = render_diagram_code_to_png(str(spec_content), engine, output_png=out_png, scale=scale)
     if not res or not res.get("png_path"):
         raise RuntimeError(f"Unsupported or failed diagram engine: {engine}")
 
