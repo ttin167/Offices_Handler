@@ -26,7 +26,14 @@ from typing import Any, Callable, Dict, Optional
 from core.converter.engine import convert_universal
 from core.pptx.docx_to_pptx import convert_docx_to_pptx, convert_pdf_to_pptx
 from server.db import get_db_path, record_history
-from server.routes.base import get_output_dir, resolve_workspace_file
+from server.routes.base import (
+    ALLOWED_CONVERT_EXTS,
+    get_output_dir,
+    resolve_safe_output_path,
+    resolve_safe_output_subdir,
+    resolve_workspace_file,
+    sanitize_target_ext,
+)
 
 
 class JobCancelledError(RuntimeError):
@@ -99,7 +106,11 @@ def execute_job_action(
         if not src:
             raise FileNotFoundError(f"Source file not found: {src_param}")
 
-        dest_ext = payload.get("target_ext", ".docx")
+        dest_ext = sanitize_target_ext(
+            payload.get("target_ext"),
+            default_ext=".docx",
+            allowed_exts=ALLOWED_CONVERT_EXTS,
+        )
         pages = payload.get("page_range")
         base_name = os.path.splitext(os.path.basename(src))[0]
         target_path = os.path.join(output_dir, f"{base_name}_converted{dest_ext}")
@@ -214,16 +225,28 @@ def execute_job_action(
             raise FileNotFoundError(f"Template file not found: {tpl_param}")
 
         data_param = payload.get("data") or payload.get("data_source")
-        data_source = _resolve_input(data_param) if isinstance(data_param, str) else data_param
-        if isinstance(data_param, str) and not data_source:
+        if isinstance(data_param, str):
+            data_source = _resolve_input(data_param)
+            if not data_source:
+                raise FileNotFoundError(f"Data source not found or outside sandbox: {data_param}")
+        else:
             data_source = data_param
         if not data_source:
             raise ValueError("data or data_source is required")
 
         _guarded_cb(30.0, "Đang trộn thư hàng loạt từ khuôn mẫu Word...")
-        out_dir = payload.get("output_dir") or os.path.join(output_dir, "generated_mail_merge")
+        out_dir = resolve_safe_output_subdir(output_dir, payload.get("output_dir"), "generated_mail_merge")
         zip_name = payload.get("zip")
-        zip_path = os.path.join(output_dir, zip_name) if zip_name else None
+        zip_path = (
+            resolve_safe_output_path(
+                output_dir,
+                zip_name,
+                f"mail_merge_{int(time.time())}.zip",
+                required_ext=".zip",
+            )[1]
+            if zip_name
+            else None
+        )
         res = execute_mail_merge(
             template_path=tpl,
             data_source=data_source,
@@ -284,10 +307,12 @@ def execute_job_action(
         if not spec:
             raise ValueError("pipeline_spec is required")
 
-        zip_name = str(payload.get("output_name") or f"pipeline_batch_{int(time.time())}.zip")
-        if not zip_name.lower().endswith(".zip"):
-            zip_name += ".zip"
-        zip_path = os.path.join(output_dir, zip_name)
+        zip_name, zip_path = resolve_safe_output_path(
+            output_dir,
+            payload.get("output_name"),
+            f"pipeline_batch_{int(time.time())}.zip",
+            required_ext=".zip",
+        )
         results = []
         produced_files = []
         total = len(resolved_files)
@@ -361,12 +386,18 @@ def execute_job_action(
         if not resolved_files:
             raise ValueError("No valid input files found for batch conversion")
 
-        dest_ext = str(payload.get("target_ext") or ".docx").strip()
-        if not dest_ext.startswith("."):
-            dest_ext = f".{dest_ext}"
+        dest_ext = sanitize_target_ext(
+            payload.get("target_ext"),
+            default_ext=".docx",
+            allowed_exts=ALLOWED_CONVERT_EXTS,
+        )
 
-        zip_name = str(payload.get("output_name") or f"batch_converted_{int(time.time())}.zip")
-        zip_path = os.path.join(output_dir, zip_name)
+        zip_name, zip_path = resolve_safe_output_path(
+            output_dir,
+            payload.get("output_name"),
+            f"batch_converted_{int(time.time())}.zip",
+            required_ext=".zip",
+        )
         results = []
         succeeded_paths = []
         total = len(resolved_files)
@@ -381,7 +412,9 @@ def execute_job_action(
                 if is_job_cancelled(db_path, job_id):
                     raise JobCancelledError(f"Job {job_id} was cancelled.")
                 base_name = os.path.splitext(os.path.basename(src))[0]
-                target_path = os.path.join(tmp_dir, f"{base_name}_converted_{idx}{dest_ext}")
+                item_dir = os.path.join(tmp_dir, f"item_{idx}")
+                os.makedirs(item_dir, exist_ok=True)
+                target_path = os.path.join(item_dir, f"{base_name}_converted{dest_ext}")
                 try:
                     ok, res, elap = convert_universal(
                         source_path=src,
@@ -394,13 +427,6 @@ def execute_job_action(
                         deck_scope=payload.get("deck_scope"),
                     )
                     if ok and os.path.isfile(res):
-                        clean_res = os.path.join(tmp_dir, f"{base_name}_converted{dest_ext}")
-                        if os.path.abspath(res) != os.path.abspath(clean_res) and not os.path.exists(clean_res):
-                            try:
-                                os.replace(res, clean_res)
-                                res = clean_res
-                            except OSError:
-                                pass
                         out_tuple = (
                             {"source": os.path.basename(src), "success": True, "output_file": os.path.basename(res), "elapsed": elap},
                             res,

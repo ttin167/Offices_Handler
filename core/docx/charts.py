@@ -15,6 +15,7 @@ Supports:
 
 from __future__ import annotations
 
+import html as html_lib
 import math
 import os
 import subprocess
@@ -67,14 +68,20 @@ def generate_chart_svg(chart_spec: Dict[str, Any]) -> str:
 
     # Chart Title
     if title:
+        safe_title = html_lib.escape(str(title), quote=True)
         svg_parts.append(
-            f'<text x="{svg_w / 2}" y="35" text-anchor="middle" font-family="Arial, sans-serif" font-size="18" font-weight="bold" fill="#000000">{title}</text>'
+            f'<text x="{svg_w / 2}" y="35" text-anchor="middle" font-family="Arial, sans-serif" font-size="18" font-weight="bold" fill="#000000">{safe_title}</text>'
         )
 
     # 1. Pie & Doughnut Chart Rendering
     if raw_type in ("pie", "doughnut"):
         first_series = raw_series[0] if raw_series else {"name": "Data", "values": [10, 20, 30]}
-        vals = [max(0.0, float(v)) for v in first_series.get("values", [])]
+        vals: List[float] = []
+        for raw_v in first_series.get("values", []):
+            try:
+                vals.append(max(0.0, float(raw_v)))
+            except Exception:
+                vals.append(0.0)
         total = sum(vals) or 1.0
 
         cx = svg_w / 2 - 60
@@ -85,10 +92,24 @@ def generate_chart_svg(chart_spec: Dict[str, Any]) -> str:
         cur_angle = -math.pi / 2
 
         for i, (cat, val) in enumerate(zip(categories, vals)):
+            if val <= 0:
+                continue
             slice_angle = (val / total) * 2 * math.pi
-            end_angle = cur_angle + slice_angle
             color = CHART_PALETTE[i % len(CHART_PALETTE)]
 
+            # Full-circle 100% wedge cannot use single SVG arc (start == end)
+            if slice_angle >= (2 * math.pi - 1e-4):
+                svg_parts.append(
+                    f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{outer_r:.1f}" fill="{color}" stroke="#FFFFFF" stroke-width="2"/>'
+                )
+                if inner_r > 0:
+                    svg_parts.append(
+                        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{inner_r:.1f}" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="2"/>'
+                    )
+                cur_angle += slice_angle
+                continue
+
+            end_angle = cur_angle + slice_angle
             x1_out = cx + outer_r * math.cos(cur_angle)
             y1_out = cy + outer_r * math.sin(cur_angle)
             x2_out = cx + outer_r * math.cos(end_angle)
@@ -125,8 +146,9 @@ def generate_chart_svg(chart_spec: Dict[str, Any]) -> str:
             val = vals[i] if i < len(vals) else 0.0
             pct = (val / total) * 100
             y_pos = leg_y + i * 26
+            safe_cat = html_lib.escape(str(cat), quote=True)
             svg_parts.append(f'<rect x="{leg_x}" y="{y_pos - 12}" width="14" height="14" rx="3" fill="{color}"/>')
-            svg_parts.append(f'<text x="{leg_x + 22}" y="{y_pos}" font-family="Arial, sans-serif" font-size="12" fill="#000000">{cat} ({pct:.1f}%)</text>')
+            svg_parts.append(f'<text x="{leg_x + 22}" y="{y_pos}" font-family="Arial, sans-serif" font-size="12" fill="#000000">{safe_cat} ({pct:.1f}%)</text>')
 
         svg_parts.append('</svg>')
         return "\n".join(svg_parts)
@@ -164,51 +186,93 @@ def generate_chart_svg(chart_spec: Dict[str, Any]) -> str:
     svg_parts.append(f'<line x1="{margin_l}" y1="{margin_t}" x2="{margin_l}" y2="{margin_t + plot_h}" stroke="#94A3B8" stroke-width="1.5"/>')
     svg_parts.append(f'<line x1="{margin_l}" y1="{margin_t + plot_h}" x2="{margin_l + plot_w}" y2="{margin_t + plot_h}" stroke="#94A3B8" stroke-width="1.5"/>')
 
+    def _safe_float(raw_v: Any) -> float:
+        try:
+            return float(raw_v)
+        except Exception:
+            return 0.0
+
     num_cats = len(categories) or 1
-    cat_width = plot_w / num_cats
+    if raw_type == "bar":
+        # Horizontal bar chart: categories along Y-axis, values along X-axis
+        margin_l_bar = max(margin_l, 120)
+        plot_w_bar = svg_w - margin_l_bar - margin_r
+        svg_parts = [s for s in svg_parts if 'stroke="#E2E8F0"' not in s and 'stroke="#94A3B8"' not in s and 'text-anchor="end"' not in s]
+        for i in range(num_grid_steps + 1):
+            step_val = (scale_max / num_grid_steps) * i
+            x_coord = margin_l_bar + (i / num_grid_steps) * plot_w_bar
+            svg_parts.append(f'<line x1="{x_coord:.1f}" y1="{margin_t}" x2="{x_coord:.1f}" y2="{margin_t + plot_h}" stroke="#E2E8F0" stroke-width="1"/>')
+            lbl = f"{int(step_val)}" if step_val.is_integer() else f"{step_val:.1f}"
+            svg_parts.append(f'<text x="{x_coord:.1f}" y="{margin_t + plot_h + 18}" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" fill="#475569">{lbl}</text>')
+        svg_parts.append(f'<line x1="{margin_l_bar}" y1="{margin_t}" x2="{margin_l_bar}" y2="{margin_t + plot_h}" stroke="#94A3B8" stroke-width="1.5"/>')
+        svg_parts.append(f'<line x1="{margin_l_bar}" y1="{margin_t + plot_h}" x2="{margin_l_bar + plot_w_bar}" y2="{margin_t + plot_h}" stroke="#94A3B8" stroke-width="1.5"/>')
 
-    # Column / Line plotting
-    if raw_type == "line":
-        # Render lines per series
-        for s_idx, s in enumerate(raw_series):
-            color = CHART_PALETTE[s_idx % len(CHART_PALETTE)]
-            vals = s.get("values", [])
-            points = []
-            for c_idx in range(num_cats):
-                v = float(vals[c_idx]) if c_idx < len(vals) else 0.0
-                px = margin_l + c_idx * cat_width + cat_width / 2
-                py = margin_t + plot_h - (v / scale_max) * plot_h
-                points.append((px, py))
-
-            pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
-            svg_parts.append(f'<polyline points="{pts_str}" fill="none" stroke="{color}" stroke-width="2.5"/>')
-
-            for px, py in points:
-                svg_parts.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4" fill="#FFFFFF" stroke="{color}" stroke-width="2"/>')
-
-    else:
-        # Default: Column Chart
+        cat_height = plot_h / num_cats
         num_series = len(raw_series) or 1
-        group_padding = cat_width * 0.2
-        bar_area_width = cat_width - group_padding
-        single_bar_width = bar_area_width / num_series
-
-        for c_idx in range(num_cats):
-            group_start = margin_l + c_idx * cat_width + (group_padding / 2)
+        group_pad = cat_height * 0.2
+        single_bar_h = (cat_height - group_pad) / num_series
+        for c_idx, cat in enumerate(categories):
+            group_top = margin_t + c_idx * cat_height + (group_pad / 2)
+            safe_cat = html_lib.escape(str(cat), quote=True)
+            svg_parts.append(
+                f'<text x="{margin_l_bar - 10}" y="{margin_t + c_idx * cat_height + cat_height / 2 + 4:.1f}" '
+                f'text-anchor="end" font-family="Arial, sans-serif" font-size="12" fill="#000000">{safe_cat}</text>'
+            )
             for s_idx, s in enumerate(raw_series):
                 color = CHART_PALETTE[s_idx % len(CHART_PALETTE)]
                 vals = s.get("values", [])
-                v = float(vals[c_idx]) if c_idx < len(vals) else 0.0
-                bar_h = (v / scale_max) * plot_h
-                bx = group_start + s_idx * single_bar_width
-                by = margin_t + plot_h - bar_h
-                svg_parts.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{single_bar_width - 2:.1f}" height="{bar_h:.1f}" rx="2" fill="{color}"/>')
+                v = _safe_float(vals[c_idx]) if c_idx < len(vals) else 0.0
+                bar_w = max(0.0, (v / scale_max) * plot_w_bar)
+                by = group_top + s_idx * single_bar_h
+                svg_parts.append(
+                    f'<rect x="{margin_l_bar}" y="{by:.1f}" width="{bar_w:.1f}" height="{max(1.0, single_bar_h - 2):.1f}" rx="2" fill="{color}"/>'
+                )
+    else:
+        cat_width = plot_w / num_cats
 
-    # Category Labels on X Axis
-    for c_idx, cat in enumerate(categories):
-        cx = margin_l + c_idx * cat_width + cat_width / 2
-        cy = margin_t + plot_h + 20
-        svg_parts.append(f'<text x="{cx:.1f}" y="{cy:.1f}" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" fill="#000000">{cat}</text>')
+        # Column / Line plotting
+        if raw_type == "line":
+            # Render lines per series
+            for s_idx, s in enumerate(raw_series):
+                color = CHART_PALETTE[s_idx % len(CHART_PALETTE)]
+                vals = s.get("values", [])
+                points = []
+                for c_idx in range(num_cats):
+                    v = _safe_float(vals[c_idx]) if c_idx < len(vals) else 0.0
+                    px = margin_l + c_idx * cat_width + cat_width / 2
+                    py = margin_t + plot_h - (v / scale_max) * plot_h
+                    points.append((px, py))
+
+                pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+                svg_parts.append(f'<polyline points="{pts_str}" fill="none" stroke="{color}" stroke-width="2.5"/>')
+
+                for px, py in points:
+                    svg_parts.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4" fill="#FFFFFF" stroke="{color}" stroke-width="2"/>')
+
+        else:
+            # Default: Column Chart
+            num_series = len(raw_series) or 1
+            group_padding = cat_width * 0.2
+            bar_area_width = cat_width - group_padding
+            single_bar_width = bar_area_width / num_series
+
+            for c_idx in range(num_cats):
+                group_start = margin_l + c_idx * cat_width + (group_padding / 2)
+                for s_idx, s in enumerate(raw_series):
+                    color = CHART_PALETTE[s_idx % len(CHART_PALETTE)]
+                    vals = s.get("values", [])
+                    v = _safe_float(vals[c_idx]) if c_idx < len(vals) else 0.0
+                    bar_h = (v / scale_max) * plot_h
+                    bx = group_start + s_idx * single_bar_width
+                    by = margin_t + plot_h - bar_h
+                    svg_parts.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{single_bar_width - 2:.1f}" height="{bar_h:.1f}" rx="2" fill="{color}"/>')
+
+        # Category Labels on X Axis
+        for c_idx, cat in enumerate(categories):
+            cx = margin_l + c_idx * cat_width + cat_width / 2
+            cy = margin_t + plot_h + 20
+            safe_cat = html_lib.escape(str(cat), quote=True)
+            svg_parts.append(f'<text x="{cx:.1f}" y="{cy:.1f}" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" fill="#000000">{safe_cat}</text>')
 
     # Legend at bottom
     leg_y = svg_h - 25
@@ -218,8 +282,9 @@ def generate_chart_svg(chart_spec: Dict[str, Any]) -> str:
     for s_idx, s in enumerate(raw_series):
         color = CHART_PALETTE[s_idx % len(CHART_PALETTE)]
         s_name = str(s.get("name", f"Series {s_idx + 1}"))
+        safe_s_name = html_lib.escape(s_name, quote=True)
         svg_parts.append(f'<rect x="{cur_leg_x}" y="{leg_y - 10}" width="14" height="14" rx="2" fill="{color}"/>')
-        svg_parts.append(f'<text x="{cur_leg_x + 20}" y="{leg_y + 1}" font-family="Arial, sans-serif" font-size="12" fill="#000000">{s_name}</text>')
+        svg_parts.append(f'<text x="{cur_leg_x + 20}" y="{leg_y + 1}" font-family="Arial, sans-serif" font-size="12" fill="#000000">{safe_s_name}</text>')
         cur_leg_x += len(s_name) * 8 + 35
 
     svg_parts.append('</svg>')

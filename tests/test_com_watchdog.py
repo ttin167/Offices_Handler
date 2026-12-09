@@ -91,4 +91,30 @@ def test_watchdog_timeout_kills_only_tracked_worker_pid(monkeypatch):
         ComProcessWatchdog.run_with_timeout(hung_com_worker, timeout_sec=0.3, app_type="word")
 
     assert killed == [4444]
+    assert not ComProcessWatchdog._ACTIVE_WORKER_PIDS
+
+
+def test_watchdog_timeout_leaves_zero_leaked_worker_entries():
+    import threading
+
+    gate = threading.Event()
+    done = threading.Event()
+    worker_tids = []
+
+    def slow_worker():
+        worker_tids.append(threading.get_ident())
+        try:
+            gate.wait(timeout=0.5)
+        finally:
+            done.set()
+
+    with pytest.raises(TimeoutError):
+        ComProcessWatchdog.run_with_timeout(slow_worker, timeout_sec=0.05, app_type="outlook")
+
+    gate.set()
+    assert done.wait(timeout=1.5)
+    time.sleep(0.05)
+    assert not ComProcessWatchdog._ACTIVE_WORKER_PIDS
+    assert worker_tids and worker_tids[0] not in ComProcessWatchdog._TIMED_OUT_TIDS
+
 

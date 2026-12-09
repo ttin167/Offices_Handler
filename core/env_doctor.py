@@ -181,23 +181,34 @@ class EnvironmentDoctor:
             if not try_word_dispatch:
                 return False, f"COM Unavailable ({reg_exc})"
 
+        com_initialized = False
+        pythoncom_mod: Any = None
         try:
-            import pythoncom
-            pythoncom.CoInitialize()
+            import pythoncom as _pythoncom
+
+            pythoncom_mod = _pythoncom
+            pythoncom_mod.CoInitialize()
+            com_initialized = True
             import win32com.client as win32
+
             app = win32.DispatchEx(prog_id)
             try:
                 version = f"Microsoft {label} v{app.Version}"
+                return True, version
             finally:
                 try:
                     app.Quit()
                 except Exception:
                     pass
                 del app
-                pythoncom.CoUninitialize()
-            return True, version
         except Exception as exc:
             return False, f"COM Unavailable ({exc})"
+        finally:
+            if com_initialized and pythoncom_mod is not None:
+                try:
+                    pythoncom_mod.CoUninitialize()
+                except Exception:
+                    pass
 
     def check_office_converters(self) -> Dict[str, Any]:
         """Check Microsoft Office COM (Word, Excel, PowerPoint) and LibreOffice for vector PDF conversion."""

@@ -67,6 +67,34 @@ def _parse_length(val: Any, default_inches: float = 1.0) -> Union[Inches, Pt, Le
         return Inches(default_inches)
 
 
+def _pdf_fill_to_hex(fill: Any) -> Optional[str]:
+    """Convert PyMuPDF drawing fill tuple (1-tuple gray, 3-tuple RGB, or 4-tuple CMYK) to #RRGGBB."""
+    if fill is None:
+        return None
+    if isinstance(fill, (int, float)):
+        v = max(0, min(255, int(round(float(fill) * 255))))
+        return f"#{v:02X}{v:02X}{v:02X}"
+    if not isinstance(fill, (list, tuple)):
+        return None
+    n = len(fill)
+    try:
+        if n == 1:
+            v = max(0, min(255, int(round(float(fill[0]) * 255))))
+            return f"#{v:02X}{v:02X}{v:02X}"
+        if n == 3:
+            r, g, b_val = (max(0, min(255, int(round(float(c_val) * 255)))) for c_val in fill)
+            return f"#{r:02X}{g:02X}{b_val:02X}"
+        if n == 4:
+            c, m, y, k = (max(0.0, min(1.0, float(x))) for x in fill)
+            r = max(0, min(255, int(round((1.0 - c) * (1.0 - k) * 255))))
+            g = max(0, min(255, int(round((1.0 - m) * (1.0 - k) * 255))))
+            b_val = max(0, min(255, int(round((1.0 - y) * (1.0 - k) * 255))))
+            return f"#{r:02X}{g:02X}{b_val:02X}"
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
 def extract_pdf_styling_metadata(doc: pymupdf.Document) -> Dict[str, Any]:
     """
     Scan PDF sample pages to detect ground truth geometry and styling:
@@ -124,14 +152,11 @@ def extract_pdf_styling_metadata(doc: pymupdf.Document) -> Dict[str, Any]:
                         if hex_c not in ("#000000", "#FFFFFF", "#202124", "#333333"):
                             heading_colors[hex_c] = heading_colors.get(hex_c, 0) + len(txt)
 
-        # Scan drawings for table header vector fills
+        # Scan drawings for table header vector fills (supports gray, RGB, CMYK tuples)
         for d in p.get_drawings():
-            fill = d.get("fill")
-            if fill:
-                r, g, b_val = [int(c_val * 255) for c_val in fill]
-                hex_fill = f"#{r:02X}{g:02X}{b_val:02X}"
-                if hex_fill not in ("#000000", "#FFFFFF"):
-                    fill_counts[hex_fill] = fill_counts.get(hex_fill, 0) + 1
+            hex_fill = _pdf_fill_to_hex(d.get("fill"))
+            if hex_fill and hex_fill not in ("#000000", "#FFFFFF"):
+                fill_counts[hex_fill] = fill_counts.get(hex_fill, 0) + 1
 
     def to_in_str(val_list: List[float], default_in: float) -> str:
         if not val_list:
@@ -305,18 +330,27 @@ def docx_to_decoupled(
     with open(style_yaml_path, "w", encoding="utf-8") as f_yaml:
         yaml.dump(style_meta, f_yaml, sort_keys=False, allow_unicode=True)
 
-    # 2. Extract Images from relationships
-    img_map = {}
+    # 2. Extract Images from relationships keyed by rId (matches a:blip r:embed / v:imagedata r:id)
+    img_map: Dict[str, str] = {}
     img_idx = 0
-    for rel in doc.part.rels.values():
-        if "image" in rel.target_ref:
-            img_idx += 1
-            img_ext = os.path.splitext(rel.target_ref)[1] or ".png"
-            img_name = f"docx_img_{img_idx}{img_ext}"
-            img_disk = os.path.join(assets_dir, img_name)
-            with open(img_disk, "wb") as f_im:
-                f_im.write(rel.target_part.blob)
-            img_map[rel.target_ref] = f"{base_name}_assets/{img_name}"
+    for r_id, rel in doc.part.rels.items():
+        if getattr(rel, "is_external", False):
+            continue
+        rel_type = str(getattr(rel, "reltype", "") or "").lower()
+        target_ref = str(getattr(rel, "target_ref", "") or "")
+        if not (rel_type.endswith("/image") or "/image" in rel_type or "image" in target_ref.lower()):
+            continue
+        try:
+            blob = rel.target_part.blob
+        except Exception:
+            continue
+        img_idx += 1
+        img_ext = os.path.splitext(target_ref)[1] or ".png"
+        img_name = f"docx_img_{img_idx}{img_ext}"
+        img_disk = os.path.join(assets_dir, img_name)
+        with open(img_disk, "wb") as f_im:
+            f_im.write(blob)
+        img_map[r_id] = f"{base_name}_assets/{img_name}"
 
     md_lines: List[str] = []
     total_elements = len(doc.paragraphs) + len(doc.tables)

@@ -102,6 +102,19 @@ class SystemMaintenanceEngine:
     def __init__(self, workspace_root: Optional[str] = None):
         self.workspace_root = os.path.abspath(workspace_root or _WORKSPACE_ROOT)
 
+    @staticmethod
+    def _rmtree_tracked(target_dir: str, errors: List[str], label: str) -> bool:
+        """Remove a directory strictly without swallowing errors; return True only if gone."""
+        try:
+            shutil.rmtree(target_dir, ignore_errors=False)
+            if os.path.exists(target_dir):
+                errors.append(f"Directory still exists after removal ({label}): {target_dir}")
+                return False
+            return True
+        except Exception as exc:
+            errors.append(f"Cannot remove {label} {target_dir}: {exc}")
+            return False
+
     # -------------------------------------------------------------------------
     # Pillar 7: System Vitals & Resources
     # -------------------------------------------------------------------------
@@ -187,6 +200,7 @@ class SystemMaintenanceEngine:
             ".~lock.*.docx#", ".~lock.*.xlsx#", ".~lock.*.pptx#"
         ]
         found_files: List[str] = []
+        seen_files: Set[str] = set()
         bytes_freed = 0
         removed: List[str] = []
         errors: List[str] = []
@@ -198,6 +212,9 @@ class SystemMaintenanceEngine:
                 for match in Path(root).glob(pat):
                     if match.is_file():
                         p_str = str(match.resolve())
+                        if p_str in seen_files:
+                            continue
+                        seen_files.add(p_str)
                         found_files.append(p_str)
                         try:
                             f_size = match.stat().st_size
@@ -232,26 +249,36 @@ class SystemMaintenanceEngine:
         Patterns in OS temp: scoped_dir*, antigravity_temp_profile* older than max_age_hours.
         """
         temp_patterns = ["step_*_temp.*", "tmp*.docx", "tmp*.xlsx", "tmp*.pdf", "*.crswap", "*.tmp"]
-        found_files: List[str] = []
+        found_files: List[Tuple[str, int]] = []
         found_dirs: List[str] = []
+        seen_files: Set[str] = set()
+        seen_dirs: Set[str] = set()
         bytes_freed = 0
         removed_files: List[str] = []
         removed_dirs: List[str] = []
         errors: List[str] = []
-        cutoff_sec = time.time() - (max_age_hours * 3600)
+        now_sec = time.time()
+        cutoff_sec = now_sec - (max_age_hours * 3600)
 
-        # 1. Clean workspace temp files
+        # 1. Clean workspace temp files (deduplicated & age-filtered)
         for root, dirs, files in os.walk(self.workspace_root):
             dirs[:] = [d for d in dirs if d not in {".git", "node_modules", "venv", ".venv", "env"}]
             for pat in temp_patterns:
                 for match in Path(root).glob(pat):
-                    if match.is_file():
-                        p_str = str(match.resolve())
-                        found_files.append(p_str)
-                        try:
-                            bytes_freed += match.stat().st_size
-                        except OSError:
-                            pass
+                    if not match.is_file():
+                        continue
+                    p_str = str(match.resolve())
+                    if p_str in seen_files:
+                        continue
+                    try:
+                        st = match.stat()
+                        is_stale = (st.st_mtime <= cutoff_sec) if max_age_hours <= 0 else (st.st_mtime < cutoff_sec)
+                        if not is_stale:
+                            continue
+                        seen_files.add(p_str)
+                        found_files.append((p_str, st.st_size))
+                    except OSError:
+                        pass
 
         # 2. Clean OS temp directory scoped profiles (Headless Chromium / Edge App mode)
         os_temp = tempfile.gettempdir()
@@ -259,31 +286,36 @@ class SystemMaintenanceEngine:
         for pat in scoped_patterns:
             for item in Path(os_temp).glob(pat):
                 try:
-                    mtime = item.stat().st_mtime
-                    if mtime < cutoff_sec:
-                        if item.is_dir():
-                            found_dirs.append(str(item.resolve()))
-                        elif item.is_file():
-                            found_files.append(str(item.resolve()))
+                    st = item.stat()
+                    if st.st_mtime >= cutoff_sec:
+                        continue
+                    p_str = str(item.resolve())
+                    if item.is_dir():
+                        if p_str not in seen_dirs:
+                            seen_dirs.add(p_str)
+                            found_dirs.append(p_str)
+                    elif item.is_file():
+                        if p_str not in seen_files:
+                            seen_files.add(p_str)
+                            found_files.append((p_str, st.st_size))
                 except OSError:
                     pass
 
         if not dry_run:
-            for f in found_files:
+            for f_path, f_size in found_files:
                 try:
-                    os.remove(f)
-                    removed_files.append(f)
+                    os.remove(f_path)
+                    removed_files.append(f_path)
+                    bytes_freed += f_size
                 except Exception as exc:
-                    errors.append(f"Cannot remove temp file {f}: {exc}")
+                    errors.append(f"Cannot remove temp file {f_path}: {exc}")
 
-            for d in found_dirs:
-                try:
-                    shutil.rmtree(d, ignore_errors=True)
-                    removed_dirs.append(d)
-                except Exception as exc:
-                    errors.append(f"Cannot remove scoped dir {d}: {exc}")
+            for d_path in found_dirs:
+                if self._rmtree_tracked(d_path, errors, "scoped dir"):
+                    removed_dirs.append(d_path)
         else:
-            removed_files = list(found_files)
+            removed_files = [f_path for f_path, _ in found_files]
+            bytes_freed = sum(f_size for _, f_size in found_files)
             removed_dirs = list(found_dirs)
 
         return {
@@ -518,40 +550,41 @@ class SystemMaintenanceEngine:
                 fts_optimized = False
 
                 conn = sqlite3.connect(db_path, timeout=10.0)
-                cur = conn.cursor()
-
-                # Integrity check
                 try:
-                    check_rows = cur.execute("PRAGMA quick_check;").fetchall()
-                    integrity_ok = bool(check_rows and check_rows[0][0] == "ok")
-                except Exception:
-                    integrity_ok = False
+                    cur = conn.cursor()
 
-                # Checkpoint WAL log
-                try:
-                    cur.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-                    conn.commit()
-                except Exception:
-                    pass
-
-                # If FTS5 table is present, run optimize
-                try:
-                    tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()]
-                    if "universal_rag_fts" in tables:
-                        cur.execute("INSERT INTO universal_rag_fts(universal_rag_fts) VALUES('optimize');")
-                        conn.commit()
-                        fts_optimized = True
-                except Exception:
-                    pass
-
-                if not dry_run:
+                    # Integrity check
                     try:
-                        cur.execute("VACUUM;")
-                        cur.execute("PRAGMA optimize;")
-                    except Exception as vac_err:
-                        errors.append(f"VACUUM error on {os.path.basename(db_path)}: {vac_err}")
+                        check_rows = cur.execute("PRAGMA quick_check;").fetchall()
+                        integrity_ok = bool(check_rows and check_rows[0][0] == "ok")
+                    except Exception:
+                        integrity_ok = False
 
-                conn.close()
+                    # Checkpoint WAL log
+                    try:
+                        cur.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                        conn.commit()
+                    except Exception:
+                        pass
+
+                    # If FTS5 table is present, run optimize
+                    try:
+                        tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()]
+                        if "universal_rag_fts" in tables:
+                            cur.execute("INSERT INTO universal_rag_fts(universal_rag_fts) VALUES('optimize');")
+                            conn.commit()
+                            fts_optimized = True
+                    except Exception:
+                        pass
+
+                    if not dry_run:
+                        try:
+                            cur.execute("VACUUM;")
+                            cur.execute("PRAGMA optimize;")
+                        except Exception as vac_err:
+                            errors.append(f"VACUUM error on {os.path.basename(db_path)}: {vac_err}")
+                finally:
+                    conn.close()
 
                 size_after = os.path.getsize(db_path) if not dry_run else size_before
                 saved = max(0, size_before - size_after)
@@ -584,63 +617,87 @@ class SystemMaintenanceEngine:
         Scan and purge __pycache__ directories, *.pyc/*.pyo files, .pytest_cache,
         and .coverage temp files across workspace.
         """
-        pycache_dirs: List[str] = []
-        pyc_files: List[str] = []
-        test_cache_dirs: List[str] = []
+        pycache_entries: List[Tuple[str, int]] = []
+        pyc_entries: List[Tuple[str, int]] = []
+        test_cache_entries: List[Tuple[str, int]] = []
         bytes_freed = 0
         errors: List[str] = []
+
+        def _dir_size(dir_path: str) -> int:
+            total = 0
+            try:
+                for entry in Path(dir_path).rglob("*"):
+                    if entry.is_file():
+                        total += entry.stat().st_size
+            except OSError:
+                pass
+            return total
 
         for root, dirs, files in os.walk(self.workspace_root):
             # Don't recurse into git/node_modules/venv
             dirs[:] = [d for d in dirs if d not in {".git", "node_modules", "venv", ".venv", "env"}]
-            
+
             # Catch .pytest_cache
             if ".pytest_cache" in dirs:
                 p_cache = os.path.join(root, ".pytest_cache")
-                test_cache_dirs.append(p_cache)
+                test_cache_entries.append((p_cache, _dir_size(p_cache)))
                 dirs.remove(".pytest_cache")
 
             # Catch __pycache__
             if "__pycache__" in dirs:
                 p_pyc = os.path.join(root, "__pycache__")
-                pycache_dirs.append(p_pyc)
+                pycache_entries.append((p_pyc, _dir_size(p_pyc)))
                 dirs.remove("__pycache__")
 
             for f in files:
                 if f.endswith((".pyc", ".pyo", ".coverage")):
                     full_p = os.path.join(root, f)
-                    pyc_files.append(full_p)
                     try:
-                        bytes_freed += os.path.getsize(full_p)
+                        f_sz = os.path.getsize(full_p)
                     except OSError:
-                        pass
+                        f_sz = 0
+                    pyc_entries.append((full_p, f_sz))
 
-        # Calculate bytes inside directories
-        for d in pycache_dirs + test_cache_dirs:
+        if dry_run:
+            bytes_freed = (
+                sum(sz for _, sz in pycache_entries)
+                + sum(sz for _, sz in test_cache_entries)
+                + sum(sz for _, sz in pyc_entries)
+            )
+            return {
+                "pycache_dirs_count": len(pycache_entries),
+                "pyc_files_count": len(pyc_entries),
+                "test_cache_dirs_count": len(test_cache_entries),
+                "bytes_freed": bytes_freed,
+                "errors": errors,
+            }
+
+        removed_pyc_files = 0
+        removed_pycache_dirs = 0
+        removed_test_cache_dirs = 0
+
+        for f_path, f_sz in pyc_entries:
             try:
-                for entry in Path(d).rglob("*"):
-                    if entry.is_file():
-                        bytes_freed += entry.stat().st_size
-            except OSError:
-                pass
+                os.remove(f_path)
+                removed_pyc_files += 1
+                bytes_freed += f_sz
+            except Exception as exc:
+                errors.append(f"Cannot remove {f_path}: {exc}")
 
-        if not dry_run:
-            for f in pyc_files:
-                try:
-                    os.remove(f)
-                except Exception as exc:
-                    errors.append(f"Cannot remove {f}: {exc}")
+        for d_path, d_sz in pycache_entries:
+            if self._rmtree_tracked(d_path, errors, "cache dir"):
+                removed_pycache_dirs += 1
+                bytes_freed += d_sz
 
-            for d in pycache_dirs + test_cache_dirs:
-                try:
-                    shutil.rmtree(d, ignore_errors=True)
-                except Exception as exc:
-                    errors.append(f"Cannot remove dir {d}: {exc}")
+        for d_path, d_sz in test_cache_entries:
+            if self._rmtree_tracked(d_path, errors, "test cache dir"):
+                removed_test_cache_dirs += 1
+                bytes_freed += d_sz
 
         return {
-            "pycache_dirs_count": len(pycache_dirs),
-            "pyc_files_count": len(pyc_files),
-            "test_cache_dirs_count": len(test_cache_dirs),
+            "pycache_dirs_count": removed_pycache_dirs,
+            "pyc_files_count": removed_pyc_files,
+            "test_cache_dirs_count": removed_test_cache_dirs,
             "bytes_freed": bytes_freed,
             "errors": errors,
         }
@@ -668,14 +725,16 @@ class SystemMaintenanceEngine:
                 size = log_file.stat().st_size
                 if size > max_bytes:
                     rel_p = os.path.relpath(str(log_file), self.workspace_root)
+                    old_backup = str(log_file) + ".old"
+                    old_backup_size = os.path.getsize(old_backup) if os.path.exists(old_backup) else 0
                     if not dry_run:
-                        old_backup = str(log_file) + ".old"
                         if os.path.exists(old_backup):
                             os.remove(old_backup)
                         os.rename(str(log_file), old_backup)
                         # Re-create empty file
                         open(str(log_file), "w", encoding="utf-8").close()
-                    bytes_freed += size
+                    # Renaming preserves current log bytes in .old; only replaced .old backup frees disk space
+                    bytes_freed += old_backup_size
                     rotated.append({"file": rel_p, "action": "rotated", "size_bytes": size})
             except Exception as exc:
                 errors.append(f"Cannot rotate log {log_file}: {exc}")
@@ -716,14 +775,17 @@ class SystemMaintenanceEngine:
         errors: List[str] = []
 
         if not os.path.isdir(web_out):
-            return {"pruned_count": 0, "bytes_freed": 0, "details": []}
+            return {"pruned_count": 0, "bytes_freed": 0, "details": [], "errors": []}
 
         cutoff_sec = time.time() - (max_age_days * 86400)
 
         for entry in os.scandir(web_out):
             name = entry.name
-            # Preserve database and WAL files
-            if name.startswith("studio_history.db"):
+            lower_name = name.lower()
+            # Preserve all SQLite databases and WAL/SHM/journal sidecar files (studio_history & RAG FTS)
+            if lower_name.startswith(("studio_history.db", "universal_rag_fts.db")) or lower_name.endswith(
+                (".db", ".db-wal", ".db-shm", ".db-journal", ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm")
+            ):
                 continue
 
             try:
@@ -731,16 +793,15 @@ class SystemMaintenanceEngine:
                 if mtime < cutoff_sec:
                     if entry.is_file():
                         sz = entry.stat().st_size
-                        bytes_freed += sz
                         if not dry_run:
                             os.remove(entry.path)
+                        bytes_freed += sz
                         pruned_items.append({"name": name, "type": "file", "size_bytes": sz})
                     elif entry.is_dir():
                         sz = sum(f.stat().st_size for f in Path(entry.path).rglob("*") if f.is_file())
-                        bytes_freed += sz
-                        if not dry_run:
-                            shutil.rmtree(entry.path, ignore_errors=True)
-                        pruned_items.append({"name": name, "type": "dir", "size_bytes": sz})
+                        if dry_run or self._rmtree_tracked(entry.path, errors, "output dir"):
+                            bytes_freed += sz
+                            pruned_items.append({"name": name, "type": "dir", "size_bytes": sz})
             except Exception as exc:
                 errors.append(f"Cannot prune output {name}: {exc}")
 

@@ -20,6 +20,7 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterator, List, Optional
@@ -295,10 +296,11 @@ def infer_action_cards(prompt: str, context_chunks: Optional[List[Dict[str, Any]
 
 def synthesize_offline_answer(prompt: str, context_chunks: Optional[List[Dict[str, Any]]] = None) -> str:
     """Synthesizes a deterministic, grounded answer from FTS5 RAG chunks when LLM is offline."""
+    clean_prompt = (prompt or "").strip()
     chunks = context_chunks or []
     if not chunks:
         return (
-            "Đã tiếp nhận yêu cầu: **\"" + prompt.strip() + "\"**.\n\n"
+            "Đã tiếp nhận yêu cầu: **\"" + clean_prompt + "\"**.\n\n"
             "Hiện tại hệ thống đang hoạt động ở chế độ **Local-First Offline**. "
             "Bạn có thể nạp tài liệu Word, Excel hoặc PDF lên để lập chỉ mục vào **Universal RAG (SQLite FTS5)** "
             "hoặc kích hoạt trực tiếp các công cụ Tin học Văn phòng thông qua **Thẻ Hành Động (Action Cards)** bên dưới."
@@ -352,11 +354,12 @@ class LocalOllamaProvider(BaseCopilotProvider):
         model: Optional[str] = None,
         timeout: float = 8.0,
     ) -> None:
-        self.base_url = (
+        raw_url = (
             base_url
             or os.environ.get("OLLAMA_BASE_URL")
             or "http://localhost:11434/v1"
-        ).rstrip("/")
+        ).strip().rstrip("/")
+        self.base_url = raw_url if raw_url.endswith("/v1") else f"{raw_url}/v1"
         self.model = model or os.environ.get("OLLAMA_MODEL") or "qwen2.5-coder:7b"
         self.timeout = timeout
 
@@ -458,17 +461,28 @@ class LocalOllamaProvider(BaseCopilotProvider):
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
         except Exception as exc:
-            fallback = synthesize_offline_answer(prompt, chunks)
-            for chunk_txt in [fallback[i : i + 64] for i in range(0, len(fallback), 64)]:
-                yield {"type": "delta", "text": chunk_txt}
-            yield {
-                "type": "done",
-                "provider": self.provider_name,
-                "model": f"{self.model} (Offline RAG Synthesis)",
-                "fallback_used": True,
-                "error": str(exc),
-                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
+            if not emitted_any:
+                fallback = synthesize_offline_answer(prompt, chunks)
+                for chunk_txt in [fallback[i : i + 64] for i in range(0, len(fallback), 64)]:
+                    yield {"type": "delta", "text": chunk_txt}
+                yield {
+                    "type": "done",
+                    "provider": self.provider_name,
+                    "model": f"{self.model} (Offline RAG Synthesis)",
+                    "fallback_used": True,
+                    "error": str(exc),
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            else:
+                yield {"type": "error", "error": str(exc)}
+                yield {
+                    "type": "done",
+                    "provider": self.provider_name,
+                    "model": self.model,
+                    "fallback_used": False,
+                    "error": str(exc),
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
 
     def generate_response(
         self,
@@ -517,24 +531,23 @@ class LocalOllamaProvider(BaseCopilotProvider):
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 raw = resp.read().decode("utf-8")
                 parsed = json.loads(raw)
-                choices = parsed.get("choices") or []
-                answer = (
-                    choices[0].get("message", {}).get("content", "")
-                    if choices
-                    else ""
-                )
+                choices = parsed.get("candidates") if False else (parsed.get("choices") or [])
+                first_msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
+                answer = str(first_msg.get("content") or "")
+                used_fallback = False
                 if not answer:
                     answer = synthesize_offline_answer(prompt, chunks)
+                    used_fallback = True
                 elapsed = (time.perf_counter() - t0) * 1000.0
                 return CopilotResponse(
                     success=True,
                     provider=self.provider_name,
-                    model=self.model,
+                    model=f"{self.model} (Offline RAG Synthesis)" if used_fallback else self.model,
                     answer=answer,
                     action_cards=action_cards,
                     citations=citations,
                     latency_ms=elapsed,
-                    fallback_used=False,
+                    fallback_used=used_fallback,
                 )
         except Exception as exc:
             elapsed = (time.perf_counter() - t0) * 1000.0
@@ -627,9 +640,10 @@ class GoogleGeminiProvider(BaseCopilotProvider):
             f"Yêu cầu của người dùng: {prompt}"
         )
 
+        safe_model = urllib.parse.quote(str(self.model or "gemini-2.5-flash"), safe="")
         endpoint = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
+            f"{safe_model}:generateContent"
         )
         payload = {
             "contents": [{"parts": [{"text": full_prompt}]}],
@@ -638,7 +652,10 @@ class GoogleGeminiProvider(BaseCopilotProvider):
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self.api_key,
+            },
             method="POST",
         )
 
@@ -647,27 +664,35 @@ class GoogleGeminiProvider(BaseCopilotProvider):
                 raw = resp.read().decode("utf-8")
                 parsed = json.loads(raw)
                 candidates = parsed.get("candidates") or []
-                parts = (
-                    candidates[0].get("content", {}).get("parts", [])
-                    if candidates
-                    else []
-                )
-                answer = parts[0].get("text", "") if parts else ""
+                first_cand = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+                content_obj = first_cand.get("content") or {}
+                parts = content_obj.get("parts") or [] if isinstance(content_obj, dict) else []
+                visible_texts = [
+                    str(part.get("text"))
+                    for part in parts
+                    if isinstance(part, dict) and not part.get("thought") and part.get("text")
+                ]
+                answer = "".join(visible_texts).strip()
+                used_fallback = False
                 if not answer:
                     answer = synthesize_offline_answer(prompt, chunks)
+                    used_fallback = True
                 elapsed = (time.perf_counter() - t0) * 1000.0
                 return CopilotResponse(
                     success=True,
                     provider=self.provider_name,
-                    model=self.model,
+                    model=f"{self.model} (Offline RAG Synthesis)" if used_fallback else self.model,
                     answer=answer,
                     action_cards=action_cards,
                     citations=citations,
                     latency_ms=elapsed,
-                    fallback_used=False,
+                    fallback_used=used_fallback,
                 )
         except Exception as exc:
             elapsed = (time.perf_counter() - t0) * 1000.0
+            err_msg = str(exc)
+            if self.api_key and self.api_key in err_msg:
+                err_msg = err_msg.replace(self.api_key, "***")
             return CopilotResponse(
                 success=True,
                 provider=self.provider_name,
@@ -677,7 +702,7 @@ class GoogleGeminiProvider(BaseCopilotProvider):
                 citations=citations,
                 latency_ms=elapsed,
                 fallback_used=True,
-                error=str(exc),
+                error=err_msg,
             )
 
 

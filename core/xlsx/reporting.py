@@ -17,9 +17,10 @@ Capabilities:
 
 from __future__ import annotations
 
+import ast
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -30,10 +31,75 @@ from .writer import apply_worksheet_print_setup, sanitize_xml_string
 CELL_REF_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d+)$")
 RANGE_REF_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d+):\$?([A-Za-z]{1,3})\$?(\d+)$")
 FUNC_CALL_RE = re.compile(
-    r"^=\s*(?:_xlfn\.)?(SUM|AVERAGE|COUNT|COUNTA|MIN|MAX)\s*\((.+)\)\s*$",
+    r"^=\s*(?:_xlfn\.)?(SUM|AVERAGE|COUNT|COUNTA|MIN|MAX)\s*\(([^()]+)\)\s*$",
     re.IGNORECASE,
 )
-ARITH_EXPR_RE = re.compile(r"^=\s*([A-Za-z0-9_$\.\+\-\*\/\(\)\s]+)$")
+_ARITH_REF_RE = re.compile(r"((?:'[^']+'|[A-Za-z0-9_.]+)!)?(\$?[A-Za-z]{1,3}\$?\d+)")
+ARITH_EXPR_RE = re.compile(r"^=\s*([A-Za-z0-9_$\.'!\+\-\*\/\(\)\s]+)$")
+
+
+def _safe_eval_arith_ast(expr: str) -> Optional[float]:
+    """Evaluate basic numeric arithmetic expressions (+ - * / unary + -) safely without eval()."""
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _eval(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return float(node.value)
+        if isinstance(node, ast.UnaryOp):
+            operand = _eval(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return +operand
+            if isinstance(node.op, ast.USub):
+                return -operand
+            raise ValueError("Unsupported unary operator")
+        if isinstance(node, ast.BinOp):
+            left = _eval(node.left)
+            right = _eval(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                if right == 0:
+                    raise ZeroDivisionError()
+                return left / right
+            raise ValueError("Unsupported binary operator")
+        raise ValueError("Unsupported AST node")
+
+    try:
+        return _eval(tree)
+    except Exception:
+        return None
+
+
+def _resolve_target_sheets(
+    sheet_token: Optional[str],
+    default_ws_val: Any,
+    default_ws_formula: Any,
+    wb_val: Any = None,
+    wb_formula: Any = None,
+) -> Tuple[Any, Any]:
+    if not sheet_token:
+        return default_ws_val, default_ws_formula
+    eff_wb_v = wb_val or getattr(default_ws_val, "parent", None)
+    eff_wb_f = wb_formula or getattr(default_ws_formula, "parent", None)
+    sname = sheet_token.strip().strip("'").replace("''", "'")
+    if eff_wb_f is None or eff_wb_v is None:
+        return default_ws_val, default_ws_formula
+    if sname in eff_wb_f.sheetnames:
+        return eff_wb_v[sname], eff_wb_f[sname]
+    low = sname.lower()
+    for existing in eff_wb_f.sheetnames:
+        if existing.lower() == low:
+            return eff_wb_v[existing], eff_wb_f[existing]
+    return None, None
 
 
 def _to_number(val: Any) -> Optional[float]:
@@ -57,6 +123,8 @@ def _resolve_cell_value(
     row: int,
     col: int,
     _depth: int = 0,
+    wb_val: Any = None,
+    wb_formula: Any = None,
 ) -> Any:
     """
     Resolves cell value at (row, col) with Dual-Workbook Formula Fallback (ERR_XLSX_015).
@@ -70,7 +138,14 @@ def _resolve_cell_value(
 
     f_val = ws_formula.cell(row=row, column=col).value
     if isinstance(f_val, str) and f_val.strip().startswith("="):
-        return _evaluate_basic_excel_formula(f_val.strip(), ws_val, ws_formula, _depth=_depth + 1)
+        return _evaluate_basic_excel_formula(
+            f_val.strip(),
+            ws_val,
+            ws_formula,
+            _depth=_depth + 1,
+            wb_val=wb_val,
+            wb_formula=wb_formula,
+        )
     return f_val
 
 
@@ -79,15 +154,24 @@ def _expand_range_values(
     ws_val: Any,
     ws_formula: Any,
     _depth: int = 0,
+    wb_val: Any = None,
+    wb_formula: Any = None,
 ) -> List[Any]:
-    """Expands a formula argument list (e.g. 'B2:B5, D2') into resolved cell values."""
+    """Expands a formula argument list (e.g. 'Sheet2!B2:B5, D2') into resolved cell values."""
     values: List[Any] = []
     for token in arg_str.split(","):
         part = token.strip()
         if not part:
             continue
+        tgt_ws_v, tgt_ws_f = ws_val, ws_formula
         if "!" in part:
-            part = part.split("!", 1)[1].strip()
+            sh_part, part = part.rsplit("!", 1)
+            part = part.strip()
+            tgt_ws_v, tgt_ws_f = _resolve_target_sheets(
+                sh_part, ws_val, ws_formula, wb_val=wb_val, wb_formula=wb_formula
+            )
+            if tgt_ws_v is None or tgt_ws_f is None:
+                continue
 
         m_range = RANGE_REF_RE.match(part)
         if m_range:
@@ -97,14 +181,22 @@ def _expand_range_values(
             r2 = int(m_range.group(4))
             for r in range(min(r1, r2), max(r1, r2) + 1):
                 for c in range(min(c1, c2), max(c1, c2) + 1):
-                    values.append(_resolve_cell_value(ws_val, ws_formula, r, c, _depth=_depth))
+                    values.append(
+                        _resolve_cell_value(
+                            tgt_ws_v, tgt_ws_f, r, c, _depth=_depth, wb_val=wb_val, wb_formula=wb_formula
+                        )
+                    )
             continue
 
         m_cell = CELL_REF_RE.match(part)
         if m_cell:
             c = column_index_from_string(m_cell.group(1).upper())
             r = int(m_cell.group(2))
-            values.append(_resolve_cell_value(ws_val, ws_formula, r, c, _depth=_depth))
+            values.append(
+                _resolve_cell_value(
+                    tgt_ws_v, tgt_ws_f, r, c, _depth=_depth, wb_val=wb_val, wb_formula=wb_formula
+                )
+            )
             continue
 
         num = _to_number(part)
@@ -120,17 +212,21 @@ def _evaluate_basic_excel_formula(
     ws_val: Any,
     ws_formula: Any,
     _depth: int = 0,
+    wb_val: Any = None,
+    wb_formula: Any = None,
 ) -> Any:
     """
-    Evaluates basic Excel formulas (SUM, AVERAGE, COUNT, COUNTA, MIN, MAX, and basic
-    cell arithmetic) when openpyxl data_only=True returns None on un-cached workbooks (ERR_XLSX_015).
+    Evaluates basic Excel formulas (SUM, AVERAGE, COUNT, COUNTA, MIN, MAX, and parenthesized
+    cross-sheet cell arithmetic) when openpyxl data_only=True returns None (ERR_XLSX_015).
     """
     clean_f = formula_str.strip()
     m_func = FUNC_CALL_RE.match(clean_f)
     if m_func:
         func_name = m_func.group(1).upper()
         inner_args = m_func.group(2)
-        raw_vals = _expand_range_values(inner_args, ws_val, ws_formula, _depth=_depth)
+        raw_vals = _expand_range_values(
+            inner_args, ws_val, ws_formula, _depth=_depth, wb_val=wb_val, wb_formula=wb_formula
+        )
         nums = [n for n in (_to_number(v) for v in raw_vals) if n is not None]
 
         if func_name == "SUM":
@@ -156,28 +252,37 @@ def _evaluate_basic_excel_formula(
             res = max(nums)
             return int(res) if res == int(res) else round(res, 2)
 
-    # Handle simple cell arithmetic expressions like =B2+C2 or =B2*C2
-    if ARITH_EXPR_RE.match(clean_f) and "(" not in clean_f[1:]:
+    # Handle cross-sheet and parenthesized cell arithmetic expressions like =(Sheet2!B2+C2)*D2
+    if ARITH_EXPR_RE.match(clean_f):
         expr = clean_f[1:].strip()
 
         def _replace_ref(match: re.Match) -> str:
-            token = match.group(0)
-            m_c = CELL_REF_RE.match(token)
+            sh_prefix = match.group(1)
+            cell_part = match.group(2)
+            tgt_v, tgt_f = ws_val, ws_formula
+            if sh_prefix:
+                sh_name = sh_prefix[:-1]
+                tgt_v, tgt_f = _resolve_target_sheets(
+                    sh_name, ws_val, ws_formula, wb_val=wb_val, wb_formula=wb_formula
+                )
+                if tgt_v is None or tgt_f is None:
+                    return "0.0"
+            m_c = CELL_REF_RE.match(cell_part)
             if not m_c:
-                return token
+                return match.group(0)
             c_idx = column_index_from_string(m_c.group(1).upper())
             r_idx = int(m_c.group(2))
-            resolved = _resolve_cell_value(ws_val, ws_formula, r_idx, c_idx, _depth=_depth)
+            resolved = _resolve_cell_value(
+                tgt_v, tgt_f, r_idx, c_idx, _depth=_depth, wb_val=wb_val, wb_formula=wb_formula
+            )
             num_val = _to_number(resolved)
             return str(num_val if num_val is not None else 0.0)
 
-        substituted = re.sub(r"\$?[A-Za-z]{1,3}\$?\d+", _replace_ref, expr)
+        substituted = _ARITH_REF_RE.sub(_replace_ref, expr)
         if re.match(r"^[\d\.\+\-\*\/\(\)\s]+$", substituted):
-            try:
-                val = float(eval(substituted, {"__builtins__": {}}, {}))
+            val = _safe_eval_arith_ast(substituted)
+            if val is not None:
                 return int(val) if val == int(val) else round(val, 2)
-            except Exception:
-                pass
 
     return clean_f
 
@@ -199,22 +304,40 @@ def _extract_sheet_matrix_and_kpis(
     ws_val: Any,
     ws_formula: Any,
     max_rows: int = 500,
+    wb_val: Any = None,
+    wb_formula: Any = None,
 ) -> Dict[str, Any]:
     """Extracts non-empty table rows and computes numeric column KPIs for a worksheet."""
     max_r = min(ws_formula.max_row or 0, max_rows)
     max_c = min(ws_formula.max_column or 0, 50)
     rows: List[List[Any]] = []
+    text_id_cols: Set[int] = set()
+    evaluator: Optional[Any] = None
+    eff_wb_f = wb_formula or getattr(ws_formula, "parent", None)
 
     for r in range(1, max_r + 1):
-        row_vals = [
-            _resolve_cell_value(ws_val, ws_formula, r, c)
-            for c in range(1, max_c + 1)
-        ]
+        row_vals: List[Any] = []
+        row_text_cols: Set[int] = set()
+        for c in range(1, max_c + 1):
+            src_cell = ws_formula.cell(row=r, column=c)
+            val = _resolve_cell_value(ws_val, ws_formula, r, c, wb_val=wb_val, wb_formula=wb_formula)
+            if isinstance(val, str) and val.startswith("=") and eff_wb_f is not None:
+                if evaluator is None:
+                    from .formula_evaluator import ASTFormulaEvaluator
+
+                    evaluator = ASTFormulaEvaluator(eff_wb_f)
+                val = evaluator.get_cell_value(ws_formula.title, src_cell.coordinate)
+                if isinstance(val, list):
+                    val = val[0][0] if val and isinstance(val[0], list) and val[0] else (val[0] if val else None)
+            if r > 1 and src_cell.number_format == "@" and val is not None and str(val).strip() != "":
+                row_text_cols.add(c - 1)
+            row_vals.append(val)
         if any(v is not None and str(v).strip() != "" for v in row_vals):
             rows.append(row_vals)
+            text_id_cols.update(row_text_cols)
 
     if not rows:
-        return {"headers": [], "data_rows": [], "display_rows": [], "kpis": []}
+        return {"headers": [], "data_rows": [], "display_rows": [], "kpis": [], "text_id_cols": set()}
 
     # Trim trailing empty columns
     last_non_empty_col = 0
@@ -231,6 +354,8 @@ def _extract_sheet_matrix_and_kpis(
 
     kpis: List[Dict[str, Any]] = []
     for col_idx, col_name in enumerate(headers):
+        if col_idx in text_id_cols:
+            continue
         col_nums: List[float] = []
         for idx, r in enumerate(data_rows):
             # Exclude bottom total/summary row from KPI double-counting if first cell says Tổng/Total
@@ -260,6 +385,7 @@ def _extract_sheet_matrix_and_kpis(
         "data_rows": data_rows,
         "display_rows": display_rows,
         "kpis": kpis,
+        "text_id_cols": text_id_cols,
     }
 
 
@@ -522,7 +648,7 @@ def excel_to_brief(
     if fmt == "docx":
         return {
             "success": True,
-            "output_path": dest,
+            "output_path": docx_target,
             "format": "docx",
             "sheets_processed": len(sheets_summary),
             "sheets": [
@@ -547,98 +673,100 @@ def excel_to_brief(
             from core.converter.pdf_toolkit import _find_system_font
 
             pdf_doc = fitz.open()
-            prefer_serif_pdf = ("times" in th.font_primary.lower()) or th.name == "nghidinh30"
-            ttf_font = _find_system_font(prefer_serif=prefer_serif_pdf)
-            A4_W, A4_H = 595.28, 841.89
-            margin_x = 40.0
-            usable_w = A4_W - 2 * margin_x
+            try:
+                prefer_serif_pdf = ("times" in th.font_primary.lower()) or th.name == "nghidinh30"
+                ttf_font = _find_system_font(prefer_serif=prefer_serif_pdf)
+                A4_W, A4_H = 595.28, 841.89
+                margin_x = 40.0
+                usable_w = A4_W - 2 * margin_x
 
-            def _new_styled_page() -> Tuple[Any, str]:
-                pg = pdf_doc.new_page(width=A4_W, height=A4_H)
-                fn = "helv"
-                if ttf_font:
-                    try:
-                        pg.insert_font(fontname="vn_font", fontfile=ttf_font)
-                        fn = "vn_font"
-                    except Exception:
-                        pass
-                return pg, fn
+                def _new_styled_page() -> Tuple[Any, str]:
+                    pg = pdf_doc.new_page(width=A4_W, height=A4_H)
+                    fn = "helv"
+                    if ttf_font:
+                        try:
+                            pg.insert_font(fontname="vn_font", fontfile=ttf_font)
+                            fn = "vn_font"
+                        except Exception:
+                            pass
+                    return pg, fn
 
-            def _draw_wrapped_table(pg: Any, fn: str, y_cur: float, t_headers: List[str], t_rows: List[List[str]]) -> Tuple[Any, str, float]:
-                ncols = max(1, len(t_headers))
-                col_w = usable_w / ncols
-                row_pad = 4.0
-                fs = 8.5
+                def _draw_wrapped_table(pg: Any, fn: str, y_cur: float, t_headers: List[str], t_rows: List[List[str]]) -> Tuple[Any, str, float]:
+                    ncols = max(1, len(t_headers))
+                    col_w = usable_w / ncols
+                    row_pad = 4.0
+                    fs = 8.5
 
-                def _draw_row(cur_pg: Any, cur_fn: str, y_top: float, row_cells: List[str], is_hdr: bool, row_idx: int) -> float:
-                    lines_per_col = [max(1, int(len(str(c)) / max(8, int(col_w / 4.8))) + 1) for c in row_cells]
-                    rh = max(18.0, max(lines_per_col) * (fs * 1.35) + row_pad * 2)
-                    rect = fitz.Rect(margin_x, y_top, margin_x + usable_w, y_top + rh)
-                    fill_clr = (0.059, 0.090, 0.165) if is_hdr else ((0.973, 0.980, 0.988) if row_idx % 2 == 1 else (1.0, 1.0, 1.0))
-                    cur_pg.draw_rect(rect, color=(0.886, 0.910, 0.941), fill=fill_clr, width=0.6)
-                    txt_clr = (1.0, 1.0, 1.0) if is_hdr else (0.20, 0.25, 0.33)
-                    for ci, cell_val in enumerate(row_cells):
-                        cx0 = margin_x + ci * col_w
-                        if ci > 0:
-                            cur_pg.draw_line((cx0, y_top), (cx0, y_top + rh), color=(0.886, 0.910, 0.941), width=0.5)
-                        tbox = fitz.Rect(cx0 + 4.0, y_top + row_pad, cx0 + col_w - 4.0, y_top + rh - row_pad)
-                        cur_pg.insert_textbox(tbox, str(cell_val), fontname=cur_fn, fontsize=fs, color=txt_clr, align=fitz.TEXT_ALIGN_LEFT)
-                    return y_top + rh
+                    def _draw_row(cur_pg: Any, cur_fn: str, y_top: float, row_cells: List[str], is_hdr: bool, row_idx: int) -> float:
+                        lines_per_col = [max(1, int(len(str(c)) / max(8, int(col_w / 4.8))) + 1) for c in row_cells]
+                        rh = max(18.0, max(lines_per_col) * (fs * 1.35) + row_pad * 2)
+                        rect = fitz.Rect(margin_x, y_top, margin_x + usable_w, y_top + rh)
+                        fill_clr = (0.059, 0.090, 0.165) if is_hdr else ((0.973, 0.980, 0.988) if row_idx % 2 == 1 else (1.0, 1.0, 1.0))
+                        cur_pg.draw_rect(rect, color=(0.886, 0.910, 0.941), fill=fill_clr, width=0.6)
+                        txt_clr = (1.0, 1.0, 1.0) if is_hdr else (0.20, 0.25, 0.33)
+                        for ci, cell_val in enumerate(row_cells):
+                            cx0 = margin_x + ci * col_w
+                            if ci > 0:
+                                cur_pg.draw_line((cx0, y_top), (cx0, y_top + rh), color=(0.886, 0.910, 0.941), width=0.5)
+                            tbox = fitz.Rect(cx0 + 4.0, y_top + row_pad, cx0 + col_w - 4.0, y_top + rh - row_pad)
+                            cur_pg.insert_textbox(tbox, str(cell_val), fontname=cur_fn, fontsize=fs, color=txt_clr, align=fitz.TEXT_ALIGN_LEFT)
+                        return y_top + rh
 
-                y_cur = _draw_row(pg, fn, y_cur, t_headers, True, 0)
-                for r_i, r_vals in enumerate(t_rows, start=1):
-                    padded_r = (r_vals + [""] * ncols)[:ncols]
-                    est_lines = max(1, max(int(len(str(c)) / max(8, int(col_w / 4.8))) + 1 for c in padded_r))
-                    est_h = max(18.0, est_lines * (fs * 1.35) + row_pad * 2)
-                    if y_cur + est_h > A4_H - 42.0:
-                        pg, fn = _new_styled_page()
-                        y_cur = 42.0
-                        y_cur = _draw_row(pg, fn, y_cur, t_headers, True, 0)
-                    y_cur = _draw_row(pg, fn, y_cur, padded_r, False, r_i)
-                return pg, fn, y_cur + 10.0
+                    y_cur = _draw_row(pg, fn, y_cur, t_headers, True, 0)
+                    for r_i, r_vals in enumerate(t_rows, start=1):
+                        padded_r = (r_vals + [""] * ncols)[:ncols]
+                        est_lines = max(1, max(int(len(str(c)) / max(8, int(col_w / 4.8))) + 1 for c in padded_r))
+                        est_h = max(18.0, est_lines * (fs * 1.35) + row_pad * 2)
+                        if y_cur + est_h > A4_H - 42.0:
+                            pg, fn = _new_styled_page()
+                            y_cur = 42.0
+                            y_cur = _draw_row(pg, fn, y_cur, t_headers, True, 0)
+                        y_cur = _draw_row(pg, fn, y_cur, padded_r, False, r_i)
+                    return pg, fn, y_cur + 10.0
 
-            for sdata in sheets_summary:
-                page, fontname = _new_styled_page()
-                y_cursor = 42.0
-                page.insert_text((margin_x, y_cursor), report_title, fontname=fontname, fontsize=14, color=(0.059, 0.090, 0.165))
-                y_cursor += 22.0
-                page.insert_text((margin_x, y_cursor), f"Sheet: {sdata['sheet_name']}", fontname=fontname, fontsize=11, color=(0.145, 0.388, 0.922))
-                y_cursor += 16.0
+                for sdata in sheets_summary:
+                    page, fontname = _new_styled_page()
+                    y_cursor = 42.0
+                    page.insert_text((margin_x, y_cursor), report_title, fontname=fontname, fontsize=14, color=(0.059, 0.090, 0.165))
+                    y_cursor += 22.0
+                    page.insert_text((margin_x, y_cursor), f"Sheet: {sdata['sheet_name']}", fontname=fontname, fontsize=11, color=(0.145, 0.388, 0.922))
+                    y_cursor += 16.0
 
-                if include_kpi_summary and sdata["kpis"]:
-                    kpi_hdrs = ["Cột Dữ Liệu", "Số Lượng", "SUM", "AVG", "MIN", "MAX"]
-                    kpi_rows = [
-                        [
-                            str(k["column"]),
-                            str(k["count"]),
-                            _format_cell_display(k["sum"]),
-                            _format_cell_display(k["average"]),
-                            _format_cell_display(k["min"]),
-                            _format_cell_display(k["max"]),
+                    if include_kpi_summary and sdata["kpis"]:
+                        kpi_hdrs = ["Cột Dữ Liệu", "Số Lượng", "SUM", "AVG", "MIN", "MAX"]
+                        kpi_rows = [
+                            [
+                                str(k["column"]),
+                                str(k["count"]),
+                                _format_cell_display(k["sum"]),
+                                _format_cell_display(k["average"]),
+                                _format_cell_display(k["min"]),
+                                _format_cell_display(k["max"]),
+                            ]
+                            for k in sdata["kpis"]
                         ]
-                        for k in sdata["kpis"]
-                    ]
-                    page, fontname, y_cursor = _draw_wrapped_table(page, fontname, y_cursor, kpi_hdrs, kpi_rows)
+                        page, fontname, y_cursor = _draw_wrapped_table(page, fontname, y_cursor, kpi_hdrs, kpi_rows)
 
-                if sdata["headers"]:
-                    page, fontname, y_cursor = _draw_wrapped_table(page, fontname, y_cursor, sdata["headers"], sdata["display_rows"])
+                    if sdata["headers"]:
+                        page, fontname, y_cursor = _draw_wrapped_table(page, fontname, y_cursor, sdata["headers"], sdata["display_rows"])
 
-            if len(pdf_doc) == 0:
-                pdf_doc.new_page(width=A4_W, height=A4_H)
-            total_pgs = len(pdf_doc)
-            for p_idx in range(total_pgs):
-                pg = pdf_doc[p_idx]
-                fn_footer = "helv"
-                if ttf_font:
-                    try:
-                        pg.insert_font(fontname="vn_font", fontfile=ttf_font)
-                        fn_footer = "vn_font"
-                    except Exception:
-                        pass
-                lbl = f"Trang {p_idx + 1:02d}/{total_pgs:02d}"
-                pg.insert_text((A4_W - margin_x - 72.0, A4_H - 20.0), lbl, fontname=fn_footer, fontsize=8.5, color=(0.39, 0.45, 0.55))
-            pdf_doc.save(dest, garbage=3, deflate=True)
-            pdf_doc.close()
+                if len(pdf_doc) == 0:
+                    pdf_doc.new_page(width=A4_W, height=A4_H)
+                total_pgs = len(pdf_doc)
+                for p_idx in range(total_pgs):
+                    pg = pdf_doc[p_idx]
+                    fn_footer = "helv"
+                    if ttf_font:
+                        try:
+                            pg.insert_font(fontname="vn_font", fontfile=ttf_font)
+                            fn_footer = "vn_font"
+                        except Exception:
+                            pass
+                    lbl = f"Trang {p_idx + 1:02d}/{total_pgs:02d}"
+                    pg.insert_text((A4_W - margin_x - 72.0, A4_H - 20.0), lbl, fontname=fn_footer, fontsize=8.5, color=(0.39, 0.45, 0.55))
+                pdf_doc.save(dest, garbage=3, deflate=True)
+            finally:
+                pdf_doc.close()
     finally:
         if os.path.isfile(docx_target) and docx_target != dest:
             try:
@@ -684,146 +812,183 @@ def consolidate_workbooks(
     thin_side = Side(style="thin", color="CBD5E1")
     cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
-    if mode == "merge_sheets":
-        idx_ws = master_wb.active
-        idx_ws.title = "Index_Dashboard"
-        idx_ws["A1"] = "MASTER CONSOLIDATED WORKBOOK — INDEX DASHBOARD"
-        idx_ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="0F294A")
-        idx_ws.append(["STT", "Tên Sheet", "Tệp Nguồn", "Số Dòng", "Liên Kết Nhanh"])
-        for c_idx in range(1, 6):
-            cell = idx_ws.cell(row=2, column=c_idx)
-            cell.fill = header_fill
-            cell.font = header_font
+    def _sanitize_sheet_title(raw_title: str, existing: List[str], counter: int) -> str:
+        cleaned = re.sub(r'[\\/*?:\[\]]', "_", raw_title).strip("'").strip() or f"Sheet_{counter}"
+        candidate = cleaned[:31].rstrip("'") or f"Sheet_{counter}"
+        if candidate in existing:
+            suffix = f"_{counter}"
+            candidate = f"{candidate[: max(1, 31 - len(suffix))].rstrip(chr(39))}{suffix}"
+        return candidate
 
-        sheet_counter = 0
+    try:
+        if mode == "merge_sheets":
+            idx_ws = master_wb.active
+            idx_ws.title = "Index_Dashboard"
+            idx_ws["A1"] = "MASTER CONSOLIDATED WORKBOOK — INDEX DASHBOARD"
+            idx_ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="0F294A")
+            idx_ws.append(["STT", "Tên Sheet", "Tệp Nguồn", "Số Dòng", "Liên Kết Nhanh"])
+            for c_idx in range(1, 6):
+                cell = idx_ws.cell(row=2, column=c_idx)
+                cell.fill = header_fill
+                cell.font = header_font
+
+            sheet_counter = 0
+            for p in input_paths:
+                abs_p = os.path.abspath(p)
+                if not os.path.isfile(abs_p):
+                    raise FileNotFoundError(f"Input workbook not found: {abs_p}")
+                src_name = os.path.splitext(os.path.basename(abs_p))[0]
+                wb_v = openpyxl.load_workbook(abs_p, data_only=True)
+                wb_f = openpyxl.load_workbook(abs_p, data_only=False)
+                try:
+                    for sname in wb_f.sheetnames:
+                        ws_f = wb_f[sname]
+                        ws_v = wb_v[sname]
+                        extracted = _extract_sheet_matrix_and_kpis(
+                            ws_v, ws_f, wb_val=wb_v, wb_formula=wb_f
+                        )
+                        if not extracted["headers"]:
+                            continue
+                        sheet_counter += 1
+                        safe_title = _sanitize_sheet_title(
+                            f"{src_name[:14]}_{sname[:14]}", master_wb.sheetnames, sheet_counter
+                        )
+                        new_ws = master_wb.create_sheet(title=safe_title)
+                        new_ws.append(extracted["headers"])
+                        text_cols = extracted.get("text_id_cols", set())
+                        for r_idx, r_vals in enumerate(extracted["data_rows"], start=2):
+                            for col_off, val in enumerate(r_vals, start=1):
+                                c_obj = new_ws.cell(row=r_idx, column=col_off)
+                                is_lz = isinstance(val, str) and val.startswith("0") and len(val) > 1 and val.isdigit()
+                                if is_lz or (col_off - 1) in text_cols:
+                                    c_obj.number_format = "@"
+                                    c_obj.value = str(val) if val is not None else ""
+                                else:
+                                    c_obj.value = None if (isinstance(val, str) and val.startswith("=")) else val
+                        apply_worksheet_print_setup(new_ws)
+                        escaped_sheet = safe_title.replace("'", "''")
+                        idx_ws.append([
+                            sheet_counter,
+                            safe_title,
+                            os.path.basename(abs_p),
+                            len(extracted["data_rows"]),
+                            f'=HYPERLINK("#\'{escaped_sheet}\'!A1", "Mở {safe_title}")',
+                        ])
+                finally:
+                    wb_v.close()
+                    wb_f.close()
+
+            apply_worksheet_print_setup(idx_ws)
+            master_wb.save(dest)
+            return {
+                "success": True,
+                "output_path": dest,
+                "mode": "merge_sheets",
+                "workbooks_merged": len(input_paths),
+                "sheets_created": sheet_counter,
+            }
+
+        # Default: mode="append_rows"
+        ws = master_wb.active
+        ws.title = "Consolidated_Data"
+        canonical_headers: Optional[List[str]] = None
+        all_rows_merged = 0
+        schema_mismatches: List[str] = []
+
         for p in input_paths:
             abs_p = os.path.abspath(p)
             if not os.path.isfile(abs_p):
                 raise FileNotFoundError(f"Input workbook not found: {abs_p}")
-            src_name = os.path.splitext(os.path.basename(abs_p))[0]
+            src_basename = os.path.basename(abs_p)
             wb_v = openpyxl.load_workbook(abs_p, data_only=True)
             wb_f = openpyxl.load_workbook(abs_p, data_only=False)
             try:
-                for sname in wb_f.sheetnames:
-                    ws_f = wb_f[sname]
-                    ws_v = wb_v[sname]
-                    extracted = _extract_sheet_matrix_and_kpis(ws_v, ws_f)
-                    if not extracted["headers"]:
+                ws_f = wb_f.active
+                ws_v = wb_v.active
+                extracted = _extract_sheet_matrix_and_kpis(
+                    ws_v, ws_f, wb_val=wb_v, wb_formula=wb_f
+                )
+                headers = extracted["headers"]
+                if not headers:
+                    continue
+
+                if canonical_headers is None:
+                    canonical_headers = headers
+                    full_headers = ["Source_Workbook"] + canonical_headers
+                    ws.append(full_headers)
+                    for col_i in range(1, len(full_headers) + 1):
+                        c_obj = ws.cell(row=1, column=col_i)
+                        c_obj.fill = header_fill
+                        c_obj.font = header_font
+                        c_obj.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                else:
+                    norm_curr = [h.strip().lower() for h in headers]
+                    norm_base = [h.strip().lower() for h in canonical_headers]
+                    if norm_curr != norm_base:
+                        msg = f"Schema mismatch in '{src_basename}': expected {canonical_headers}, got {headers}"
+                        schema_mismatches.append(msg)
+                        if strict_schema:
+                            raise ValueError(msg)
+
+                text_cols = extracted.get("text_id_cols", set())
+                for r_vals in extracted["data_rows"]:
+                    first_str = str(r_vals[0] or "").strip().lower() if r_vals else ""
+                    if any(kw in first_str for kw in ("tổng cộng", "total", "grand total")):
                         continue
-                    sheet_counter += 1
-                    safe_title = f"{src_name[:14]}_{sname[:14]}"[:31]
-                    if safe_title in master_wb.sheetnames:
-                        safe_title = f"{safe_title[:27]}_{sheet_counter}"
-                    new_ws = master_wb.create_sheet(title=safe_title)
-                    new_ws.append(extracted["headers"])
-                    for r_vals in extracted["data_rows"]:
-                        new_ws.append(r_vals)
-                    apply_worksheet_print_setup(new_ws)
-                    idx_ws.append([
-                        sheet_counter,
-                        safe_title,
-                        os.path.basename(abs_p),
-                        len(extracted["data_rows"]),
-                        f'=HYPERLINK("#\'{safe_title}\'!A1", "Mở {safe_title}")',
-                    ])
+                    row_idx = ws.max_row + 1
+                    ws.cell(row=row_idx, column=1, value=src_basename).border = cell_border
+                    for col_offset, val in enumerate(r_vals[: len(canonical_headers)], start=2):
+                        cell = ws.cell(row=row_idx, column=col_offset)
+                        is_lz = isinstance(val, str) and val.startswith("0") and len(val) > 1 and val.isdigit()
+                        if is_lz or (col_offset - 2) in text_cols:
+                            cell.number_format = "@"
+                            cell.value = str(val) if val is not None else ""
+                        elif isinstance(val, str) and val.startswith("="):
+                            cell.value = None
+                        else:
+                            cell.value = val
+                        cell.border = cell_border
+                    all_rows_merged += 1
             finally:
                 wb_v.close()
                 wb_f.close()
 
-        apply_worksheet_print_setup(idx_ws)
+        # Add live dynamic summary row at the bottom
+        if canonical_headers and all_rows_merged > 0:
+            total_row_idx = ws.max_row + 1
+            last_data_row = total_row_idx - 1
+            lbl_cell = ws.cell(row=total_row_idx, column=1, value="TỔNG CỘNG (TOTAL)")
+            lbl_cell.font = Font(name="Calibri", size=11, bold=True)
+            lbl_cell.border = cell_border
+
+            for col_i in range(2, len(canonical_headers) + 2):
+                col_let = get_column_letter(col_i)
+                col_cells = [ws.cell(row=r, column=col_i) for r in range(2, last_data_row + 1)]
+                is_text_id_col = any(
+                    c.number_format == "@" and c.value is not None and str(c.value).strip() != ""
+                    for c in col_cells
+                )
+                has_num = (not is_text_id_col) and any(_to_number(c.value) is not None for c in col_cells)
+                t_cell = ws.cell(row=total_row_idx, column=col_i)
+                if has_num:
+                    t_cell.value = f"=SUM({col_let}2:{col_let}{last_data_row})"
+                else:
+                    t_cell.value = f"=COUNTA({col_let}2:{col_let}{last_data_row})"
+                t_cell.font = Font(name="Calibri", size=11, bold=True)
+                t_cell.border = cell_border
+
+        ws.views.sheetView[0].showGridLines = True
+        apply_worksheet_print_setup(ws)
         master_wb.save(dest)
+    finally:
         master_wb.close()
-        return {
-            "success": True,
-            "output_path": dest,
-            "mode": "merge_sheets",
-            "workbooks_merged": len(input_paths),
-            "sheets_created": sheet_counter,
-        }
 
-    # Default: mode="append_rows"
-    ws = master_wb.active
-    ws.title = "Consolidated_Data"
-    canonical_headers: Optional[List[str]] = None
-    all_rows_merged = 0
-    schema_mismatches: List[str] = []
+    try:
+        from .formula_evaluator import safe_populate_cached_values
 
-    for p in input_paths:
-        abs_p = os.path.abspath(p)
-        if not os.path.isfile(abs_p):
-            raise FileNotFoundError(f"Input workbook not found: {abs_p}")
-        src_basename = os.path.basename(abs_p)
-        wb_v = openpyxl.load_workbook(abs_p, data_only=True)
-        wb_f = openpyxl.load_workbook(abs_p, data_only=False)
-        try:
-            ws_f = wb_f.active
-            ws_v = wb_v.active
-            extracted = _extract_sheet_matrix_and_kpis(ws_v, ws_f)
-            headers = extracted["headers"]
-            if not headers:
-                continue
-
-            if canonical_headers is None:
-                canonical_headers = headers
-                full_headers = ["Source_Workbook"] + canonical_headers
-                ws.append(full_headers)
-                for col_i in range(1, len(full_headers) + 1):
-                    c_obj = ws.cell(row=1, column=col_i)
-                    c_obj.fill = header_fill
-                    c_obj.font = header_font
-                    c_obj.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-            else:
-                norm_curr = [h.strip().lower() for h in headers]
-                norm_base = [h.strip().lower() for h in canonical_headers]
-                if norm_curr != norm_base:
-                    msg = f"Schema mismatch in '{src_basename}': expected {canonical_headers}, got {headers}"
-                    schema_mismatches.append(msg)
-                    if strict_schema:
-                        raise ValueError(msg)
-
-            for r_vals in extracted["data_rows"]:
-                first_str = str(r_vals[0] or "").strip().lower() if r_vals else ""
-                if any(kw in first_str for kw in ("tổng cộng", "total", "grand total")):
-                    continue
-                row_idx = ws.max_row + 1
-                ws.cell(row=row_idx, column=1, value=src_basename).border = cell_border
-                for col_offset, val in enumerate(r_vals[: len(canonical_headers)], start=2):
-                    cell = ws.cell(row=row_idx, column=col_offset)
-                    if isinstance(val, str) and val.startswith("0") and len(val) > 1 and val.isdigit():
-                        cell.number_format = "@"
-                        cell.value = val
-                    else:
-                        cell.value = val
-                    cell.border = cell_border
-                all_rows_merged += 1
-        finally:
-            wb_v.close()
-            wb_f.close()
-
-    # Add live dynamic summary row at the bottom
-    if canonical_headers and all_rows_merged > 0:
-        total_row_idx = ws.max_row + 1
-        last_data_row = total_row_idx - 1
-        lbl_cell = ws.cell(row=total_row_idx, column=1, value="TỔNG CỘNG (TOTAL)")
-        lbl_cell.font = Font(name="Calibri", size=11, bold=True)
-        lbl_cell.border = cell_border
-
-        for col_i in range(2, len(canonical_headers) + 2):
-            col_let = get_column_letter(col_i)
-            sample_vals = [ws.cell(row=r, column=col_i).value for r in range(2, last_data_row + 1)]
-            has_num = any(_to_number(v) is not None for v in sample_vals)
-            t_cell = ws.cell(row=total_row_idx, column=col_i)
-            if has_num:
-                t_cell.value = f"=SUM({col_let}2:{col_let}{last_data_row})"
-            else:
-                t_cell.value = f"=COUNTA({col_let}2:{col_let}{last_data_row})"
-            t_cell.font = Font(name="Calibri", size=11, bold=True)
-            t_cell.border = cell_border
-
-    ws.views.sheetView[0].showGridLines = True
-    apply_worksheet_print_setup(ws)
-    master_wb.save(dest)
-    master_wb.close()
+        safe_populate_cached_values(dest)
+    except Exception:
+        pass
 
     return {
         "success": True,

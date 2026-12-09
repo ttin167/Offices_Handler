@@ -241,33 +241,54 @@ def flatten_and_sanitize_pdf(
         os.makedirs(out_dir, exist_ok=True)
 
     if strict_raster:
-        # Strict Raster Flattening: Render each page to image and rebuild PDF
+        # Strict Raster Flattening: Render each page to image and rebuild PDF via staging file
         src_doc = fitz.open(src)
         new_doc = fitz.open()
-        matrix = fitz.Matrix(raster_dpi / 72.0, raster_dpi / 72.0)
+        staged_tmp: Optional[str] = None
+        try:
+            matrix = fitz.Matrix(raster_dpi / 72.0, raster_dpi / 72.0)
 
-        for pno in range(len(src_doc)):
-            page = src_doc[pno]
-            pw, ph = page.rect.width, page.rect.height
-            pix = page.get_pixmap(matrix=matrix, alpha=False)
-            img_bytes = pix.tobytes("png")
+            for pno in range(len(src_doc)):
+                page = src_doc[pno]
+                pw, ph = page.rect.width, page.rect.height
+                pix = page.get_pixmap(matrix=matrix, alpha=False)
+                img_bytes = pix.tobytes("png")
 
-            new_page = new_doc.new_page(width=pw, height=ph)
-            new_page.insert_image(fitz.Rect(0, 0, pw, ph), stream=img_bytes)
+                new_page = new_doc.new_page(width=pw, height=ph)
+                new_page.insert_image(fitz.Rect(0, 0, pw, ph), stream=img_bytes)
 
-        src_doc.close()
+            if sanitize_metadata:
+                new_doc.set_metadata({})
+                try:
+                    new_doc.del_xml_metadata()
+                except Exception:
+                    pass
+                new_doc.scrub(attached_files=True, clean_pages=True, embedded_files=True, metadata=True, xml_metadata=True)
 
-        if sanitize_metadata:
-            new_doc.set_metadata({})
+            total_pages = len(new_doc)
+            fd_r, staged_tmp = tempfile.mkstemp(prefix=".flat_raster_", suffix=".pdf", dir=out_dir or ".")
+            os.close(fd_r)
+            new_doc.save(staged_tmp, garbage=4, deflate=True)
+        finally:
             try:
-                new_doc.del_xml_metadata()
+                src_doc.close()
             except Exception:
                 pass
-            new_doc.scrub(attached_files=True, clean_pages=True, embedded_files=True, metadata=True, xml_metadata=True)
+            try:
+                new_doc.close()
+            except Exception:
+                pass
 
-        new_doc.save(dest, garbage=4, deflate=True)
-        total_pages = len(new_doc)
-        new_doc.close()
+        try:
+            os.replace(staged_tmp, dest)
+            staged_tmp = None
+        finally:
+            if staged_tmp and os.path.exists(staged_tmp):
+                try:
+                    os.remove(staged_tmp)
+                except OSError:
+                    pass
+
         return {
             "success": True,
             "output_path": dest,
@@ -277,26 +298,43 @@ def flatten_and_sanitize_pdf(
             "sanitized": sanitize_metadata,
         }
 
-    # Vector Flattening Mode
+    # Vector Flattening Mode (staged save for safe src == dest operation)
     doc = fitz.open(src)
+    staged_tmp = None
+    try:
+        if flatten_vector:
+            try:
+                doc.bake(annots=True, widgets=True)
+            except Exception as e:
+                raise RuntimeError(f"Failed to flatten PDF vectors/widgets (doc.bake): {e}") from e
 
-    if flatten_vector:
-        try:
-            doc.bake(annots=True, widgets=True)
-        except Exception as e:
-            print(f"[WARN] doc.bake failed, falling back: {e}")
+        if sanitize_metadata:
+            doc.set_metadata({})
+            try:
+                doc.del_xml_metadata()
+            except Exception:
+                pass
+            doc.scrub(attached_files=True, clean_pages=True, embedded_files=True, metadata=True, xml_metadata=True)
 
-    if sanitize_metadata:
-        doc.set_metadata({})
+        total_pages = len(doc)
+        fd_v, staged_tmp = tempfile.mkstemp(prefix=".flat_vec_", suffix=".pdf", dir=out_dir or ".")
+        os.close(fd_v)
+        doc.save(staged_tmp, garbage=4, deflate=True)
+    finally:
         try:
-            doc.del_xml_metadata()
+            doc.close()
         except Exception:
             pass
-        doc.scrub(attached_files=True, clean_pages=True, embedded_files=True, metadata=True, xml_metadata=True)
 
-    doc.save(dest, garbage=4, deflate=True)
-    total_pages = len(doc)
-    doc.close()
+    try:
+        os.replace(staged_tmp, dest)
+        staged_tmp = None
+    finally:
+        if staged_tmp and os.path.exists(staged_tmp):
+            try:
+                os.remove(staged_tmp)
+            except OSError:
+                pass
 
     return {
         "success": True,
@@ -329,51 +367,54 @@ def _build_pkcs7_signature_hex(
     pfx_path: str,
     pfx_password: Optional[str],
     target_hex_len: int,
-) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+) -> Tuple[str, Optional[str], Optional[str]]:
     """
     Sign `signed_bytes` using a PKCS#12 (.pfx/.p12) private key and X.509 certificate,
     producing a padded hex string of DER-encoded PKCS#7 detached SignedData.
-    Returns (sig_hex_padded, cert_subject, cert_serial) or (None, None, None) on fallback.
+    Fails closed by raising explicit exceptions rather than silently downgrading.
     """
     if not pfx_path or not os.path.isfile(os.path.abspath(pfx_path)):
-        return None, None, None
+        raise FileNotFoundError(
+            f"PKCS#12 (.pfx/.p12) certificate file not found: {pfx_path!r}"
+        )
 
     try:
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.serialization import pkcs12, pkcs7
         from cryptography.x509.oid import NameOID
-    except ImportError:
-        return None, None, None
+    except ImportError as exc:
+        raise RuntimeError(
+            "cryptography library is required for PKCS#7 X.509 signing with pfx_path."
+        ) from exc
 
-    try:
-        with open(os.path.abspath(pfx_path), "rb") as pf:
-            pfx_data = pf.read()
-        pwd_bytes = pfx_password.encode("utf-8") if pfx_password else None
-        private_key, certificate, _ = pkcs12.load_key_and_certificates(pfx_data, pwd_bytes)
-        if private_key is None or certificate is None:
-            return None, None, None
-
-        cert_serial = format(certificate.serial_number, "X")
-        cn_attrs = certificate.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-        cert_subject = str(cn_attrs[0].value) if cn_attrs else None
-
-        der_sig = (
-            pkcs7.PKCS7SignatureBuilder()
-            .set_data(signed_bytes)
-            .add_signer(certificate, private_key, hashes.SHA256())
-            .sign(
-                serialization.Encoding.DER,
-                [pkcs7.PKCS7Options.DetachedSignature, pkcs7.PKCS7Options.Binary],
-            )
+    with open(os.path.abspath(pfx_path), "rb") as pf:
+        pfx_data = pf.read()
+    pwd_bytes = pfx_password.encode("utf-8") if pfx_password else None
+    private_key, certificate, _ = pkcs12.load_key_and_certificates(pfx_data, pwd_bytes)
+    if private_key is None or certificate is None:
+        raise ValueError(
+            "PKCS#12 (.pfx/.p12) file does not contain both a private key and signing certificate."
         )
-        hex_sig = der_sig.hex().upper()
-        if len(hex_sig) > target_hex_len:
-            raise ValueError(
-                f"PKCS#7 DER payload ({len(hex_sig)} hex chars) exceeds reserved buffer ({target_hex_len})."
-            )
-        return hex_sig.ljust(target_hex_len, "0"), cert_subject, cert_serial
-    except Exception:
-        return None, None, None
+
+    cert_serial = format(certificate.serial_number, "X")
+    cn_attrs = certificate.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    cert_subject = str(cn_attrs[0].value) if cn_attrs else None
+
+    der_sig = (
+        pkcs7.PKCS7SignatureBuilder()
+        .set_data(signed_bytes)
+        .add_signer(certificate, private_key, hashes.SHA256())
+        .sign(
+            serialization.Encoding.DER,
+            [pkcs7.PKCS7Options.DetachedSignature, pkcs7.PKCS7Options.Binary],
+        )
+    )
+    hex_sig = der_sig.hex().upper()
+    if len(hex_sig) > target_hex_len:
+        raise ValueError(
+            f"PKCS#7 DER payload ({len(hex_sig)} hex chars) exceeds reserved buffer ({target_hex_len})."
+        )
+    return hex_sig.ljust(target_hex_len, "0"), cert_subject, cert_serial
 
 
 def _patch_pdf_signature_byterange(
@@ -450,11 +491,18 @@ def _patch_pdf_signature_byterange(
         pkcs7_hex, cert_subj, cert_ser = _build_pkcs7_signature_hex(
             signed_bytes, pfx_path, pfx_password, target_hex_len
         )
-        if pkcs7_hex:
-            sig_mode = "pkcs7_x509"
+        if not pkcs7_hex:
+            raise RuntimeError(
+                "PKCS#7 X.509 signing returned empty payload; refusing to downgrade to HMAC seal."
+            )
+        sig_mode = "pkcs7_x509"
 
     if pkcs7_hex:
         payload_hex = pkcs7_hex
+    elif pfx_path:
+        raise RuntimeError(
+            "PKCS#7 X.509 signing did not produce a detached signature; refusing HMAC downgrade."
+        )
     else:
         seal_key = seal_key_seed.encode("utf-8")
         hmac_sig = hmac.new(seal_key, signed_bytes, hashlib.sha256).hexdigest().upper()
@@ -580,7 +628,13 @@ def _verify_sig_byterange_integrity(
                         "computed_sha256": actual_sha256,
                     }
             except Exception:
-                pass
+                return {
+                    "byte_range": br_vals,
+                    "integrity_verified": False,
+                    "tamper_detected": False,
+                    "verification_mode": "pkcs7_win_cryptoapi_error",
+                    "computed_sha256": actual_sha256,
+                }
 
         try:
             from cryptography.hazmat.primitives.serialization import pkcs7
@@ -588,9 +642,9 @@ def _verify_sig_byterange_integrity(
             certs = pkcs7.load_der_pkcs7_certificates(der_bytes)
             return {
                 "byte_range": br_vals,
-                "integrity_verified": len(certs) > 0,
+                "integrity_verified": False,
                 "tamper_detected": False,
-                "verification_mode": "pkcs7_cms_loaded",
+                "verification_mode": "pkcs7_crypto_verification_unavailable",
                 "embedded_certs": len(certs),
                 "computed_sha256": actual_sha256,
             }
@@ -685,6 +739,57 @@ def append_pdf_dss_dictionary(
     }
 
 
+def _escape_pdf_literal(val: str) -> str:
+    """Escape backslashes and parentheses inside a PDF literal string `(...)`."""
+    return (
+        str(val or "")
+        .replace("\\", "\\\\")
+        .replace("(", "\\(")
+        .replace(")", "\\)")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
+
+
+def _attach_sig_to_acroform(doc: "fitz.Document", cat_xref: int, sig_xref: int) -> None:
+    """Attach sig_xref into Catalog /AcroForm /Fields while preserving existing form fields/signatures."""
+    sig_ref = f"{sig_xref} 0 R"
+    ac_type, ac_val = doc.xref_get_key(cat_xref, "AcroForm")
+    if ac_type == "null":
+        doc.xref_set_key(cat_xref, "AcroForm", f"<< /SigFlags 3 /Fields [{sig_ref}] >>")
+        return
+
+    acro_host_xref = cat_xref
+    fields_key = "AcroForm/Fields"
+    sigflags_key = "AcroForm/SigFlags"
+    if ac_type == "xref":
+        m_ref = re.match(r"(\d+)\s+0\s+R", ac_val.strip())
+        if m_ref:
+            acro_host_xref = int(m_ref.group(1))
+            fields_key = "Fields"
+            sigflags_key = "SigFlags"
+
+    existing_refs: List[str] = []
+    try:
+        f_type, f_val = doc.xref_get_key(acro_host_xref, fields_key)
+        if f_type == "xref":
+            m_f = re.match(r"(\d+)\s+0\s+R", f_val.strip())
+            if m_f:
+                f_val = doc.xref_object(int(m_f.group(1)), compressed=False)
+                f_type = "array"
+        if f_type == "array" and f_val:
+            for m_item in re.finditer(r"\d+\s+0\s+R", f_val):
+                existing_refs.append(m_item.group(0))
+    except Exception:
+        existing_refs = []
+
+    if sig_ref not in existing_refs:
+        existing_refs.append(sig_ref)
+
+    doc.xref_set_key(acro_host_xref, sigflags_key, "3")
+    doc.xref_set_key(acro_host_xref, fields_key, f"[{' '.join(existing_refs)}]")
+
+
 def crypto_sign_pdf(
     pdf_path: Optional[str] = None,
     output_path: Optional[str] = None,
@@ -755,142 +860,173 @@ def crypto_sign_pdf(
             cert_subject = str(cert_meta["subject"])
         if cert_meta.get("serial"):
             cert_serial = str(cert_meta["serial"])
-    elif pfx_path and os.path.isfile(os.path.abspath(pfx_path)):
+    elif pfx_path:
+        pfx_abs = os.path.abspath(pfx_path)
+        if not os.path.isfile(pfx_abs):
+            raise FileNotFoundError(
+                f"PKCS#12 (.pfx/.p12) certificate file not found: {pfx_path!r}"
+            )
         try:
             from cryptography.hazmat.primitives import serialization as _crypto_ser
             from cryptography.hazmat.primitives.serialization import pkcs12
             from cryptography.x509.oid import NameOID
+        except ImportError as exc:
+            raise RuntimeError(
+                "cryptography library is required for PKCS#7 X.509 signing with pfx_path."
+            ) from exc
 
-            with open(os.path.abspath(pfx_path), "rb") as pf:
-                pfx_data = pf.read()
-            pwd_bytes = pfx_password.encode("utf-8") if pfx_password else None
-            pk, cert, extra_certs = pkcs12.load_key_and_certificates(pfx_data, pwd_bytes)
-            if pk is not None and cert is not None:
-                has_pfx_crypto = True
-                ltv_certs_der.append(cert.public_bytes(_crypto_ser.Encoding.DER))
-                for ca_cert in (extra_certs or []):
-                    ltv_certs_der.append(ca_cert.public_bytes(_crypto_ser.Encoding.DER))
-                cert_serial = format(cert.serial_number, "X")
-                cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-                if cn_attrs:
-                    cert_subject = str(cn_attrs[0].value)
-        except Exception:
-            has_pfx_crypto = False
+        with open(pfx_abs, "rb") as pf:
+            pfx_data = pf.read()
+        pwd_bytes = pfx_password.encode("utf-8") if pfx_password else None
+        pk, cert, extra_certs = pkcs12.load_key_and_certificates(pfx_data, pwd_bytes)
+        if pk is None or cert is None:
+            raise ValueError(
+                "PKCS#12 (.pfx/.p12) file does not contain both a private key and signing certificate."
+            )
+        has_pfx_crypto = True
+        ltv_certs_der.append(cert.public_bytes(_crypto_ser.Encoding.DER))
+        for ca_cert in (extra_certs or []):
+            ltv_certs_der.append(ca_cert.public_bytes(_crypto_ser.Encoding.DER))
+        cert_serial = format(cert.serial_number, "X")
+        cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        if cn_attrs:
+            cert_subject = str(cn_attrs[0].value)
 
     subfilter = "/adbe.pkcs7.detached" if (has_pfx_crypto or has_token_crypto) else "/ETSI.CAdES.detached"
     reserved_hex_len = 32768 if (has_pfx_crypto or has_token_crypto) else 256
     # Use a fixed unique non-all-zero sentinel inside <...> so find() always locates the signature Contents slot
     sentinel_hex = ("A9" * (reserved_hex_len // 2)).encode("ascii")
 
+    # Open and sign PDF safely with guaranteed doc handle cleanup
     doc = fitz.open(src)
-    total_pages = len(doc)
-    target_pnos = _resolve_signature_pages(page, total_pages)
-    target_pno = target_pnos[0] if target_pnos else (total_pages - 1)
-    pdf_page = doc[target_pno]
+    dest_abs = os.path.abspath(dest)
+    dest_dir = os.path.dirname(dest_abs) or "."
+    os.makedirs(dest_dir, exist_ok=True)
+    tmp_fd, tmp_dest = tempfile.mkstemp(prefix=".signing_", suffix=".pdf", dir=dest_dir)
+    os.close(tmp_fd)
+    try:
+        total_pages = len(doc)
+        target_pnos = _resolve_signature_pages(page, total_pages)
+        target_pno = target_pnos[0] if target_pnos else (total_pages - 1)
+        pdf_page = doc[target_pno]
 
-    vw, vh = pdf_page.rect.width, pdf_page.rect.height
-    if rect and len(rect) == 4:
-        v_rect = fitz.Rect(float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
-    else:
-        v_rect = fitz.Rect(vw * 0.56, vh * 0.78, vw * 0.94, vh * 0.92)
+        vw, vh = pdf_page.rect.width, pdf_page.rect.height
+        if rect and len(rect) == 4:
+            v_rect = fitz.Rect(float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+        else:
+            v_rect = fitz.Rect(vw * 0.56, vh * 0.78, vw * 0.94, vh * 0.92)
 
-    rot = pdf_page.rotation
-    target_rect = v_rect * pdf_page.derotation_matrix if rot != 0 else v_rect
-    insert_rot = rot if rot != 0 else 0
+        rot = pdf_page.rotation
+        target_rect = v_rect * pdf_page.derotation_matrix if rot != 0 else v_rect
+        insert_rot = rot if rot != 0 else 0
 
-    # Draw visual cryptographic seal box
-    shape = pdf_page.new_shape()
-    shape.draw_rect(target_rect)
-    shape.finish(color=(0.06, 0.46, 0.28), fill=(0.95, 0.99, 0.97), width=1.2)
-    shape.commit(overlay=True)
+        # Draw visual cryptographic seal box
+        shape = pdf_page.new_shape()
+        shape.draw_rect(target_rect)
+        shape.finish(color=(0.06, 0.46, 0.28), fill=(0.95, 0.99, 0.97), width=1.2)
+        shape.commit(overlay=True)
 
-    if stamp_image and os.path.isfile(os.path.abspath(stamp_image)):
-        img_rect = fitz.Rect(
-            target_rect.x0 + 4,
-            target_rect.y0 + 4,
-            target_rect.x0 + (target_rect.width * 0.32),
-            target_rect.y1 - 4,
+        if stamp_image and os.path.isfile(os.path.abspath(stamp_image)):
+            img_rect = fitz.Rect(
+                target_rect.x0 + 4,
+                target_rect.y0 + 4,
+                target_rect.x0 + (target_rect.width * 0.32),
+                target_rect.y1 - 4,
+            )
+            pdf_page.insert_image(img_rect, filename=os.path.abspath(stamp_image), keep_proportion=True, overlay=True)
+            text_rect = fitz.Rect(target_rect.x0 + (target_rect.width * 0.34), target_rect.y0 + 4, target_rect.x1 - 4, target_rect.y1 - 4)
+        else:
+            text_rect = fitz.Rect(target_rect.x0 + 6, target_rect.y0 + 4, target_rect.x1 - 6, target_rect.y1 - 4)
+
+        ttf_font = _find_system_font()
+        fontname = "helv"
+        used_ff: Optional[str] = None
+        if ttf_font:
+            try:
+                pdf_page.insert_font(fontname="crypto_sig_font", fontfile=ttf_font)
+                fontname = "crypto_sig_font"
+                used_ff = ttf_font
+            except Exception:
+                pass
+
+        seal_lines = [
+            f"DIGITALLY SIGNED: {cert_subject}",
+            f"Lý do: {reason}",
+            f"Địa điểm: {location} | Ngày: {iso_date_str}",
+            f"Serial: {cert_serial} | SHA-256: {doc_sha256[:16]}...",
+        ]
+        if contact_info:
+            seal_lines.append(f"Liên hệ: {contact_info}")
+
+        _insert_textbox_autofit(
+            pdf_page,
+            text_rect,
+            "\n".join(seal_lines),
+            fontname=fontname,
+            fontfile=used_ff,
+            initial_size=7.5,
+            min_size=5.0,
+            color=(0.05, 0.32, 0.18),
+            align=fitz.TEXT_ALIGN_LEFT,
+            rotate=insert_rot,
         )
-        pdf_page.insert_image(img_rect, filename=os.path.abspath(stamp_image), keep_proportion=True, overlay=True)
-        text_rect = fitz.Rect(target_rect.x0 + (target_rect.width * 0.34), target_rect.y0 + 4, target_rect.x1 - 4, target_rect.y1 - 4)
-    else:
-        text_rect = fitz.Rect(target_rect.x0 + 6, target_rect.y0 + 4, target_rect.x1 - 6, target_rect.y1 - 4)
 
-    ttf_font = _find_system_font()
-    fontname = "helv"
-    used_ff: Optional[str] = None
-    if ttf_font:
+        # Create PDF "/Type /Sig" dictionary xref & preserve existing AcroForm /Fields
+        sig_xref = doc.get_new_xref()
+        esc_signer = _escape_pdf_literal(cert_subject)
+        esc_reason = _escape_pdf_literal(reason)
+        esc_loc = _escape_pdf_literal(location)
+        esc_serial = _escape_pdf_literal(cert_serial)
+        esc_sha = _escape_pdf_literal(doc_sha256)
+        sig_dict_str = (
+            f"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter {subfilter} "
+            f"/Name ({esc_signer}) /Reason ({esc_reason}) /Location ({esc_loc}) "
+            f"/M ({pdf_date_str}) /CertSerial ({esc_serial}) "
+            f"/SHA256Digest ({esc_sha}) "
+            f"/ByteRange [1000000000 1000000001 1000000002 1000000003] "
+            f"/Contents <{sentinel_hex.decode('ascii')}> >>"
+        )
+        doc.update_object(sig_xref, sig_dict_str)
+
+        cat_xref = doc.pdf_catalog()
+        doc.xref_set_key(cat_xref, "CryptoSignatureRef", f"{sig_xref} 0 R")
+        _attach_sig_to_acroform(doc, cat_xref, sig_xref)
+
+        dss_info: Optional[Dict[str, Any]] = None
+        if enable_ltv or tsa_url or ltv_certs_der:
+            dss_info = append_pdf_dss_dictionary(
+                doc,
+                certs_der=ltv_certs_der,
+                vri_key=hashlib.sha1(doc_sha256.encode("ascii")).hexdigest().upper(),
+            )
+
+        doc.save(tmp_dest, garbage=3, deflate=True)
+        doc.close()
+
+        seal_key_seed = pfx_password or "ANTIGRAVITY_PADES_SEAL_2026"
+        patch_info = _patch_pdf_signature_byterange(
+            pdf_path=tmp_dest,
+            contents_sentinel=sentinel_hex,
+            pfx_path=pfx_path,
+            pfx_password=pfx_password,
+            seal_key_seed=seal_key_seed,
+            cert_thumbprint=cert_thumbprint,
+            pkcs11_library=pkcs11_library,
+            pkcs11_pin=pkcs11_pin,
+            tsa_url=tsa_url,
+        )
+        os.replace(tmp_dest, dest)
+    except Exception:
         try:
-            pdf_page.insert_font(fontname="crypto_sig_font", fontfile=ttf_font)
-            fontname = "crypto_sig_font"
-            used_ff = ttf_font
+            doc.close()
         except Exception:
             pass
-
-    seal_lines = [
-        f"DIGITALLY SIGNED: {cert_subject}",
-        f"Lý do: {reason}",
-        f"Địa điểm: {location} | Ngày: {iso_date_str}",
-        f"Serial: {cert_serial} | SHA-256: {doc_sha256[:16]}...",
-    ]
-    if contact_info:
-        seal_lines.append(f"Liên hệ: {contact_info}")
-
-    _insert_textbox_autofit(
-        pdf_page,
-        text_rect,
-        "\n".join(seal_lines),
-        fontname=fontname,
-        fontfile=used_ff,
-        initial_size=7.5,
-        min_size=5.0,
-        color=(0.05, 0.32, 0.18),
-        align=fitz.TEXT_ALIGN_LEFT,
-        rotate=insert_rot,
-    )
-
-    # Create PDF "/Type /Sig" dictionary xref & attach to Catalog AcroForm
-    sig_xref = doc.get_new_xref()
-    esc_signer = cert_subject.replace("(", "\\(").replace(")", "\\)")
-    esc_reason = reason.replace("(", "\\(").replace(")", "\\)")
-    esc_loc = location.replace("(", "\\(").replace(")", "\\)")
-    sig_dict_str = (
-        f"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter {subfilter} "
-        f"/Name ({esc_signer}) /Reason ({esc_reason}) /Location ({esc_loc}) "
-        f"/M ({pdf_date_str}) /CertSerial ({cert_serial}) "
-        f"/SHA256Digest ({doc_sha256}) "
-        f"/ByteRange [1000000000 1000000001 1000000002 1000000003] "
-        f"/Contents <{sentinel_hex.decode('ascii')}> >>"
-    )
-    doc.update_object(sig_xref, sig_dict_str)
-
-    cat_xref = doc.pdf_catalog()
-    doc.xref_set_key(cat_xref, "CryptoSignatureRef", f"{sig_xref} 0 R")
-    doc.xref_set_key(cat_xref, "AcroForm", f"<< /SigFlags 3 /Fields [{sig_xref} 0 R] >>")
-
-    dss_info: Optional[Dict[str, Any]] = None
-    if enable_ltv or tsa_url or ltv_certs_der:
-        dss_info = append_pdf_dss_dictionary(
-            doc,
-            certs_der=ltv_certs_der,
-            vri_key=hashlib.sha1(doc_sha256.encode("ascii")).hexdigest().upper(),
-        )
-
-    doc.save(dest, garbage=3, deflate=True)
-    doc.close()
-
-    seal_key_seed = pfx_password or "ANTIGRAVITY_PADES_SEAL_2026"
-    patch_info = _patch_pdf_signature_byterange(
-        pdf_path=dest,
-        contents_sentinel=sentinel_hex,
-        pfx_path=pfx_path if has_pfx_crypto else None,
-        pfx_password=pfx_password,
-        seal_key_seed=seal_key_seed,
-        cert_thumbprint=cert_thumbprint,
-        pkcs11_library=pkcs11_library,
-        pkcs11_pin=pkcs11_pin,
-        tsa_url=tsa_url,
-    )
+        if os.path.exists(tmp_dest):
+            try:
+                os.remove(tmp_dest)
+            except OSError:
+                pass
+        raise
 
     return {
         "success": True,
@@ -1093,23 +1229,68 @@ def convert_to_pdfa(
         conf_level = raw_conf if raw_conf in ("A", "B", "U") else "B"
 
     doc = fitz.open(src)
+    staged_pdfa: Optional[str] = None
     try:
         doc_title = title or doc.metadata.get("title") or os.path.splitext(os.path.basename(src))[0]
         doc_author = author or doc.metadata.get("author") or "Antigravity Document Studio"
 
         removed_prohibited = 0
-        prohibited_keys = ("JavaScript", "JS", "Launch", "Sound", "Movie", "RichMedia", "EmbeddedFiles", "AA", "OpenAction")
+        prohibited_keys = frozenset({
+            "JavaScript", "JS", "Launch", "Sound", "Movie", "RichMedia",
+            "EmbeddedFiles", "AA", "OpenAction",
+        })
+        prohibited_action_token_re = re.compile(
+            r"/(?:JavaScript|JS|Launch|Sound|Movie|RichMedia|EmbeddedFiles|SubmitForm|ImportData|RichMediaExecute)(?![A-Za-z0-9_.+#-])"
+        )
+        prohibited_subtype_vals = frozenset({"/Sound", "/Movie", "/RichMedia", "/Launch", "/JavaScript", "/FileAttachment"})
+
+        try:
+            from core.security.sanitizer import _disarm_pdf_xref
+        except ImportError:
+            _disarm_pdf_xref = None  # type: ignore
 
         for xref in range(1, doc.xref_length()):
+            if _disarm_pdf_xref is not None:
+                try:
+                    removed_prohibited += _disarm_pdf_xref(doc, xref)
+                except Exception:
+                    pass
             try:
-                obj_str = doc.xref_object(xref, compressed=False)
+                keys = list(doc.xref_get_keys(xref))
             except Exception:
                 continue
-            for pkey in prohibited_keys:
-                if f"/{pkey}" in obj_str:
+            for pkey in keys:
+                if pkey in prohibited_keys:
                     try:
                         doc.xref_set_key(xref, pkey, "null")
                         removed_prohibited += 1
+                    except Exception:
+                        pass
+                elif pkey in ("A", "OpenAction", "AA", "Next"):
+                    try:
+                        sub_t, sub_v = doc.xref_get_key(xref, pkey)
+                        if sub_t == "dict" and prohibited_action_token_re.search(sub_v):
+                            doc.xref_set_key(xref, pkey, "null")
+                            removed_prohibited += 1
+                    except Exception:
+                        pass
+            if "Subtype" in keys:
+                try:
+                    s_t, s_v = doc.xref_get_key(xref, "Subtype")
+                    if s_t == "name" and s_v.strip() in prohibited_subtype_vals:
+                        for strip_k in ("Subtype", "FS", "F", "Data", "RichMediaContent", "RichMediaSettings"):
+                            if strip_k in keys:
+                                doc.xref_set_key(xref, strip_k, "null")
+                        removed_prohibited += 1
+                except Exception:
+                    pass
+            if "Names" in keys:
+                for nk in ("JavaScript", "EmbeddedFiles"):
+                    try:
+                        nt, _nv = doc.xref_get_key(xref, f"Names/{nk}")
+                        if nt != "null":
+                            doc.xref_set_key(xref, f"Names/{nk}", "null")
+                            removed_prohibited += 1
                     except Exception:
                         pass
 
@@ -1172,9 +1353,25 @@ def convert_to_pdfa(
         doc.xref_set_key(cat_xref, "OutputIntents", f"[{oi_xref} 0 R]")
 
         total_pages = len(doc)
-        doc.save(dest, garbage=4, deflate=True)
+        fd_pa, staged_pdfa = tempfile.mkstemp(prefix=".pdfa_", suffix=".pdf", dir=out_dir or ".")
+        os.close(fd_pa)
+        doc.save(staged_pdfa, garbage=4, deflate=True)
     finally:
-        doc.close()
+        try:
+            doc.close()
+        except Exception:
+            pass
+
+    try:
+        if staged_pdfa and os.path.isfile(staged_pdfa):
+            os.replace(staged_pdfa, dest)
+            staged_pdfa = None
+    finally:
+        if staged_pdfa and os.path.exists(staged_pdfa):
+            try:
+                os.remove(staged_pdfa)
+            except OSError:
+                pass
 
     return {
         "success": True,

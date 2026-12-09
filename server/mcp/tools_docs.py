@@ -267,13 +267,15 @@ def execute_doc_writing_style(args: Dict[str, Any]) -> Dict[str, Any]:
         if p_str.lower().endswith(".docx"):
             if action == "analyze":
                 return {"success": True, **analyze_docx_writing_style(p_str, style_id=style_id)}
-            return apply_writing_style_to_docx(
-                input_path=p_str,
-                output_path=args.get("output_path"),
-                style_id=style_id,
-                mode=mode,
-                preserve_quotes=preserve_quotes,
-            )
+            if action in ("refine", "rewrite", "apply_docx"):
+                return apply_writing_style_to_docx(
+                    input_path=p_str,
+                    output_path=args.get("output_path"),
+                    style_id=style_id,
+                    mode=mode,
+                    preserve_quotes=preserve_quotes,
+                )
+            raise ValueError(f"Unsupported writing style action: '{action}'")
         with open(p_str, "r", encoding="utf-8", errors="replace") as f:
             text_val = f.read()
     else:

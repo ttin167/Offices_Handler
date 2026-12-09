@@ -185,7 +185,7 @@ def execute_xlsx_consolidate_workbooks(args: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 def execute_xlsx_evaluate_formulas(args: Dict[str, Any]) -> Dict[str, Any]:
-    from core.xlsx.formula_evaluator import ASTFormulaEvaluator, populate_cached_values
+    from core.xlsx.formula_evaluator import ASTFormulaEvaluator, patch_workbook_xml_cached_values
     import openpyxl
 
     src = os.path.abspath(args["file_path"])
@@ -198,10 +198,13 @@ def execute_xlsx_evaluate_formulas(args: Dict[str, Any]) -> Dict[str, Any]:
         shutil.copy2(src, out_path)
 
     wb = openpyxl.load_workbook(out_path, data_only=False)
-    evaluator = ASTFormulaEvaluator(wb)
-    eval_map = evaluator.evaluate_workbook()
+    try:
+        evaluator = ASTFormulaEvaluator(wb)
+        eval_map = evaluator.evaluate_workbook()
+    finally:
+        wb.close()
     total_formulas = sum(len(sheet_vals) for sheet_vals in eval_map.values())
-    populated = populate_cached_values(out_path)
+    populated = patch_workbook_xml_cached_values(out_path, eval_map, out_path)
     return {
         "success": True,
         "output_path": out_path,
@@ -253,6 +256,8 @@ def execute_xlsx_xlookup_join(args: Dict[str, Any]) -> Dict[str, Any]:
         right_key=args.get("right_key") or args["left_key"],
         return_cols=args["return_cols"],
         output_path=args.get("output_path"),
+        left_sheet=args.get("left_sheet"),
+        right_sheet=args.get("right_sheet"),
     )
 
 def execute_xlsx_split_by_column(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -396,7 +401,9 @@ def execute_xlsx_tracker_manage(args: Dict[str, Any]) -> Dict[str, Any]:
         )
     if act == "inspect":
         return tracker.inspect_workbooks()
-    return {"ok": True, "entries": tracker.list_entries(date_filter=args.get("date_str"), module_filter=args.get("module"), status_filter=args.get("status"))}
+    if act == "list":
+        return {"ok": True, "entries": tracker.list_entries(date_filter=args.get("date_str"), module_filter=args.get("module"), status_filter=args.get("status"))}
+    raise ValueError(f"Unsupported xlsx_tracker_manage action: '{act}'")
 
 def execute_xlsx_security_lock(args: Dict[str, Any]) -> Dict[str, Any]:
     from core.xlsx.advanced_formats import lock_xlsx_with_password, unlock_encrypted_xlsx
@@ -406,7 +413,9 @@ def execute_xlsx_security_lock(args: Dict[str, Any]) -> Dict[str, Any]:
     pwd = str(args["password"])
     if action == "lock":
         return lock_xlsx_with_password(src, password=pwd, output_path=args.get("output_path"))
-    return unlock_encrypted_xlsx(src, password=pwd, output_path=args.get("output_path"))
+    if action == "unlock":
+        return unlock_encrypted_xlsx(src, password=pwd, output_path=args.get("output_path"))
+    raise ValueError(f"Unsupported xlsx_security_lock action: '{action}'")
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
@@ -693,6 +702,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "left_key": {"type": "string"},
                 "right_key": {"type": "string"},
                 "return_cols": {"type": "array", "items": {"type": "string"}},
+                "left_sheet": {"type": "string"},
+                "right_sheet": {"type": "string"},
                 "output_path": {"type": "string"}
             },
             "required": ["left_path", "left_key", "return_cols"]

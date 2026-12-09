@@ -94,6 +94,8 @@ def stream_read_xlsx(
     try:
         if sheet_name and sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
+        elif sheet_name:
+            raise ValueError(f"Worksheet '{sheet_name}' not found. Available: {wb.sheetnames}")
         else:
             ws = wb.active or wb.worksheets[0]
 
@@ -123,14 +125,16 @@ def stream_write_xlsx(
         os.makedirs(out_dir, exist_ok=True)
 
     wb = openpyxl.Workbook(write_only=True)
-    ws = wb.create_sheet(title=sheet_name[:31])
+    try:
+        ws = wb.create_sheet(title=sheet_name[:31])
 
-    if headers:
-        ws.append(list(headers))
+        if headers:
+            ws.append(list(headers))
 
-    for row in rows_generator:
-        ws.append(list(row))
+        for row in rows_generator:
+            ws.append(list(row))
 
-    wb.save(dest)
-    wb.close()
-    return dest
+        wb.save(dest)
+        return dest
+    finally:
+        wb.close()

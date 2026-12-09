@@ -109,8 +109,9 @@ def render_diagram_code_to_png(
         else:
             return None
 
-    # Compute content hash (including scale) for disk caching so low-res renders are invalidated
+    # Compute content hash (including lang + scale) for disk caching so changed code/scale invalidates stale PNGs
     code_hash = hashlib.md5(f"{clean_code}_s{scale}".encode("utf-8")).hexdigest()[:12]
+    full_cache_key = hashlib.sha256(f"{clean_lang}:{scale}:{clean_code}".encode("utf-8")).hexdigest()
 
     # Destination PNG path
     if not output_png:
@@ -119,10 +120,38 @@ def render_diagram_code_to_png(
         output_png = os.path.join(target_dir, f"diag_{clean_lang}_{code_hash}.png")
 
     output_png = os.path.abspath(output_png)
-    os.makedirs(os.path.dirname(output_png), exist_ok=True)
+    out_dir = os.path.dirname(output_png)
+    os.makedirs(out_dir, exist_ok=True)
+    cache_index_path = os.path.join(out_dir, ".antigravity_diag_cache.json")
+    cache_entry_name = os.path.basename(output_png)
 
-    # Return cached render if valid
-    if os.path.isfile(output_png) and os.path.getsize(output_png) > 0:
+    def _read_cache_key() -> Optional[str]:
+        try:
+            if os.path.isfile(cache_index_path):
+                with open(cache_index_path, "r", encoding="utf-8") as cf:
+                    data = json.load(cf)
+                if isinstance(data, dict):
+                    return data.get(cache_entry_name)
+        except Exception:
+            pass
+        return None
+
+    def _write_cache_key() -> None:
+        try:
+            data: Dict[str, Any] = {}
+            if os.path.isfile(cache_index_path):
+                with open(cache_index_path, "r", encoding="utf-8") as cf:
+                    loaded = json.load(cf)
+                if isinstance(loaded, dict):
+                    data = loaded
+            data[cache_entry_name] = full_cache_key
+            with open(cache_index_path, "w", encoding="utf-8") as cf:
+                json.dump(data, cf, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    # Return cached render only if PNG exists AND cache index confirms identical content+lang+scale hash
+    if os.path.isfile(output_png) and os.path.getsize(output_png) > 0 and _read_cache_key() == full_cache_key:
         try:
             with Image.open(output_png) as im:
                 w, h = im.size
@@ -246,6 +275,7 @@ def render_diagram_code_to_png(
             return None
 
         if os.path.isfile(output_png) and os.path.getsize(output_png) > 0:
+            _write_cache_key()
             with Image.open(output_png) as im:
                 w, h = im.size
             title = _extract_diagram_title(clean_code, clean_lang)

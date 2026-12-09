@@ -216,6 +216,48 @@ class TestV42ParserAndHealing(unittest.TestCase):
         self.assertEqual(doc.paragraphs[2].text, "1. Phân mảnh định dạng...")
         self.assertEqual(doc.paragraphs[3].text, "b. Kéo-Thả Đổi Thứ Tự...")
 
+    # -------------------------------------------------------------------------
+    # 9. ERR_DOCX_001 Guard: Orphan page number removal preserves <w:tc> & <w:sectPr>
+    # -------------------------------------------------------------------------
+    def test_remove_orphan_page_numbers_preserves_table_cells_and_sectpr(self):
+        import tempfile
+        from docx.oxml import OxmlElement
+        from core.docx.post_processor import remove_orphan_page_numbers_from_zip
+
+        doc = docx.Document()
+        doc.add_paragraph("Body keep")
+        doc.add_paragraph("12")  # Direct body orphan page number -> should be removed
+        p_sect = doc.add_paragraph("5")
+        p_pr = p_sect._p.get_or_add_pPr()
+        p_pr.append(OxmlElement("w:sectPr"))  # Section break -> must be preserved
+
+        tbl = doc.add_table(rows=2, cols=2)
+        tbl.cell(0, 0).text = "STT"
+        tbl.cell(0, 1).text = "Giá trị"
+        tbl.cell(1, 0).text = "1"   # Sole numeric cell -> must be preserved (ERR_DOCX_001)
+        tbl.cell(1, 1).text = "99"  # Sole numeric cell -> must be preserved (ERR_DOCX_001)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "orphan_test.docx")
+            doc.save(path)
+
+            removed = remove_orphan_page_numbers_from_zip(path)
+            self.assertEqual(removed, 1)
+
+            reopened = docx.Document(path)
+            body_texts = [p.text for p in reopened.paragraphs]
+            self.assertIn("Body keep", body_texts)
+            self.assertNotIn("12", body_texts)
+            self.assertIn("5", body_texts)
+
+            # Verify every <w:tc> retains a trailing <w:p> and its numeric values
+            self.assertEqual(reopened.tables[0].cell(1, 0).text, "1")
+            self.assertEqual(reopened.tables[0].cell(1, 1).text, "99")
+            w_p = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p"
+            for row in reopened.tables[0].rows:
+                for cell in row.cells:
+                    self.assertGreaterEqual(len(cell._tc.findall(w_p)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

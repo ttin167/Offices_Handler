@@ -170,3 +170,88 @@ def test_legacy_xls_to_xlsx_and_universal_dispatch_mocked(tmp_path, monkeypatch)
     ok_md, res_md, _ = convert_universal(str(fake_xls), str(out_md))
     assert ok_md is True
     assert "SP01" in open(res_md, encoding="utf-8").read()
+
+
+def test_pdf_renderer_prefer_libreoffice_win32com_fallback_staging_and_cleanup(tmp_path, monkeypatch):
+    """Verifies converter-2-5, converter-2-6, and converter-2-11."""
+    import subprocess
+    from types import SimpleNamespace
+
+    src_docx = tmp_path / "sample.docx"
+    src_pptx = tmp_path / "sample.pptx"
+    src_docx.write_bytes(b"docx")
+    src_pptx.write_bytes(b"pptx")
+
+    # 1. converter-2-5: prefer_libreoffice=True still falls back to win32com when LibreOffice fails/absent
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr("core.converter.pdf_renderer.is_win32_com_available", lambda app="Word.Application": True)
+    renderer = UniversalPdfRenderer(prefer_libreoffice=True, libreoffice_path="fake_soffice")
+    renderer.libreoffice_binary = "fake_soffice"
+
+    monkeypatch.setattr(
+        renderer,
+        "_convert_via_libreoffice",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("LO broken")),
+    )
+    called = []
+    monkeypatch.setattr(renderer, "_convert_docx_win32com", lambda s, d: (called.append("docx_com") or d))
+    monkeypatch.setattr(renderer, "_convert_pptx_win32com", lambda s, d: (called.append("pptx_com") or d))
+
+    assert renderer.convert_docx_to_pdf(str(src_docx), str(tmp_path / "d.pdf")) == str(tmp_path / "d.pdf")
+    assert renderer.convert_pptx_to_pdf(str(src_pptx), str(tmp_path / "p.pdf")) == str(tmp_path / "p.pdf")
+    assert called == ["docx_com", "pptx_com"]
+
+    # PPTX COM error surfaces instead of being silently swallowed
+    monkeypatch.setattr(
+        renderer,
+        "_convert_pptx_win32com",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("PPT COM crash")),
+    )
+    with pytest.raises(RuntimeError, match="PPT COM crash"):
+        renderer.convert_pptx_to_pdf(str(src_pptx), str(tmp_path / "p2.pdf"))
+
+    # 2. converter-2-6: _convert_via_libreoffice_format writes to isolated staging dir and keeps out_dir files safe
+    preexisting_pdf = tmp_path / "sample.pdf"
+    preexisting_pdf.write_bytes(b"%PDF-keep-intact")
+    seen_outdirs = []
+
+    def fake_lo_fail(cmd, **kw):
+        idx = cmd.index("--outdir")
+        seen_outdirs.append(cmd[idx + 1])
+        return SimpleNamespace(returncode=1, stdout="", stderr="failed")
+
+    renderer2 = UniversalPdfRenderer(libreoffice_path="fake_soffice")
+    renderer2.libreoffice_binary = "fake_soffice"
+    monkeypatch.setattr(subprocess, "run", fake_lo_fail)
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        renderer2._convert_via_libreoffice_format(str(src_docx), str(tmp_path / "renamed.pdf"), "pdf")
+    assert seen_outdirs and seen_outdirs[0] != str(tmp_path)
+    assert preexisting_pdf.read_bytes() == b"%PDF-keep-intact"
+
+    # 3. converter-2-11: COM exception inside SaveAs still closes doc & quits Word COM
+    com_events = []
+
+    class FakeWordDoc:
+        def SaveAs(self, *a, **kw):
+            raise RuntimeError("SaveAs boom")
+
+        def Close(self, save_changes=False):
+            com_events.append(("Close", save_changes))
+
+    class FakeWordApp:
+        def __setattr__(self, name, value):
+            com_events.append(("setattr", name, value))
+            super().__setattr__(name, value)
+
+        Documents = SimpleNamespace(Open=lambda *a, **kw: FakeWordDoc())
+
+        def Quit(self):
+            com_events.append(("Quit",))
+
+    monkeypatch.setattr("core.converter.pdf_renderer._dispatch_isolated_com", lambda prog: FakeWordApp())
+    monkeypatch.setattr("core.converter.pdf_renderer._run_with_com_watchdog", lambda fn, **kw: fn())
+    with pytest.raises(RuntimeError, match="SaveAs boom"):
+        renderer2._convert_docx_win32com(str(src_docx), str(tmp_path / "out.pdf"))
+    assert ("Close", False) in com_events
+    assert ("Quit",) in com_events
+

@@ -149,32 +149,37 @@ def render_mermaid_to_png(
         assets_dir = os.path.join(parent_dir, "diagram_assets")
         output_png = os.path.abspath(os.path.join(assets_dir, f"{diagram_name}.png"))
 
+    # Resolve CLI executable BEFORE writing temporary files so missing mmdc leaves no stray file
+    cmd_prefix = _find_mmdc_cmd()
+
     os.makedirs(os.path.dirname(output_png), exist_ok=True)
 
     # Windows Patch 4: Create temp .mmd and CLOSE it before subprocess to prevent OS file lock
     tmp = tempfile.NamedTemporaryFile(suffix=".mmd", mode="w", encoding="utf-8", delete=False)
-    tmp.write(mermaid_code.strip() + "\n")
-    tmp.close()
-
-    cmd_prefix = _find_mmdc_cmd()
-    cmd = list(cmd_prefix)
-    cmd.extend(["-i", tmp.name, "-o", output_png, "-s", scale_factor])
-
-    if theme_config and os.path.isfile(theme_config):
-        cmd.extend(["-c", theme_config])
-
-    if os.path.isfile(_PUPPETEER_CONFIG):
-        cmd.extend(["-p", _PUPPETEER_CONFIG])
-
     try:
+        tmp.write(mermaid_code.strip() + "\n")
+        tmp.close()
+
+        cmd = list(cmd_prefix)
+        cmd.extend(["-i", tmp.name, "-o", output_png, "-s", scale_factor])
+
+        if theme_config and os.path.isfile(theme_config):
+            cmd.extend(["-c", theme_config])
+
+        if os.path.isfile(_PUPPETEER_CONFIG):
+            cmd.extend(["-p", _PUPPETEER_CONFIG])
+
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
             shell=(os.name == "nt"),
         )
     finally:
-        # Clean up temporary .mmd file
+        # Clean up temporary .mmd file cleanly regardless of subprocess outcome
         try:
             os.unlink(tmp.name)
         except OSError:

@@ -29,6 +29,22 @@ from core.xlsx.writer import apply_worksheet_print_setup, sanitize_xml_string
 
 _ID_HEADER_HINTS = ("sdt", "sđt", "phone", "cccd", "cmnd", "mst", "stk", "mã", "ma_", "code", "id")
 
+_DANGEROUS_FORMULA_RE = re.compile(
+    r"^[=+\-@].*?(cmd|powershell|mshta|cscript|wscript|rundll32|certutil|bitsadmin|"
+    r"regsvr32|curl|wget|bash|sh|calc|iex|invoke-|webservice|hyperlink\s*\(.*?://)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _neutralize_spreadsheet_injection(val: Any) -> Any:
+    """Neutralize formula/DDE trigger strings per ERR_SEC_002 when serializing CSV/XLSX strings."""
+    if not isinstance(val, str) or not val:
+        return val
+    stripped_l = val.lstrip()
+    if val[0] in ("=", "+", "-", "@", "\t", "\r") or _DANGEROUS_FORMULA_RE.match(stripped_l):
+        return f"'{val}"
+    return val
+
 
 class _HtmlToMarkdownParser(HTMLParser):
     """Lightweight stdlib HTML-to-GFM-Markdown converter for office reports and web pages."""
@@ -328,7 +344,7 @@ def tabular_to_xlsx(input_path: str, output_path: str) -> Tuple[bool, str]:
             if isinstance(val, (dict, list)):
                 val = json.dumps(val, ensure_ascii=False)
             elif isinstance(val, str):
-                val = sanitize_xml_string(val)
+                val = _neutralize_spreadsheet_injection(sanitize_xml_string(val))
 
             cell = ws.cell(r_i, c_idx)
             is_id = id_flags[c_idx - 1]
@@ -400,7 +416,7 @@ def xlsx_to_csv_or_json(
         with open(str(dst), "w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
             for r in all_rows:
-                writer.writerow(["" if v is None else v for v in r])
+                writer.writerow(["" if v is None else _neutralize_spreadsheet_injection(v) for v in r])
         return True, str(dst)
 
     if ext == ".json":

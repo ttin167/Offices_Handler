@@ -7,7 +7,49 @@ import calendar
 import datetime
 import math
 import re
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+
+_MAX_SEQUENCE_CELLS = 100_000
+
+
+def _math_num(val: Any) -> Tuple[Optional[float], Optional[str]]:
+    """Coerce argument for scalar math functions, propagating errors and rejecting non-numeric text."""
+    v = _scalar_value(val) if isinstance(val, list) else val
+    if _is_error_val(v):
+        return None, str(v)
+    if v is None:
+        return 0.0, None
+    if v == "":
+        return None, "#VALUE!"
+    n = _to_num(v)
+    if n is None:
+        return None, "#VALUE!"
+    return n, None
+
+
+def _excel_truthy(val: Any) -> Tuple[Optional[bool], Optional[str]]:
+    """Evaluate Excel scalar logical condition, propagating errors and rejecting ambiguous text."""
+    v = _scalar_value(val) if isinstance(val, list) else val
+    if _is_error_val(v):
+        return None, str(v)
+    if isinstance(v, bool):
+        return v, None
+    if v is None or v == "":
+        return False, None
+    if isinstance(v, (int, float)):
+        return v != 0, None
+    if isinstance(v, str):
+        up = v.strip().upper()
+        if up == "TRUE":
+            return True, None
+        if up == "FALSE":
+            return False, None
+        n = _to_strict_num(v)
+        if n is not None:
+            return n != 0, None
+        return None, "#VALUE!"
+    return bool(v), None
 
 from .formula_lexer import (
     _EXCEL_EPOCH,
@@ -153,17 +195,37 @@ class ExcelFunctions:
     PERCENTILE = PERCENTILE_INC
 
     @staticmethod
-    def ROUND(number: Any, num_digits: Any = 0) -> float:
-        n = _to_num(number) or 0.0
-        d = int(_to_num(num_digits) or 0)
-        return round(n, d)
+    def ROUND(number: Any, num_digits: Any = 0) -> Union[float, str]:
+        n, err = _math_num(number)
+        if err is not None:
+            return err
+        d_val, derr = _math_num(num_digits)
+        if derr is not None:
+            return derr
+        assert n is not None and d_val is not None
+        d = int(d_val)
+        if abs(d) > 300:
+            return "#NUM!"
+        try:
+            q = Decimal((0, (1,), -d))
+            rounded = float(Decimal(str(n)).quantize(q, rounding=ROUND_HALF_UP))
+            return 0.0 if rounded == 0.0 else rounded
+        except (InvalidOperation, ValueError, OverflowError):
+            return "#NUM!"
 
     @staticmethod
     def ROUNDUP(number: Any, num_digits: Any = 0) -> Union[float, str]:
-        n = _to_strict_num(number)
+        v = _scalar_value(number) if isinstance(number, list) else number
+        if _is_error_val(v):
+            return str(v)
+        n = _to_strict_num(v)
         if n is None:
             return "#VALUE!"
-        d = int(_to_num(num_digits) or 0)
+        d_val, derr = _math_num(num_digits)
+        if derr is not None:
+            return derr
+        assert d_val is not None
+        d = int(d_val)
         factor = 10.0 ** d
         scaled = abs(n) * factor
         res = math.ceil(scaled - 1e-12) / factor
@@ -171,30 +233,48 @@ class ExcelFunctions:
 
     @staticmethod
     def ROUNDDOWN(number: Any, num_digits: Any = 0) -> Union[float, str]:
-        n = _to_strict_num(number)
+        v = _scalar_value(number) if isinstance(number, list) else number
+        if _is_error_val(v):
+            return str(v)
+        n = _to_strict_num(v)
         if n is None:
             return "#VALUE!"
-        d = int(_to_num(num_digits) or 0)
+        d_val, derr = _math_num(num_digits)
+        if derr is not None:
+            return derr
+        assert d_val is not None
+        d = int(d_val)
         factor = 10.0 ** d
         scaled = abs(n) * factor
         res = math.floor(scaled + 1e-12) / factor
         return -res if n < 0 else res
 
     @staticmethod
-    def INT(number: Any) -> int:
-        n = _to_num(number) or 0.0
+    def INT(number: Any) -> Union[int, str]:
+        n, err = _math_num(number)
+        if err is not None:
+            return err
+        assert n is not None
         return math.floor(n)
 
     @staticmethod
-    def ABS(number: Any) -> float:
-        n = _to_num(number) or 0.0
+    def ABS(number: Any) -> Union[float, str]:
+        n, err = _math_num(number)
+        if err is not None:
+            return err
+        assert n is not None
         return abs(n)
 
     @staticmethod
     def MOD(number: Any, divisor: Any) -> Union[float, str]:
-        n = _to_num(number) or 0.0
-        d = _to_num(divisor)
-        if d is None or d == 0:
+        n, err = _math_num(number)
+        if err is not None:
+            return err
+        d, derr = _math_num(divisor)
+        if derr is not None:
+            return derr
+        assert n is not None and d is not None
+        if d == 0:
             return "#DIV/0!"
         return n % d
 
@@ -323,7 +403,10 @@ class ExcelFunctions:
         crit_vals = [criteria_pairs[i * 2 + 1] for i in range(num_pairs)]
 
         for row_idx in range(len(a_vals)):
-            if all(matches_excel_criteria(crit_ranges[i][row_idx], crit_vals[i]) for i in range(num_pairs)):
+            if all(
+                row_idx < len(crit_ranges[i]) and matches_excel_criteria(crit_ranges[i][row_idx], crit_vals[i])
+                for i in range(num_pairs)
+            ):
                 n = _to_num(a_vals[row_idx])
                 if n is not None:
                     total += n
@@ -370,14 +453,47 @@ class ExcelFunctions:
 
     @staticmethod
     def IF(condition: Any, value_if_true: Any, value_if_false: Any = False) -> Any:
-        return value_if_true if bool(condition) else value_if_false
+        if isinstance(condition, list):
+            c_mat = _to_2d(condition)
+            if not c_mat:
+                return []
+            t_mat = _to_2d(value_if_true) if isinstance(value_if_true, list) else [[value_if_true]]
+            f_mat = _to_2d(value_if_false) if isinstance(value_if_false, list) else [[value_if_false]]
+            rows = max(len(c_mat), len(t_mat), len(f_mat))
+            cols = max(
+                max((len(r) for r in c_mat), default=0),
+                max((len(r) for r in t_mat), default=0),
+                max((len(r) for r in f_mat), default=0),
+            )
+            out: List[List[Any]] = []
+            for r in range(rows):
+                rc = c_mat[r] if r < len(c_mat) else c_mat[-1]
+                rt = t_mat[r] if r < len(t_mat) else (t_mat[-1] if t_mat else [None])
+                rf = f_mat[r] if r < len(f_mat) else (f_mat[-1] if f_mat else [None])
+                out_row: List[Any] = []
+                for c in range(cols):
+                    vc = rc[c] if c < len(rc) else (rc[-1] if rc else None)
+                    vt = rt[c] if c < len(rt) else (rt[-1] if rt else None)
+                    vf = rf[c] if c < len(rf) else (rf[-1] if rf else None)
+                    b, err = _excel_truthy(vc)
+                    out_row.append(err if err is not None else (vt if b else vf))
+                out.append(out_row)
+            return out
+
+        b, err = _excel_truthy(condition)
+        if err is not None:
+            return err
+        return value_if_true if b else value_if_false
 
     @staticmethod
     def IFS(*pairs: Any) -> Any:
         if len(pairs) % 2 != 0:
             return "#N/A"
         for i in range(0, len(pairs), 2):
-            if bool(pairs[i]):
+            b, err = _excel_truthy(pairs[i])
+            if err is not None:
+                return err
+            if b:
                 return pairs[i + 1]
         return "#N/A"
 
@@ -404,16 +520,51 @@ class ExcelFunctions:
         return values[idx - 1]
 
     @staticmethod
-    def AND(*args: Any) -> bool:
-        return all(bool(x) for x in _flatten_values(args))
+    def _collect_logical_values(args: Tuple[Any, ...]) -> Union[List[bool], str]:
+        vals: List[bool] = []
+        for arg in args:
+            if isinstance(arg, list):
+                for item in _flatten_values(arg):
+                    if _is_error_val(item):
+                        return str(item)
+                    if item is None or item == "":
+                        continue
+                    if isinstance(item, bool):
+                        vals.append(item)
+                    elif isinstance(item, (int, float)):
+                        vals.append(item != 0)
+                    # Non-boolean text strings inside ranges are ignored by Excel AND/OR
+            else:
+                b, err = _excel_truthy(arg)
+                if err is not None:
+                    return err
+                assert b is not None
+                vals.append(b)
+        if not vals:
+            return "#VALUE!"
+        return vals
 
     @staticmethod
-    def OR(*args: Any) -> bool:
-        return any(bool(x) for x in _flatten_values(args))
+    def AND(*args: Any) -> Union[bool, str]:
+        collected = ExcelFunctions._collect_logical_values(args)
+        if isinstance(collected, str):
+            return collected
+        return all(collected)
 
     @staticmethod
-    def NOT(logical: Any) -> bool:
-        return not bool(logical)
+    def OR(*args: Any) -> Union[bool, str]:
+        collected = ExcelFunctions._collect_logical_values(args)
+        if isinstance(collected, str):
+            return collected
+        return any(collected)
+
+    @staticmethod
+    def NOT(logical: Any) -> Union[bool, str]:
+        b, err = _excel_truthy(logical)
+        if err is not None:
+            return err
+        assert b is not None
+        return not b
 
     @staticmethod
     def IFERROR(value: Any, value_if_error: Any) -> Any:
@@ -578,14 +729,37 @@ class ExcelFunctions:
         return mat[r_idx][idx] if idx < len(mat[r_idx]) else "#REF!"
 
     @staticmethod
-    def INDEX(array: Any, row_num: int, col_num: int = 1) -> Any:
+    def INDEX(array: Any, row_num: Any, col_num: Any = 1) -> Any:
         mat = _to_2d(array)
         if not mat:
             return "#REF!"
-        r = int(_to_num(row_num) or 0) - 1
-        c = int(_to_num(col_num) or 1) - 1
+        if _is_error_val(row_num):
+            return str(row_num)
+        if _is_error_val(col_num):
+            return str(col_num)
+        r_num = _to_num(row_num)
+        c_num = _to_num(col_num)
+        if r_num is None or c_num is None:
+            return "#VALUE!"
+        rn, cn = int(r_num), int(c_num)
+        if rn < 0 or cn < 0:
+            return "#VALUE!"
+        if rn == 0 and cn == 0:
+            return mat
+        if rn == 0:
+            c = cn - 1
+            if c < 0 or c >= len(mat[0]):
+                return "#REF!"
+            return [[row[c]] for row in mat]
+        if cn == 0:
+            r = rn - 1
+            if r < 0 or r >= len(mat):
+                return "#REF!"
+            return [list(mat[r])]
+        r = rn - 1
+        c = cn - 1
         # Handle 1D row vector passed as single row e.g. INDEX(A1:E1, 3)
-        if len(mat) == 1 and c == 0 and r >= 1 and r < len(mat[0]):
+        if len(mat) == 1 and c == 0 and 1 <= r < len(mat[0]):
             return mat[0][r]
         if 0 <= r < len(mat) and 0 <= c < len(mat[r]):
             return mat[r][c]
@@ -704,11 +878,18 @@ class ExcelFunctions:
     def TEXTBEFORE(text: Any, delimiter: Any, instance_num: Any = 1, match_mode: Any = 0) -> str:
         s = str(text if text is not None else "")
         d = str(delimiter if delimiter is not None else "")
-        inst = int(_to_num(instance_num) or 1)
+        inst_num = _to_num(instance_num)
+        if inst_num is None:
+            return "#VALUE!"
+        inst = int(inst_num)
+        if inst == 0:
+            return "#VALUE!"
         if not d:
             return "" if inst > 0 else s
-        cmp_s = s.lower() if int(_to_num(match_mode) or 0) == 1 else s
-        cmp_d = d.lower() if int(_to_num(match_mode) or 0) == 1 else d
+        mm_num = _to_num(match_mode)
+        mm = int(mm_num) if mm_num is not None else 0
+        cmp_s = s.lower() if mm == 1 else s
+        cmp_d = d.lower() if mm == 1 else d
         positions: List[int] = []
         start = 0
         while True:
@@ -726,11 +907,18 @@ class ExcelFunctions:
     def TEXTAFTER(text: Any, delimiter: Any, instance_num: Any = 1, match_mode: Any = 0) -> str:
         s = str(text if text is not None else "")
         d = str(delimiter if delimiter is not None else "")
-        inst = int(_to_num(instance_num) or 1)
+        inst_num = _to_num(instance_num)
+        if inst_num is None:
+            return "#VALUE!"
+        inst = int(inst_num)
+        if inst == 0:
+            return "#VALUE!"
         if not d:
             return s if inst > 0 else ""
-        cmp_s = s.lower() if int(_to_num(match_mode) or 0) == 1 else s
-        cmp_d = d.lower() if int(_to_num(match_mode) or 0) == 1 else d
+        mm_num = _to_num(match_mode)
+        mm = int(mm_num) if mm_num is not None else 0
+        cmp_s = s.lower() if mm == 1 else s
+        cmp_d = d.lower() if mm == 1 else d
         positions: List[int] = []
         start = 0
         while True:
@@ -864,12 +1052,20 @@ class ExcelFunctions:
         return (1, str(v).lower())
 
     @staticmethod
-    def SORT(array: Any, sort_index: int = 1, sort_order: int = 1, by_col: bool = False) -> Any:
+    def SORT(array: Any, sort_index: Any = 1, sort_order: Any = 1, by_col: bool = False) -> Any:
         mat = _to_2d(array)
         if not mat:
             return []
-        idx = max(0, int(_to_num(sort_index) or 1) - 1)
-        reverse = int(_to_num(sort_order) or 1) < 0
+        si_num = _to_num(sort_index)
+        so_num = _to_num(sort_order)
+        if si_num is None or so_num is None:
+            return "#VALUE!"
+        si = int(si_num)
+        so = int(so_num)
+        if si < 1 or so == 0:
+            return "#VALUE!"
+        idx = si - 1
+        reverse = so < 0
         if by_col:
             cols = [list(c) for c in zip(*mat)]
             cols.sort(key=lambda c: ExcelFunctions._sort_key_val(c[idx] if idx < len(c) else None), reverse=reverse)
@@ -898,11 +1094,21 @@ class ExcelFunctions:
         return [mat[r_i] for r_i in rows_idx]
 
     @staticmethod
-    def SEQUENCE(rows: Any, columns: Any = 1, start: Any = 1, step: Any = 1) -> List[List[float]]:
-        r_cnt = max(0, int(_to_num(rows) or 0))
-        c_cnt = max(0, int(_to_num(columns) or 1))
-        st = _to_num(start) if _to_num(start) is not None else 1.0
-        sp = _to_num(step) if _to_num(step) is not None else 1.0
+    def SEQUENCE(rows: Any, columns: Any = 1, start: Any = 1, step: Any = 1) -> Union[List[List[float]], str]:
+        r_num = _to_num(rows)
+        c_num = _to_num(columns)
+        st = _to_num(start)
+        sp = _to_num(step)
+        if r_num is None or c_num is None or st is None or sp is None:
+            return "#VALUE!"
+        r_cnt = int(r_num)
+        c_cnt = int(c_num)
+        if r_cnt < 0 or c_cnt < 0:
+            return "#VALUE!"
+        if r_cnt == 0 or c_cnt == 0:
+            return "#CALC!"
+        if r_cnt * c_cnt > _MAX_SEQUENCE_CELLS:
+            return "#NUM!"
         out: List[List[float]] = []
         cur = float(st)
         for _ in range(r_cnt):
@@ -1035,9 +1241,12 @@ class ExcelFunctions:
     @staticmethod
     def DATE(year: Any, month: Any, day: Any) -> Union[datetime.date, str]:
         try:
-            y = int(_to_num(year) or 0)
-            m = int(_to_num(month) or 1)
-            d = int(_to_num(day) or 1)
+            y_n = _to_num(year)
+            m_n = _to_num(month)
+            d_n = _to_num(day)
+            if y_n is None or m_n is None or d_n is None:
+                return "#VALUE!"
+            y, m, d = int(y_n), int(m_n), int(d_n)
             base = _add_months(datetime.date(y, 1, 1), m - 1)
             return base + datetime.timedelta(days=d - 1)
         except Exception:
@@ -1153,6 +1362,8 @@ class ExcelFunctions:
         if target == 0:
             return d1
         wk_set = _parse_weekend_set(weekend)
+        if len(wk_set) >= 7:
+            return "#VALUE!"
         hol_set: Set[datetime.date] = set()
         if holidays is not None:
             for h in _flatten_values(holidays):
@@ -1162,10 +1373,13 @@ class ExcelFunctions:
         step = 1 if target > 0 else -1
         rem = abs(target)
         cur = d1
-        while rem > 0:
-            cur += datetime.timedelta(days=step)
-            if cur.weekday() not in wk_set and cur not in hol_set:
-                rem -= 1
+        try:
+            while rem > 0:
+                cur += datetime.timedelta(days=step)
+                if cur.weekday() not in wk_set and cur not in hol_set:
+                    rem -= 1
+        except OverflowError:
+            return "#NUM!"
         return cur
 
     WORKDAY = WORKDAY_INTL

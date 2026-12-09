@@ -26,10 +26,12 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from PIL import Image
 from pptx import Presentation
+from pptx.oxml.ns import qn
 
 from .writer import safe_save_pptx
 
 _TOKEN_PATTERN = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
 
 def _iter_all_shapes(shapes: Any):
@@ -40,22 +42,94 @@ def _iter_all_shapes(shapes: Any):
             yield from _iter_all_shapes(shp.shapes)
 
 
+def _iter_all_shapes_with_ancestors(shapes: Any, ancestors: Tuple[Any, ...] = ()):
+    """Yield `(shape, ancestor_groups)` pairs so child coordinates can map to slide space."""
+    for shp in shapes:
+        yield shp, ancestors
+        if hasattr(shp, "shapes"):
+            yield from _iter_all_shapes_with_ancestors(shp.shapes, ancestors + (shp,))
+
+
 def _iter_slide_text_paragraphs(slide: Any):
-    """Yield every paragraph across slide shapes, tables, and speaker notes."""
-    for shp in _iter_all_shapes(slide.shapes):
+    """Yield `(paragraph, shape, ancestors)` across slide shapes, tables, and notes."""
+    for shp, ancestors in _iter_all_shapes_with_ancestors(slide.shapes):
         if getattr(shp, "has_text_frame", False) and shp.text_frame is not None:
             for p in shp.text_frame.paragraphs:
-                yield p, shp
+                yield p, shp, ancestors
         if getattr(shp, "has_table", False) and shp.table is not None:
             for row in shp.table.rows:
                 for cell in row.cells:
                     for p in cell.text_frame.paragraphs:
-                        yield p, shp
+                        yield p, shp, ancestors
     if getattr(slide, "has_notes_slide", False):
         notes_tf = getattr(slide.notes_slide, "notes_text_frame", None)
         if notes_tf is not None:
             for p in notes_tf.paragraphs:
-                yield p, None
+                yield p, None, ()
+
+
+def _extract_group_xfrm_emu(grp: Any) -> Optional[Tuple[float, float, float, float, float, float, float, float]]:
+    """Read `(off_x, off_y, ext_cx, ext_cy, ch_off_x, ch_off_y, ch_ext_cx, ch_ext_cy)` from `<p:grpSpPr>`."""
+    try:
+        grp_sp_pr = grp._element.find(qn("p:grpSpPr"))
+        if grp_sp_pr is None:
+            return None
+        xfrm = grp_sp_pr.find(qn("a:xfrm"))
+        if xfrm is None:
+            return None
+        off = xfrm.find(qn("a:off"))
+        ext = xfrm.find(qn("a:ext"))
+        ch_off = xfrm.find(qn("a:chOff"))
+        ch_ext = xfrm.find(qn("a:chExt"))
+        if off is None or ext is None:
+            return None
+        off_x = float(off.get("x", 0))
+        off_y = float(off.get("y", 0))
+        ext_cx = float(ext.get("cx", 0))
+        ext_cy = float(ext.get("cy", 0))
+        ch_off_x = float(ch_off.get("x", off_x)) if ch_off is not None else off_x
+        ch_off_y = float(ch_off.get("y", off_y)) if ch_off is not None else off_y
+        ch_ext_cx = float(ch_ext.get("cx", ext_cx)) if ch_ext is not None else ext_cx
+        ch_ext_cy = float(ch_ext.get("cy", ext_cy)) if ch_ext is not None else ext_cy
+        return (off_x, off_y, ext_cx, ext_cy, ch_off_x, ch_off_y, ch_ext_cx, ch_ext_cy)
+    except Exception:
+        return None
+
+
+def _resolve_shape_slide_box(
+    shp: Any, ancestors: Tuple[Any, ...], slide: Any
+) -> Optional[Tuple[int, int, int, int]]:
+    """Resolve slide-space `(left, top, width, height)` in EMUs, inheriting placeholders & group transforms."""
+    left, top, box_w, box_h = shp.left, shp.top, shp.width, shp.height
+    if (left is None or top is None or box_w is None or box_h is None) and getattr(shp, "is_placeholder", False):
+        try:
+            ph_idx = shp.placeholder_format.idx
+            for lph in slide.slide_layout.placeholders:
+                if lph.placeholder_format.idx == ph_idx:
+                    left = lph.left if left is None else left
+                    top = lph.top if top is None else top
+                    box_w = lph.width if box_w is None else box_w
+                    box_h = lph.height if box_h is None else box_h
+                    break
+        except Exception:
+            pass
+    if left is None or top is None or box_w is None or box_h is None:
+        return None
+    fx, fy, fw, fh = float(left), float(top), float(box_w), float(box_h)
+    for grp in reversed(ancestors):
+        vals = _extract_group_xfrm_emu(grp)
+        if vals is None:
+            continue
+        off_x, off_y, ext_cx, ext_cy, ch_off_x, ch_off_y, ch_ext_cx, ch_ext_cy = vals
+        sx = (ext_cx / ch_ext_cx) if ch_ext_cx > 0 else 1.0
+        sy = (ext_cy / ch_ext_cy) if ch_ext_cy > 0 else 1.0
+        fx = off_x + (fx - ch_off_x) * sx
+        fy = off_y + (fy - ch_off_y) * sy
+        fw = fw * sx
+        fh = fh * sy
+    if fw <= 0 or fh <= 0:
+        return None
+    return int(round(fx)), int(round(fy)), int(round(fw)), int(round(fh))
 
 
 def inspect_pptx_tokens(pptx_path: str) -> Dict[str, Any]:
@@ -72,7 +146,7 @@ def inspect_pptx_tokens(pptx_path: str) -> Dict[str, Any]:
     raw_tokens: List[str] = []
 
     for slide in prs.slides:
-        for p, _ in _iter_slide_text_paragraphs(slide):
+        for p, _, _ in _iter_slide_text_paragraphs(slide):
             full = "".join(r.text for r in p.runs) or p.text or ""
             for m in _TOKEN_PATTERN.finditer(full):
                 raw_expr = m.group(1).strip()
@@ -150,9 +224,9 @@ def patch_pptx_template(
     images_inserted = 0
 
     for slide in prs.slides:
-        pending_pictures: List[Tuple[Any, str]] = []
+        pending_pictures: List[Tuple[Tuple[int, int, int, int], str]] = []
 
-        for p, shp in _iter_slide_text_paragraphs(slide):
+        for p, shp, ancestors in _iter_slide_text_paragraphs(slide):
             full = "".join(r.text for r in p.runs) if p.runs else (p.text or "")
             if "{{" not in full:
                 continue
@@ -163,12 +237,14 @@ def patch_pptx_template(
                 img_key = img_match.group(1).strip()
                 img_path = img_map_exact.get(img_key) or img_map_lower.get(img_key.lower()) or lookup_exact.get(img_key) or lookup_lower.get(img_key.lower())
                 if img_path and isinstance(img_path, str) and os.path.isfile(img_path):
-                    pending_pictures.append((shp, img_path))
-                    if p.runs:
-                        for r in p.runs:
-                            r.text = ""
-                    else:
-                        p.text = ""
+                    resolved_box = _resolve_shape_slide_box(shp, ancestors, slide)
+                    if resolved_box is not None:
+                        pending_pictures.append((resolved_box, img_path))
+                        if p.runs:
+                            for r in p.runs:
+                                r.text = ""
+                        else:
+                            p.text = ""
                     continue
 
             changed_here = False
@@ -194,9 +270,9 @@ def patch_pptx_template(
                 else:
                     p.text = new_text
 
-        for shp, img_path in pending_pictures:
+        for box, img_path in pending_pictures:
             try:
-                left, top, box_w, box_h = shp.left, shp.top, shp.width, shp.height
+                left, top, box_w, box_h = box
                 with Image.open(img_path) as im:
                     iw, ih = im.size
                 if iw > 0 and ih > 0 and box_w > 0 and box_h > 0:
@@ -204,12 +280,12 @@ def patch_pptx_template(
                     ratio_img = iw / float(ih)
                     if ratio_img >= ratio_box:
                         final_w = int(box_w)
-                        final_h = int(box_w / ratio_img)
+                        final_h = max(1, int(box_w / ratio_img))
                         final_left = int(left)
                         final_top = int(top + (box_h - final_h) / 2)
                     else:
                         final_h = int(box_h)
-                        final_w = int(box_h * ratio_img)
+                        final_w = max(1, int(box_h * ratio_img))
                         final_top = int(top)
                         final_left = int(left + (box_w - final_w) / 2)
                     slide.shapes.add_picture(img_path, final_left, final_top, width=final_w, height=final_h)
@@ -251,6 +327,7 @@ def batch_mail_merge_pptx(
 
     staging = tempfile.mkdtemp(prefix="ag_pptx_merge_")
     generated_files: List[str] = []
+    seen_names: Set[str] = set()
     try:
         for idx, rec in enumerate(records, start=1):
             ctx = {"index": f"{idx:03d}", **{str(k): v for k, v in rec.items()}}
@@ -259,11 +336,21 @@ def batch_mail_merge_pptx(
             except Exception:
                 raw_name = f"slide_{idx:03d}"
             safe_name = re.sub(r'[\\/*?:"<>|\x00-\x1f]+', "_", str(raw_name)).strip(". ") or f"slide_{idx:03d}"
-            if not safe_name.lower().endswith(".pptx"):
-                safe_name += ".pptx"
-            out_f = os.path.join(staging, safe_name)
+            if safe_name.lower().endswith(".pptx"):
+                safe_stem = safe_name[:-5] or f"slide_{idx:03d}"
+            else:
+                safe_stem = safe_name
+            candidate = f"{safe_stem}.pptx"
+            if candidate.lower() in seen_names:
+                candidate = f"{safe_stem}_{idx:03d}.pptx"
+                suffix = 2
+                while candidate.lower() in seen_names:
+                    candidate = f"{safe_stem}_{idx:03d}_{suffix}.pptx"
+                    suffix += 1
+            seen_names.add(candidate.lower())
+            out_f = os.path.join(staging, candidate)
             patch_pptx_template(str(src), out_f, replacements=rec)
-            generated_files.append(safe_name)
+            generated_files.append(candidate)
 
         with zipfile.ZipFile(str(dst_zip), "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for fname in generated_files:
@@ -372,23 +459,81 @@ def merge_pptx_files(
     blank_layout = master.slide_layouts[6] if len(master.slide_layouts) > 6 else master.slide_layouts[-1]
     total_added = 0
 
+    def _remap_element_relationships(el_copy: Any, src_slide: Any, dst_slide: Any) -> bool:
+        """Remap `r:*` relationship attributes on cloned XML shapes onto `dst_slide.part`."""
+        rel_prefix = f"{{{_R_NS}}}"
+        src_rels = src_slide.part.rels
+        for node in el_copy.iter():
+            for attr_name in list(node.attrib.keys()):
+                if not attr_name.startswith(rel_prefix):
+                    continue
+                old_rid = node.attrib.get(attr_name)
+                if not old_rid or old_rid not in src_rels:
+                    del node.attrib[attr_name]
+                    continue
+                rel = src_rels[old_rid]
+                rel_type_lower = (rel.reltype or "").lower()
+                if rel.is_external:
+                    new_rid = dst_slide.part.relate_to(rel.target_ref, rel.reltype, is_external=True)
+                    node.attrib[attr_name] = new_rid
+                elif "/image" in rel_type_lower:
+                    blob = rel.target_part.blob
+                    _, new_rid = dst_slide.part.get_or_add_image_part(io.BytesIO(blob))
+                    node.attrib[attr_name] = new_rid
+                elif "/hyperlink" in rel_type_lower:
+                    # Drop cross-presentation internal slide hyperlink references cleanly
+                    del node.attrib[attr_name]
+                else:
+                    # Charts / SmartArt / OLE parts cannot be shallow-copied via XML alone
+                    return False
+        return True
+
+    def _assign_unique_shape_ids(el_copy: Any, next_id_box: List[int]) -> None:
+        """Reassign unique `p:cNvPr/@id` values inside cloned shapes to prevent collisions."""
+        cnv_tag = qn("p:cNvPr")
+        for node in el_copy.iter():
+            if node.tag == cnv_tag and "id" in node.attrib:
+                node.attrib["id"] = str(next_id_box[0])
+                next_id_box[0] += 1
+
     for sub_path in valid_paths[1:]:
         sub_prs = Presentation(str(sub_path))
         for src_slide in sub_prs.slides:
             new_slide = master.slides.add_slide(blank_layout)
-            # Copy images cleanly via add_picture and non-picture shapes via deep XML clone
+            # Clear inherited layout placeholder shapes so appended slide stays 1:1 with src_slide
+            for placeholder_shp in list(new_slide.shapes):
+                parent = placeholder_shp._element.getparent()
+                if parent is not None:
+                    parent.remove(placeholder_shp._element)
+
+            # Copy explicit slide background if defined
+            src_bg = src_slide._element.cSld.find(qn("p:bg"))
+            if src_bg is not None:
+                bg_copy = copy.deepcopy(src_bg)
+                if _remap_element_relationships(bg_copy, src_slide, new_slide):
+                    old_bg = new_slide._element.cSld.find(qn("p:bg"))
+                    if old_bg is not None:
+                        new_slide._element.cSld.remove(old_bg)
+                    new_slide._element.cSld.insert(0, bg_copy)
+
+            next_id_box = [100]
+            for existing in new_slide.shapes:
+                try:
+                    next_id_box[0] = max(next_id_box[0], int(existing.shape_id) + 1)
+                except Exception:
+                    pass
+
             for shp in src_slide.shapes:
-                if shp.shape_type == 13:  # MSO_SHAPE_TYPE.PICTURE
-                    try:
-                        img_blob = shp.image.blob
-                        new_slide.shapes.add_picture(
-                            io.BytesIO(img_blob), shp.left, shp.top, width=shp.width, height=shp.height
-                        )
-                        continue
-                    except Exception:
-                        pass
                 try:
                     el_copy = copy.deepcopy(shp.element)
+                    if not _remap_element_relationships(el_copy, src_slide, new_slide):
+                        if shp.shape_type == 13:
+                            img_blob = shp.image.blob
+                            new_slide.shapes.add_picture(
+                                io.BytesIO(img_blob), shp.left, shp.top, width=shp.width, height=shp.height
+                            )
+                        continue
+                    _assign_unique_shape_ids(el_copy, next_id_box)
                     new_slide.shapes._spTree.insert_element_before(el_copy, "p:extLst")
                 except Exception:
                     continue

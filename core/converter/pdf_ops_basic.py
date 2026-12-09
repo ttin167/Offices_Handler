@@ -64,22 +64,30 @@ def merge_pdfs(pdf_paths: List[str], output_path: str) -> str:
 def _parse_page_ranges(ranges_str: str, total_pages: int) -> List[List[int]]:
     """
     Parses string like '1-3, 5, 7-9' into 0-based page index lists.
+    Validates range endpoints and raises ValueError on malformed tokens.
     """
+    if total_pages <= 0:
+        return []
     groups: List[List[int]] = []
-    for part in ranges_str.split(","):
+    for part in str(ranges_str or "").split(","):
         part = part.strip()
         if not part:
             continue
         if "-" in part:
             s_str, e_str = part.split("-", 1)
-            start_p = max(1, int(s_str.strip()))
-            end_p = min(total_pages, int(e_str.strip()))
+            s_clean, e_clean = s_str.strip(), e_str.strip()
+            if not (s_clean.isdigit() and e_clean.isdigit()):
+                raise ValueError(f"Định dạng dải trang không hợp lệ: '{part}'")
+            start_p = max(1, int(s_clean))
+            end_p = min(total_pages, int(e_clean))
             if start_p <= end_p:
                 groups.append([p - 1 for p in range(start_p, end_p + 1)])
         elif part.isdigit():
             p_num = int(part)
             if 1 <= p_num <= total_pages:
                 groups.append([p_num - 1])
+        else:
+            raise ValueError(f"Định dạng trang không hợp lệ: '{part}'")
     return groups
 
 
@@ -982,43 +990,53 @@ def split_pdf_by_bookmarks(
     os.makedirs(os.path.dirname(dest_zip), exist_ok=True)
 
     src_doc = fitz.open(src)
-    total_pages = len(src_doc)
-    toc = src_doc.get_toc(simple=True) or []
-    if not toc:
-        src_doc.close()
-        raise ValueError("Tệp PDF này không có Mục lục (Bookmarks/TOC) để tách tự động.")
-
-    target_entries = [entry for entry in toc if entry[0] <= max(1, int(level))]
-    if not target_entries:
-        min_lvl = min(entry[0] for entry in toc)
-        target_entries = [entry for entry in toc if entry[0] == min_lvl]
-
-    # Normalize 1-based start pages and deduplicate identical start pages cleanly
-    spans: List[Tuple[str, int, int]] = []
-    cleaned_starts: List[Tuple[str, int]] = []
-    for _, title, page_1b in target_entries:
-        p0 = max(0, min(total_pages - 1, int(page_1b) - 1))
-        if cleaned_starts and cleaned_starts[-1][1] == p0:
-            continue
-        cleaned_starts.append((str(title or "Section").strip(), p0))
-
-    for idx, (title, start_p) in enumerate(cleaned_starts):
-        end_p = (cleaned_starts[idx + 1][1] - 1) if idx + 1 < len(cleaned_starts) else (total_pages - 1)
-        if end_p < start_p:
-            end_p = start_p
-        spans.append((title, start_p, end_p))
-
     staging = tempfile.mkdtemp(prefix="ag_pdf_split_toc_")
     parts_meta: List[Dict[str, Any]] = []
     try:
+        total_pages = len(src_doc)
+        if total_pages == 0:
+            raise ValueError("PDF nguồn không có trang nào.")
+        toc = src_doc.get_toc(simple=True) or []
+        if not toc:
+            raise ValueError("Tệp PDF này không có Mục lục (Bookmarks/TOC) để tách tự động.")
+
+        target_entries = [entry for entry in toc if entry[0] <= max(1, int(level))]
+        if not target_entries:
+            min_lvl = min(entry[0] for entry in toc)
+            target_entries = [entry for entry in toc if entry[0] == min_lvl]
+
+        # Normalize, sort monotonically by start page, and deduplicate overlapping start pages
+        raw_starts: List[Tuple[int, int, str]] = []
+        for orig_idx, (_, title, page_1b) in enumerate(target_entries):
+            p0 = max(0, min(total_pages - 1, int(page_1b) - 1))
+            raw_starts.append((p0, orig_idx, str(title or "Section").strip()))
+        raw_starts.sort(key=lambda item: (item[0], item[1]))
+
+        cleaned_starts: List[Tuple[str, int]] = []
+        seen_pages: set[int] = set()
+        for p0, _orig_idx, title in raw_starts:
+            if p0 in seen_pages:
+                continue
+            seen_pages.add(p0)
+            cleaned_starts.append((title, p0))
+
+        spans: List[Tuple[str, int, int]] = []
+        for idx, (title, start_p) in enumerate(cleaned_starts):
+            end_p = (cleaned_starts[idx + 1][1] - 1) if idx + 1 < len(cleaned_starts) else (total_pages - 1)
+            if end_p < start_p:
+                end_p = start_p
+            spans.append((title, start_p, end_p))
+
         for idx, (title, start_p, end_p) in enumerate(spans, start=1):
             safe_title = re.sub(r'[\\/*?:"<>|\x00-\x1f]+', "_", title).strip(". ")[:60] or f"Chuong_{idx}"
             fname = f"{idx:02d}_{safe_title}.pdf"
             fpath = os.path.join(staging, fname)
             sub = fitz.open()
-            sub.insert_pdf(src_doc, from_page=start_p, to_page=end_p)
-            sub.save(fpath, garbage=3, deflate=True)
-            sub.close()
+            try:
+                sub.insert_pdf(src_doc, from_page=start_p, to_page=end_p)
+                sub.save(fpath, garbage=3, deflate=True)
+            finally:
+                sub.close()
             parts_meta.append(
                 {
                     "filename": fname,

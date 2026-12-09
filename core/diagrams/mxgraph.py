@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -224,8 +225,8 @@ def parse_mermaid_erd(mermaid_text: str) -> Tuple[Dict[str, EntityInfo], List[Re
 
     clean_text = re.sub(r"%%.*", "", mermaid_text)  # Strip comments
 
-    # 1. Match entity definition blocks: EntityName { type name [PK|FK] ... }
-    entity_blocks = re.findall(r"(\b[A-Za-z0-9_]+)\s*\{([^}]*)\}", clean_text)
+    # 1. Match entity definition blocks anchored at line start so '--o{' relationship syntax is never misread
+    entity_blocks = re.findall(r"^\s*([A-Za-z0-9_]+)\s*\{([^}]*)\}", clean_text, flags=re.MULTILINE)
     for ent_name, fields_body in entity_blocks:
         cols: List[ColumnInfo] = []
         for line in fields_body.strip().split("\n"):
@@ -242,16 +243,18 @@ def parse_mermaid_erd(mermaid_text: str) -> Tuple[Dict[str, EntityInfo], List[Re
         h = 43.0 * (len(cols) + 1)
         entities[ent_name] = EntityInfo(name=ent_name, columns=cols, height=h)
 
-    # 2. Match relationships: ENTITY_A ||--o{ ENTITY_B : "label"
+    # 2. Match relationships: ENTITY_A ||--o{ ENTITY_B : "label" or dashed ..
     rel_pattern = re.compile(
-        r"(\b[A-Za-z0-9_]+)\s*([|o}{]{1,2})\s*--\s*([|o}{]{1,2})\s*(\b[A-Za-z0-9_]+)(?:\s*:\s*\"?([^\"]*)\"?)?"
+        r"(\b[A-Za-z0-9_]+)\s*([|o}{]{1,2})\s*(--|\.\.)\s*([|o}{]{1,2})\s*(\b[A-Za-z0-9_]+)(?:[ \t]*:[ \t]*(?:\"([^\"\r\n]*)\"|([^\r\n]*)))?"
     )
     for m in rel_pattern.finditer(clean_text):
         src_name = m.group(1).strip()
         card_src = m.group(2).strip()
-        card_tgt = m.group(3).strip()
-        tgt_name = m.group(4).strip()
-        label = m.group(5).strip() if m.group(5) else ""
+        rel_link = m.group(3).strip()
+        card_tgt = m.group(4).strip()
+        tgt_name = m.group(5).strip()
+        raw_lbl = m.group(6) if m.group(6) is not None else (m.group(7) or "")
+        label = raw_lbl.strip()
 
         # Ensure entity exists in registry even if without body
         if src_name not in entities:
@@ -260,7 +263,8 @@ def parse_mermaid_erd(mermaid_text: str) -> Tuple[Dict[str, EntityInfo], List[Re
             entities[tgt_name] = EntityInfo(name=tgt_name, height=43.0)
 
         start_ar, end_ar = map_cardinality_to_arrows(card_src, card_tgt)
-        edge_style = f"{EDGE_BASE_STYLE}startArrow={start_ar};endArrow={end_ar};"
+        dashed_attr = "dashed=1;" if rel_link == ".." else ""
+        edge_style = f"{EDGE_BASE_STYLE}{dashed_attr}startArrow={start_ar};endArrow={end_ar};"
 
         relationships.append(
             RelationshipInfo(
@@ -400,7 +404,7 @@ def build_mxgraph_model_xml(
             "mxCell",
             {
                 "id": tid,
-                "value": ent_name,
+                "value": ent.name or ent_name,
                 "style": TABLE_STYLE,
                 "vertex": "1",
                 "parent": "1",
@@ -568,35 +572,65 @@ def _layout_spec_nodes(nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]])
         if nid not in layers[l]:
             layers[l].append(nid)
 
+    # Resolve dimensions first so layout intervals adapt dynamically to actual node widths & heights
+    node_dims: Dict[str, Tuple[float, float]] = {}
+    for n in nodes:
+        nid = str(n.get("id", ""))
+        ntype = str(n.get("type", "standard")).lower()
+        cols = n.get("columns", [])
+        def_w, def_h = DEFAULT_SHAPE_DIMENSIONS.get(ntype, (278.0 if cols else 180.0, 80.0))
+        if cols and not n.get("height"):
+            def_h = 43.0 * (len(cols) + 1)
+        w = float(n.get("width") or def_w)
+        h = float(n.get("height") or def_h)
+        n["width"] = w
+        n["height"] = h
+        node_dims[nid] = (w, h)
+
     # Grid fallback if all nodes ended up in layer 0
     if len(layers.get(0, [])) == len(nodes) and len(nodes) > 3:
-        cols = 3
+        cols_count = 3
+        col_widths: Dict[int, float] = {}
+        row_heights: Dict[int, float] = {}
         for idx, n in enumerate(nodes):
-            c = idx % cols
-            r = idx // cols
-            ntype = str(n.get("type", "standard")).lower()
-            def_w, def_h = DEFAULT_SHAPE_DIMENSIONS.get(ntype, (180.0, 80.0))
-            w = float(n.get("width") or def_w)
-            h = float(n.get("height") or def_h)
-            n["x"] = 80.0 + c * (240.0 + 50.0)
-            n["y"] = 80.0 + r * (120.0 + 50.0)
-            n["width"] = w
-            n["height"] = h
+            c = idx % cols_count
+            r = idx // cols_count
+            col_widths[c] = max(col_widths.get(c, 0.0), float(n["width"]))
+            row_heights[r] = max(row_heights.get(r, 0.0), float(n["height"]))
+
+        col_x: Dict[int, float] = {0: 80.0}
+        for c in range(1, cols_count):
+            col_x[c] = col_x[c - 1] + col_widths.get(c - 1, 180.0) + 60.0
+
+        row_y: Dict[int, float] = {0: 80.0}
+        max_rows = (len(nodes) + cols_count - 1) // cols_count
+        for r in range(1, max_rows):
+            row_y[r] = row_y[r - 1] + row_heights.get(r - 1, 80.0) + 60.0
+
+        for idx, n in enumerate(nodes):
+            c = idx % cols_count
+            r = idx // cols_count
+            n["x"] = col_x[c]
+            n["y"] = row_y[r]
         return
 
-    # Layered layout (left to right)
+    # Layered layout (left to right) using per-column max widths and per-node heights + 60px+ gaps
+    col_gap = 80.0
+    row_gap = 60.0
+    curr_x = 80.0
     for l_idx in sorted(layers.keys()):
         layer_nodes = layers[l_idx]
-        for row_idx, nid in enumerate(layer_nodes):
+        max_layer_w = max((float(node_dims[nid][0]) for nid in layer_nodes), default=180.0)
+        curr_y = 80.0
+        for nid in layer_nodes:
             n = node_map[nid]
-            ntype = str(n.get("type", "standard")).lower()
-            def_w, def_h = DEFAULT_SHAPE_DIMENSIONS.get(ntype, (180.0, 80.0))
-            w = float(n.get("width") or def_w)
-            h = float(n.get("height") or def_h)
-            n["x"] = 80.0 + l_idx * 280.0
-            n["y"] = 80.0 + row_idx * 160.0
+            w, h = node_dims[nid]
+            n["x"] = curr_x
+            n["y"] = curr_y
             n["width"] = w
             n["height"] = h
+            curr_y += h + row_gap
+        curr_x += max_layer_w + col_gap
 
 
 def spec_to_mxgraph_xml(spec: Dict[str, Any]) -> str:
@@ -913,8 +947,9 @@ def render_mxgraph_to_png(
     """
     html_page = template.replace("</body>", f"{inject_script}</body>")
 
-    temp_html_path = os.path.join(_RUNNER_DIR, f"__tmp_runner_{int(time.time()*1000)}.html")
-    temp_raw_png = os.path.join(_RUNNER_DIR, f"__tmp_raw_{int(time.time()*1000)}.png")
+    run_uid = uuid.uuid4().hex
+    temp_html_path = os.path.join(_RUNNER_DIR, f"__tmp_runner_{run_uid}.html")
+    temp_raw_png = os.path.join(_RUNNER_DIR, f"__tmp_raw_{run_uid}.png")
 
     try:
         with open(temp_html_path, "w", encoding="utf-8") as f:
@@ -1057,7 +1092,12 @@ def render_diagram(
     if not xml_content and "nodes" in spec:
         # Check if spec is pure legacy ERD with columns or general standard diagram
         has_columns = any(n.get("columns") for n in spec["nodes"])
-        has_standard_shapes = any(str(n.get("type", "")).lower() in STANDARD_MXGRAPH_SHAPES for n in spec["nodes"])
+        has_standard_shapes = any(
+            str(n.get("type", "")).lower() in STANDARD_MXGRAPH_SHAPES
+            and str(n.get("type", "")).lower() != "table"
+            and not n.get("columns")
+            for n in spec["nodes"]
+        )
 
         if has_columns and not has_standard_shapes:
             entities = {}

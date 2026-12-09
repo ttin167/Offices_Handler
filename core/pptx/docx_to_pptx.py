@@ -103,17 +103,22 @@ def _extract_embedded_images(doc: DocumentType, output_dir: str) -> Dict[str, st
     r_id_to_path: Dict[str, str] = {}
 
     for rel in doc.part.rels.values():
-        if "image" in rel.target_ref.lower():
-            try:
-                target_blob = rel.target_part.blob
-                ext = os.path.splitext(rel.target_ref)[1] or ".png"
-                img_filename = f"img_{rel.rId}{ext}"
-                out_path = os.path.join(output_dir, img_filename)
-                with open(out_path, "wb") as f:
-                    f.write(target_blob)
-                r_id_to_path[rel.rId] = os.path.abspath(out_path)
-            except Exception:
-                continue
+        if getattr(rel, "is_external", False):
+            continue
+        rel_type = str(getattr(rel, "reltype", "") or "").lower()
+        target_ref = str(getattr(rel, "target_ref", "") or "")
+        if not (rel_type.endswith("/image") or "/image" in rel_type):
+            continue
+        try:
+            target_blob = rel.target_part.blob
+            ext = os.path.splitext(target_ref)[1] or ".png"
+            img_filename = f"img_{rel.rId}{ext}"
+            out_path = os.path.join(output_dir, img_filename)
+            with open(out_path, "wb") as f:
+                f.write(target_blob)
+            r_id_to_path[rel.rId] = os.path.abspath(out_path)
+        except Exception:
+            continue
 
     return r_id_to_path
 
@@ -230,7 +235,7 @@ def extract_docx_structure(docx_path: str, asset_dir: Optional[str] = None) -> D
             drawings = child.findall(f".//{qn('w:drawing')}")
             if drawings:
                 for drawing in drawings:
-                    blip = drawing.find(f".//{{{qn('a:blip')}}}")
+                    blip = drawing.find(f".//{qn('a:blip')}")
                     if blip is not None:
                         r_id = blip.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed")
                         if r_id and r_id in image_map:
@@ -239,7 +244,8 @@ def extract_docx_structure(docx_path: str, asset_dir: Optional[str] = None) -> D
                                 "path": image_map[r_id],
                                 "caption": ""
                             })
-                continue
+                if not text:
+                    continue
 
             if not text:
                 continue

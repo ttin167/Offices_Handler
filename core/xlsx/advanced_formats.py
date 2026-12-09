@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -88,76 +89,83 @@ def unlock_encrypted_xlsx(
     abs_src = str(src.resolve())
     abs_dst = str(dst.resolve())
 
-    com_err_msg = ""
-    if _is_excel_com_available():
-        def _do_unlock_com() -> str:
-            if os.path.isfile(abs_dst):
-                os.remove(abs_dst)
-            excel = _open_isolated_excel()
-            wb = None
-            try:
-                wb = excel.Workbooks.Open(
-                    abs_src,
-                    UpdateLinks=0,
-                    ReadOnly=True,
-                    Password=str(password),
-                )
-                # 51 = xlOpenXMLWorkbook (.xlsx); Password="" removes file-open encryption
-                wb.SaveAs(abs_dst, FileFormat=51, Password="")
-                return abs_dst
-            finally:
-                if wb is not None:
+    temp_dir = tempfile.mkdtemp(prefix=".ag_unlock_", dir=str(dst.parent))
+    staged_dst = os.path.join(temp_dir, dst.name or "unlocked.xlsx")
+    try:
+        com_err_msg = ""
+        if _is_excel_com_available():
+            def _do_unlock_com() -> str:
+                if os.path.isfile(staged_dst):
+                    os.remove(staged_dst)
+                excel = _open_isolated_excel()
+                wb = None
+                try:
+                    wb = excel.Workbooks.Open(
+                        abs_src,
+                        UpdateLinks=0,
+                        ReadOnly=True,
+                        Password=str(password),
+                    )
+                    # 51 = xlOpenXMLWorkbook (.xlsx); Password="" removes file-open encryption
+                    wb.SaveAs(staged_dst, FileFormat=51, Password="")
+                    return staged_dst
+                finally:
+                    if wb is not None:
+                        try:
+                            wb.Close(SaveChanges=False)
+                        except Exception:
+                            pass
                     try:
-                        wb.Close(SaveChanges=False)
+                        excel.Quit()
                     except Exception:
                         pass
-                try:
-                    excel.Quit()
-                except Exception:
-                    pass
 
+            try:
+                _run_excel_com(_do_unlock_com, timeout_sec=30.0)
+                os.replace(staged_dst, abs_dst)
+                return {
+                    "ok": True,
+                    "input_path": abs_src,
+                    "output_path": abs_dst,
+                    "filename": os.path.basename(abs_dst),
+                    "engine": "excel_com",
+                    "unlocked": True,
+                }
+            except Exception as exc:
+                com_err_msg = str(exc)
+
+        # Headless fallback via optional `msoffcrypto-tool`
         try:
-            _run_excel_com(_do_unlock_com, timeout_sec=30.0)
+            import msoffcrypto  # type: ignore
+
+            with open(abs_src, "rb") as fin:
+                office_file = msoffcrypto.OfficeFile(fin)
+                office_file.load_key(password=str(password))
+                with open(staged_dst, "wb") as fout:
+                    office_file.decrypt(fout)
+            os.replace(staged_dst, abs_dst)
             return {
                 "ok": True,
                 "input_path": abs_src,
                 "output_path": abs_dst,
                 "filename": os.path.basename(abs_dst),
-                "engine": "excel_com",
+                "engine": "msoffcrypto",
                 "unlocked": True,
             }
-        except Exception as exc:
-            com_err_msg = str(exc)
-
-    # Headless fallback via optional `msoffcrypto-tool`
-    try:
-        import msoffcrypto  # type: ignore
-
-        with open(abs_src, "rb") as fin:
-            office_file = msoffcrypto.OfficeFile(fin)
-            office_file.load_key(password=str(password))
-            with open(abs_dst, "wb") as fout:
-                office_file.decrypt(fout)
-        return {
-            "ok": True,
-            "input_path": abs_src,
-            "output_path": abs_dst,
-            "filename": os.path.basename(abs_dst),
-            "engine": "msoffcrypto",
-            "unlocked": True,
-        }
-    except ImportError:
-        if com_err_msg:
-            raise ValueError(
-                f"Không thể mở khóa file Excel (sai mật khẩu hoặc file bị hỏng): {com_err_msg}"
+        except ImportError:
+            if com_err_msg:
+                raise ValueError(
+                    f"Không thể mở khóa file Excel (sai mật khẩu hoặc file bị hỏng): {com_err_msg}"
+                )
+            raise RuntimeError(
+                "Mở khóa file Excel mã hóa yêu cầu Microsoft Excel trên Windows hoặc gói 'msoffcrypto-tool'."
             )
-        raise RuntimeError(
-            "Mở khóa file Excel mã hóa yêu cầu Microsoft Excel trên Windows hoặc gói 'msoffcrypto-tool'."
-        )
-    except Exception as exc:
-        raise ValueError(
-            f"Mật khẩu mở file Excel không chính xác hoặc định dạng không hợp lệ: {exc}"
-        ) from exc
+        except Exception as exc:
+            raise ValueError(
+                f"Mật khẩu mở file Excel không chính xác hoặc định dạng không hợp lệ: {exc}"
+            ) from exc
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def lock_xlsx_with_password(
@@ -189,27 +197,34 @@ def lock_xlsx_with_password(
             "Đặt mật khẩu mã hóa mở file Excel (.xlsx) yêu cầu Microsoft Excel trên Windows."
         )
 
-    def _do_lock_com() -> str:
-        if os.path.isfile(abs_dst):
-            os.remove(abs_dst)
-        excel = _open_isolated_excel()
-        wb = None
-        try:
-            wb = excel.Workbooks.Open(abs_src, UpdateLinks=0, ReadOnly=True)
-            wb.SaveAs(abs_dst, FileFormat=51, Password=str(password))
-            return abs_dst
-        finally:
-            if wb is not None:
+    temp_dir = tempfile.mkdtemp(prefix=".ag_lock_", dir=str(dst.parent))
+    staged_dst = os.path.join(temp_dir, dst.name or "locked.xlsx")
+    try:
+        def _do_lock_com() -> str:
+            if os.path.isfile(staged_dst):
+                os.remove(staged_dst)
+            excel = _open_isolated_excel()
+            wb = None
+            try:
+                wb = excel.Workbooks.Open(abs_src, UpdateLinks=0, ReadOnly=True)
+                wb.SaveAs(staged_dst, FileFormat=51, Password=str(password))
+                return staged_dst
+            finally:
+                if wb is not None:
+                    try:
+                        wb.Close(SaveChanges=False)
+                    except Exception:
+                        pass
                 try:
-                    wb.Close(SaveChanges=False)
+                    excel.Quit()
                 except Exception:
                     pass
-            try:
-                excel.Quit()
-            except Exception:
-                pass
 
-    _run_excel_com(_do_lock_com, timeout_sec=30.0)
+        _run_excel_com(_do_lock_com, timeout_sec=30.0)
+        os.replace(staged_dst, abs_dst)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
     return {
         "ok": True,
         "input_path": abs_src,
@@ -242,64 +257,77 @@ def convert_xlsb_to_xlsx(
     abs_dst = str(dst.resolve())
 
     errors: List[str] = []
+    temp_dir = tempfile.mkdtemp(prefix=".ag_xlsb_", dir=str(dst.parent))
+    staged_dst = os.path.join(temp_dir, dst.name or "converted.xlsx")
 
-    if _is_excel_com_available():
-        def _do_xlsb_com() -> str:
-            if os.path.isfile(abs_dst):
-                os.remove(abs_dst)
-            excel = _open_isolated_excel()
-            wb = None
-            try:
-                wb = excel.Workbooks.Open(abs_src, UpdateLinks=0, ReadOnly=True)
-                wb.SaveAs(abs_dst, FileFormat=51)
-                return abs_dst
-            finally:
-                if wb is not None:
+    try:
+        if _is_excel_com_available():
+            def _do_xlsb_com() -> str:
+                if os.path.isfile(staged_dst):
+                    os.remove(staged_dst)
+                excel = _open_isolated_excel()
+                wb = None
+                try:
+                    wb = excel.Workbooks.Open(abs_src, UpdateLinks=0, ReadOnly=True)
+                    wb.SaveAs(staged_dst, FileFormat=51)
+                    return staged_dst
+                finally:
+                    if wb is not None:
+                        try:
+                            wb.Close(SaveChanges=False)
+                        except Exception:
+                            pass
                     try:
-                        wb.Close(SaveChanges=False)
+                        excel.Quit()
                     except Exception:
                         pass
-                try:
-                    excel.Quit()
-                except Exception:
-                    pass
+
+            try:
+                _run_excel_com(_do_xlsb_com, timeout_sec=30.0)
+                os.replace(staged_dst, abs_dst)
+                return abs_dst
+            except Exception as exc:
+                errors.append(f"Excel COM: {exc}")
 
         try:
-            return _run_excel_com(_do_xlsb_com, timeout_sec=30.0)
+            from core.converter.pdf_renderer import UniversalPdfRenderer
+
+            renderer = UniversalPdfRenderer()
+            if renderer.libreoffice_binary:
+                lo_out = renderer._convert_via_libreoffice_format(abs_src, staged_dst, "xlsx")
+                if lo_out and os.path.isfile(lo_out):
+                    os.replace(lo_out, abs_dst)
+                    return abs_dst
         except Exception as exc:
-            errors.append(f"Excel COM: {exc}")
+            errors.append(f"LibreOffice: {exc}")
 
-    try:
-        from core.converter.pdf_renderer import UniversalPdfRenderer
+        try:
+            import pyxlsb  # type: ignore
 
-        renderer = UniversalPdfRenderer()
-        if renderer.libreoffice_binary:
-            return renderer._convert_via_libreoffice_format(abs_src, abs_dst, "xlsx")
-    except Exception as exc:
-        errors.append(f"LibreOffice: {exc}")
+            wb_out = openpyxl.Workbook(write_only=True)
+            try:
+                with pyxlsb.open_workbook(abs_src) as wb_in:
+                    for s_name in wb_in.sheets:
+                        ws_out = wb_out.create_sheet(title=str(s_name)[:31])
+                        with wb_in.get_sheet(s_name) as sh:
+                            for row in sh.rows():
+                                ws_out.append([c.v for c in row])
+                wb_out.save(staged_dst)
+            finally:
+                wb_out.close()
+            os.replace(staged_dst, abs_dst)
+            return abs_dst
+        except ImportError:
+            errors.append("pyxlsb not installed")
+        except Exception as exc:
+            errors.append(f"pyxlsb: {exc}")
 
-    try:
-        import pyxlsb  # type: ignore
-
-        wb_out = openpyxl.Workbook(write_only=True)
-        with pyxlsb.open_workbook(abs_src) as wb_in:
-            for s_name in wb_in.sheets:
-                ws_out = wb_out.create_sheet(title=str(s_name)[:31])
-                with wb_in.get_sheet(s_name) as sh:
-                    for row in sh.rows():
-                        ws_out.append([c.v for c in row])
-        wb_out.save(abs_dst)
-        wb_out.close()
-        return abs_dst
-    except ImportError:
-        errors.append("pyxlsb not installed")
-    except Exception as exc:
-        errors.append(f"pyxlsb: {exc}")
-
-    raise RuntimeError(
-        "Không thể chuyển đổi tệp .xlsb sang .xlsx (" + "; ".join(errors) + "). "
-        "Cần Microsoft Excel, LibreOffice, hoặc gói tùy chọn 'pyxlsb'."
-    )
+        raise RuntimeError(
+            "Không thể chuyển đổi tệp .xlsb sang .xlsx (" + "; ".join(errors) + "). "
+            "Cần Microsoft Excel, LibreOffice, hoặc gói tùy chọn 'pyxlsb'."
+        )
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def _inspect_pivot_metadata(
@@ -325,16 +353,29 @@ def _inspect_pivot_metadata(
         header_row = 1
         header_vals: List[Any] = []
         sample_row_vals: List[Any] = []
-        max_row = ws.max_row or 1
-        max_col = ws.max_column or 1
+        reported_max_row = ws.max_row
+        reported_max_col = ws.max_column
+        max_row = reported_max_row or 1
+        max_col = reported_max_col or 1
+        need_full_scan = (reported_max_row is None or reported_max_row <= 1)
 
-        for r_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=20, values_only=True), start=1):
+        row_iter = ws.iter_rows(min_row=1, values_only=True)
+        for r_idx, row in enumerate(row_iter, start=1):
             vals = list(row)
-            if not header_vals and any(v is not None and str(v).strip() != "" for v in vals):
+            has_content = any(v is not None and str(v).strip() != "" for v in vals)
+            if has_content:
+                if r_idx > max_row:
+                    max_row = r_idx
+                if len(vals) > max_col:
+                    max_col = len(vals)
+            if not header_vals and has_content:
                 header_row = r_idx
                 header_vals = vals
             elif header_vals and not sample_row_vals and any(v is not None for v in vals):
                 sample_row_vals = vals
+                if not need_full_scan and r_idx >= 20:
+                    break
+            elif not need_full_scan and r_idx >= 20:
                 break
 
         max_col = max(max_col, len(header_vals))
@@ -350,12 +391,24 @@ def _inspect_pivot_metadata(
             lookup.setdefault(get_column_letter(i).lower(), i)
 
         def _res_col(spec: str) -> int:
-            s = spec.strip()
+            s = str(spec or "").strip()
+            if not s:
+                raise ValueError("Column specifier cannot be empty.")
             if s.lower() in lookup:
                 return lookup[s.lower()]
             if s.isdigit():
-                return int(s)
-            return column_index_from_string(s.upper())
+                idx = int(s)
+                if idx < 1 or idx > max_col:
+                    raise ValueError(
+                        f"Column index '{spec}' out of valid range 1..{max_col} in sheet '{ws.title}'."
+                    )
+                return idx
+            idx = column_index_from_string(s.upper())
+            if idx < 1 or idx > max_col:
+                raise ValueError(
+                    f"Column '{spec}' out of valid range 1..{max_col} in sheet '{ws.title}'."
+                )
+            return idx
 
         g_idx = _res_col(group_by_col)
         group_header = headers[g_idx - 1]
@@ -429,7 +482,9 @@ def create_native_pivot_table(
             str(src), group_by_col, value_cols, norm_agg, source_sheet
         )
 
-        shutil.copy2(str(src), abs_dst)
+        pivot_temp_dir = tempfile.mkdtemp(prefix=".ag_piv_", dir=str(dst.parent))
+        staged_piv_path = os.path.join(pivot_temp_dir, dst.name or "native_pivot.xlsx")
+        shutil.copy2(str(src), staged_piv_path)
         xl_agg_map = {
             "SUM": -4157,      # xlSum
             "COUNT": -4112,    # xlCount
@@ -451,7 +506,7 @@ def create_native_pivot_table(
             excel = _open_isolated_excel()
             wb = None
             try:
-                wb = excel.Workbooks.Open(abs_dst, UpdateLinks=0)
+                wb = excel.Workbooks.Open(staged_piv_path, UpdateLinks=0)
                 # Remove pre-existing target Pivot sheet cleanly
                 for sh in list(wb.Worksheets):
                     if str(sh.Name).strip().lower() == safe_piv_name.strip().lower():
@@ -520,9 +575,13 @@ def create_native_pivot_table(
                     pass
 
         try:
-            return _run_excel_com(_do_native_pivot, timeout_sec=35.0)
+            piv_res = _run_excel_com(_do_native_pivot, timeout_sec=35.0)
+            os.replace(staged_piv_path, abs_dst)
+            return piv_res
         except Exception:
             pass
+        finally:
+            shutil.rmtree(pivot_temp_dir, ignore_errors=True)
 
     # Headless fallback when Excel COM is absent or fails
     from .power_tools import build_pivot_summary_and_chart

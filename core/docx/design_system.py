@@ -378,14 +378,31 @@ def set_cell_properties_clean(
     if valign is not None:
         new_nodes.append(parse_xml(f'<w:vAlign {NS_W} w:val="{valign}"/>'))
 
-    # Insert before trailing elements (hideMark / textDirection / tcFitText / existing vAlign)
-    after_tags = {qn("w:tcW"), qn("w:gridSpan"), qn("w:hMerge"), qn("w:vMerge")}
-    insert_idx = 0
-    for idx, child in enumerate(list(tcPr)):
-        if child.tag in after_tags:
-            insert_idx = idx + 1
-    for offset, node in enumerate(new_nodes):
-        tcPr.insert(insert_idx + offset, node)
+    # Insert every newly created node at its strict ECMA-376 CT_TcPr sequence position
+    tcpr_order = {
+        qn("w:cnfStyle"): 0,
+        qn("w:tcW"): 1,
+        qn("w:gridSpan"): 2,
+        qn("w:hMerge"): 3,
+        qn("w:vMerge"): 4,
+        qn("w:tcBorders"): 5,
+        qn("w:shd"): 6,
+        qn("w:noWrap"): 7,
+        qn("w:tcMar"): 8,
+        qn("w:textDirection"): 9,
+        qn("w:tcFitText"): 10,
+        qn("w:vAlign"): 11,
+        qn("w:hideMark"): 12,
+        qn("w:headers"): 13,
+    }
+    for node in new_nodes:
+        node_rank = tcpr_order.get(node.tag, 99)
+        insert_idx = len(tcPr)
+        for idx, child in enumerate(list(tcPr)):
+            if tcpr_order.get(child.tag, 99) > node_rank:
+                insert_idx = idx
+                break
+        tcPr.insert(insert_idx, node)
 
 
 def configure_document_page_setup(
@@ -1197,6 +1214,34 @@ def _read_vn_three_digits(num: int, read_zero_hundreds: bool) -> str:
     return " ".join(parts)
 
 
+def _parse_vn_number(val: Any) -> Optional[float]:
+    """Parse standard, VN thousands-dot (15.000.000), and VN comma-decimal (1.500.000,50) numbers."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    cleaned = re.sub(r"[^\d\-,.]", "", str(val).strip())
+    if not cleaned or cleaned in {"-", ".", ","}:
+        return None
+    if "," in cleaned and "." in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif "." in cleaned:
+        if re.fullmatch(r"-?\d{1,3}(?:\.\d{3})+", cleaned):
+            cleaned = cleaned.replace(".", "")
+    elif "," in cleaned:
+        if re.fullmatch(r"-?\d{1,3}(?:,\d{3})+", cleaned):
+            cleaned = cleaned.replace(",", "")
+        else:
+            cleaned = cleaned.replace(",", ".")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
 def number_to_vietnamese_words(
     val: Any,
     currency_unit: str = "đồng",
@@ -1205,21 +1250,10 @@ def number_to_vietnamese_words(
     """Convert numeric or formatted money value into standard Vietnamese words."""
     if val is None or str(val).strip() == "":
         return ""
-    if isinstance(val, (int, float)):
-        raw_num = round(float(val))
-    else:
-        cleaned = re.sub(r"[^\d\-,.]", "", str(val).strip())
-        # Handle VN thousands dots (e.g., 15.000.000) vs standard comma thousands (15,000,000)
-        if re.fullmatch(r"-?\d{1,3}(?:\.\d{3})+", cleaned):
-            cleaned = cleaned.replace(".", "")
-        elif re.fullmatch(r"-?\d{1,3}(?:,\d{3})+", cleaned):
-            cleaned = cleaned.replace(",", "")
-        else:
-            cleaned = cleaned.replace(",", "")
-        try:
-            raw_num = round(float(cleaned))
-        except ValueError:
-            return str(val)
+    parsed = _parse_vn_number(val)
+    if parsed is None:
+        return str(val)
+    raw_num = round(parsed)
 
     is_negative = raw_num < 0
     n = abs(raw_num)
@@ -1300,31 +1334,21 @@ def format_token_value(val: Any, spec: str = "") -> str:
 
     # Currency formatting
     if "vnd" in clean_spec or "currency" in clean_spec or "money" in clean_spec:
-        try:
-            num = float(re.sub(r"[^\d.-]", "", str(val)))
-            return f"{num:,.0f} ₫".replace(",", ".")
-        except Exception:
-            return str(val)
+        num = _parse_vn_number(val)
+        return f"{num:,.0f} ₫".replace(",", ".") if num is not None else str(val)
     if "usd" in clean_spec:
-        try:
-            num = float(re.sub(r"[^\d.-]", "", str(val)))
-            return f"${num:,.2f}"
-        except Exception:
-            return str(val)
+        num = _parse_vn_number(val)
+        return f"${num:,.2f}" if num is not None else str(val)
 
     # Number formatting
     if clean_spec == "int" or clean_spec.startswith("int"):
-        try:
-            num = float(re.sub(r"[^\d.-]", "", str(val)))
-            return f"{round(num):,}"
-        except Exception:
-            return str(val)
+        num = _parse_vn_number(val)
+        return f"{round(num):,}" if num is not None else str(val)
 
     if clean_spec.startswith("num") or "#" in clean_spec:
-        try:
-            num = float(re.sub(r"[^\d.-]", "", str(val)))
-            return f"{num:,.2f}" if "." in str(val) else f"{num:,.0f}"
-        except Exception:
+        num = _parse_vn_number(val)
+        if num is None:
             return str(val)
+        return f"{num:,.2f}" if (num % 1 != 0) else f"{num:,.0f}"
 
     return str(val)

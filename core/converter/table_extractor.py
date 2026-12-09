@@ -495,10 +495,13 @@ def _prune_ghost_columns(matrix: List[List[Any]]) -> List[List[Any]]:
     Detects and eliminates 'ghost columns' (columns that contain only empty/whitespace/None
     values across all rows of the table).
     """
-    if not matrix or not matrix[0]:
+    if not matrix:
         return matrix
 
-    num_cols = len(matrix[0])
+    num_cols = max((len(row) for row in matrix), default=0)
+    if num_cols == 0:
+        return matrix
+
     non_empty_col_indices: List[int] = []
     for c in range(num_cols):
         is_empty = True
@@ -511,7 +514,7 @@ def _prune_ghost_columns(matrix: List[List[Any]]) -> List[List[Any]]:
         if not is_empty:
             non_empty_col_indices.append(c)
 
-    if len(non_empty_col_indices) == num_cols:
+    if len(non_empty_col_indices) == num_cols and all(len(row) == num_cols for row in matrix):
         return matrix
 
     pruned_matrix: List[List[Any]] = []
@@ -935,7 +938,12 @@ def extract_md_tables_to_xlsx(
         if stripped.startswith("|") and stripped.endswith("|"):
             inner = stripped[1:-1]
             cols = [c.strip() for c in inner.split("|")]
-            if all(re.match(r"^:?-+:?$", c) for c in cols if c):
+            # Only treat a row immediately after the header as a GFM separator, requiring all cells non-empty dashes
+            if (
+                len(current_table_rows) == 1
+                and cols
+                and all(bool(c) and re.match(r"^:?-+:?$", c) for c in cols)
+            ):
                 continue
 
             current_table_rows.append(cols)

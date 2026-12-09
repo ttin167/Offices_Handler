@@ -294,6 +294,12 @@ def scan_python_ast_to_spec(source_path: str) -> Dict[str, Any]:
                 if fn.endswith(".py"):
                     py_files.append(os.path.join(root_dir, fn))
     else:
+        stripped = (source_path or "").strip()
+        if "\n" not in stripped and "\r" not in stripped and (
+            stripped.lower().endswith(".py")
+            or (("/" in stripped or "\\" in stripped) and "class " not in stripped)
+        ):
+            raise FileNotFoundError(f"Python source file or directory not found: {source_path}")
         # Raw python code string
         py_files = []
 
@@ -456,6 +462,53 @@ PRISMA_MODEL_RE = re.compile(
 )
 
 
+def _split_sql_top_level_commas(body: str) -> List[str]:
+    """Splits a SQL CREATE TABLE body by commas only at parenthesis depth 0 outside quotes."""
+    parts: List[str] = []
+    current: List[str] = []
+    depth = 0
+    quote_char: Optional[str] = None
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if quote_char is not None:
+            current.append(ch)
+            if ch == quote_char:
+                if i + 1 < n and body[i + 1] == quote_char:
+                    current.append(body[i + 1])
+                    i += 1
+                else:
+                    quote_char = None
+        else:
+            if ch in ("'", '"', "`"):
+                quote_char = ch
+                current.append(ch)
+            elif ch == "-" and i + 1 < n and body[i + 1] == "-":
+                # Skip single-line SQL comment
+                while i < n and body[i] != "\n":
+                    i += 1
+                continue
+            elif ch == "(":
+                depth += 1
+                current.append(ch)
+            elif ch == ")":
+                depth = max(0, depth - 1)
+                current.append(ch)
+            elif ch == "," and depth == 0:
+                seg = "".join(current).strip()
+                if seg:
+                    parts.append(seg)
+                current = []
+            else:
+                current.append(ch)
+        i += 1
+    tail = "".join(current).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def scan_sql_or_prisma_to_erd_spec(source_path: str) -> Dict[str, Any]:
     """
     Parses SQL DDL ('CREATE TABLE ...') or Prisma schema ('model ...') into
@@ -465,6 +518,12 @@ def scan_sql_or_prisma_to_erd_spec(source_path: str) -> Dict[str, Any]:
         with open(source_path, "r", encoding="utf-8", errors="ignore") as f:
             raw_text = f.read()
     else:
+        stripped = (source_path or "").strip()
+        if "\n" not in stripped and "\r" not in stripped and (
+            stripped.lower().endswith((".sql", ".prisma"))
+            or (("/" in stripped or "\\" in stripped) and "CREATE" not in stripped.upper() and "model " not in stripped)
+        ):
+            raise FileNotFoundError(f"Schema source file not found: {source_path}")
         raw_text = source_path
 
     entities: Dict[str, EntityInfo] = {}
@@ -482,8 +541,7 @@ def scan_sql_or_prisma_to_erd_spec(source_path: str) -> Dict[str, Any]:
             pk_cols: Set[str] = set()
             fk_cols: Set[str] = set()
 
-            for raw_line in body.split(","):
-                line = raw_line.strip()
+            for line in _split_sql_top_level_commas(body):
                 if not line:
                     continue
                 up = line.upper()
@@ -502,20 +560,24 @@ def scan_sql_or_prisma_to_erd_spec(source_path: str) -> Dict[str, Any]:
                     re.IGNORECASE,
                 )
                 if m_fk:
-                    fk_c = m_fk.group(1).strip().strip("`'\"[]")
+                    fk_list = [c.strip().strip("`'\"[]") for c in m_fk.group(1).split(",") if c.strip()]
+                    fk_label = ", ".join(fk_list)
                     ref_table = m_fk.group(2).strip()
-                    fk_cols.add(fk_c)
-                    rels.append(RelationshipInfo(source=tname, target=ref_table, label=fk_c))
-                    edges.append({"source": tname, "target": ref_table, "label": fk_c})
+                    fk_cols.update(fk_list)
+                    rels.append(RelationshipInfo(source=tname, target=ref_table, label=fk_label))
+                    edges.append({"source": tname, "target": ref_table, "label": fk_label})
                     continue
 
                 if up.startswith(("KEY ", "INDEX ", "UNIQUE ", "CHECK ", "CONSTRAINT ")):
                     continue
 
-                tokens = line.split()
-                if len(tokens) >= 2:
-                    cname = tokens[0].strip("`'\"[]")
-                    ctype = re.sub(r"\(.*?\)", "", tokens[1]).lower()
+                m_col = re.match(
+                    r"^[`\"'\[]?([A-Za-z0-9_]+)[`\"'\]]?\s+([A-Za-z0-9_]+)(?:\s*\([^)]*\))?",
+                    line,
+                )
+                if m_col:
+                    cname = m_col.group(1)
+                    ctype = m_col.group(2).lower()
                     is_pk = "PRIMARY KEY" in up
                     is_fk = "REFERENCES" in up
                     if is_pk:
@@ -552,10 +614,14 @@ def scan_sql_or_prisma_to_erd_spec(source_path: str) -> Dict[str, Any]:
 
     # 2. Check Prisma model blocks if no SQL tables matched
     if not entities:
-        for m in PRISMA_MODEL_RE.finditer(raw_text):
-            mname = m.group(1).strip()
-            body = m.group(2)
+        prisma_blocks = [(m.group(1).strip(), m.group(2)) for m in PRISMA_MODEL_RE.finditer(raw_text)]
+        known_models = {mname for mname, _ in prisma_blocks}
+        explicit_rel_pairs: Set[Tuple[str, str]] = set()
+        seen_edges: Set[Tuple[str, str, str]] = set()
+
+        for mname, body in prisma_blocks:
             cols = []
+            fk_field_names: Set[str] = set()
             for raw_line in body.splitlines():
                 line = raw_line.strip()
                 if not line or line.startswith("//") or line.startswith("@@"):
@@ -563,9 +629,36 @@ def scan_sql_or_prisma_to_erd_spec(source_path: str) -> Dict[str, Any]:
                 parts = line.split()
                 if len(parts) >= 2:
                     fname = parts[0]
-                    ftype = parts[1].rstrip("?[]")
+                    raw_ftype = parts[1]
+                    ftype = raw_ftype.rstrip("?[]")
+                    m_rel_fields = re.search(r"@relation\([^)]*fields:\s*\[([^\]]+)\]", line)
+                    if m_rel_fields:
+                        fk_list = [f.strip().strip("\"'") for f in m_rel_fields.group(1).split(",") if f.strip()]
+                        fk_field_names.update(fk_list)
+                        if ftype in known_models:
+                            fk_label = ", ".join(fk_list) or fname
+                            edge_key = (mname, ftype, fk_label)
+                            explicit_rel_pairs.add((mname, ftype))
+                            explicit_rel_pairs.add((ftype, mname))
+                            if edge_key not in seen_edges:
+                                seen_edges.add(edge_key)
+                                rels.append(RelationshipInfo(source=mname, target=ftype, label=fk_label))
+                                edges.append({"source": mname, "target": ftype, "label": fk_label})
+                    elif "@relation" in line and ftype in known_models:
+                        edge_key = (mname, ftype, fname)
+                        explicit_rel_pairs.add((mname, ftype))
+                        explicit_rel_pairs.add((ftype, mname))
+                        if edge_key not in seen_edges:
+                            seen_edges.add(edge_key)
+                            rels.append(RelationshipInfo(source=mname, target=ftype, label=fname))
+                            edges.append({"source": mname, "target": ftype, "label": fname})
                     key_tag = "PK" if "@id" in line else ("FK" if "@relation" in line or fname.endswith("Id") else "")
                     cols.append(ColumnInfo(name=fname, type=ftype, key=key_tag))
+
+            for c in cols:
+                if c.name in fk_field_names and c.key != "PK":
+                    c.key = "FK"
+
             entities[mname] = EntityInfo(
                 name=mname,
                 columns=cols,
@@ -580,6 +673,32 @@ def scan_sql_or_prisma_to_erd_spec(source_path: str) -> Dict[str, Any]:
                     for c in cols
                 ],
             })
+
+        # Fallback: infer implicit Prisma model references only when no explicit @relation exists for that pair
+        for mname, body in prisma_blocks:
+            for raw_line in body.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("//") or line.startswith("@@"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2:
+                    fname = parts[0]
+                    raw_ftype = parts[1]
+                    ftype = raw_ftype.rstrip("?[]")
+                    if (
+                        ftype in known_models
+                        and ftype != mname
+                        and "[]" not in raw_ftype
+                        and "@relation" not in line
+                        and (mname, ftype) not in explicit_rel_pairs
+                    ):
+                        edge_key = (mname, ftype, fname)
+                        explicit_rel_pairs.add((mname, ftype))
+                        explicit_rel_pairs.add((ftype, mname))
+                        if edge_key not in seen_edges:
+                            seen_edges.add(edge_key)
+                            rels.append(RelationshipInfo(source=mname, target=ftype, label=fname))
+                            edges.append({"source": mname, "target": ftype, "label": fname})
 
     mmd_lines = ["erDiagram"]
     for tname, ent in entities.items():

@@ -74,6 +74,22 @@ class ListContextTracker:
         # Ensure base abstractNum templates are registered in numbering.xml
         ensure_numbering_definitions(self.doc)
 
+        # Allocate numId strictly above any existing <w:num w:numId> in the document
+        try:
+            n_part = getattr(self.doc.part, "numbering_part", None)
+            existing_num_ids = (
+                [
+                    int(el.get(qn("w:numId")))
+                    for el in n_part.element.findall(qn("w:num"))
+                    if str(el.get(qn("w:numId") or "")).isdigit()
+                ]
+                if n_part is not None
+                else []
+            )
+            self.next_num_id_counter = max(3000, max(existing_num_ids, default=0) + 1)
+        except Exception:
+            self.next_num_id_counter = 3000
+
     def allocate_ordered_num_id(self) -> int:
         """Creates a brand new <w:num> element with startOverride=1 for clean restart across levels 0, 1, 2."""
         num_id = self.next_num_id_counter
@@ -157,7 +173,7 @@ class ListContextTracker:
                 level=level,
                 text=clean_text,
                 is_checked=is_checked,
-                prefix=m_check.group(0)[:m_check.group(0).index(clean_text)]
+                prefix=m_check.group(0)[: m_check.start(2)],
             )
 
         # 2. Bullet List: - item, * item, + item
@@ -169,7 +185,7 @@ class ListContextTracker:
                 level=level,
                 text=clean_text,
                 is_checked=False,
-                prefix=m_bullet.group(0)[:m_bullet.group(0).index(clean_text)]
+                prefix=m_bullet.group(0)[: m_bullet.start(1)],
             )
 
         # 3. Ordered List: 1. item, 2) item
@@ -182,7 +198,7 @@ class ListContextTracker:
                 level=level,
                 text=clean_text,
                 raw_number=raw_num,
-                prefix=m_ordered.group(0)[:m_ordered.group(0).index(clean_text)]
+                prefix=m_ordered.group(0)[: m_ordered.start(2)],
             )
 
         return None

@@ -109,6 +109,161 @@ def _parse_column_list(spec: Union[str, Sequence[str], None]) -> List[str]:
     return [str(item).strip() for item in spec if str(item).strip()]
 
 
+def _resolve_streaming_col_idx(
+    spec: str,
+    lookup: Dict[str, int],
+    max_col: int,
+    sheet_title: str,
+) -> int:
+    """Resolve 1-based column index from header/letter/digit specifier, rejecting 0 and out-of-range (xlsx-1-13)."""
+    s = str(spec or "").strip()
+    if not s:
+        raise ValueError("Column specifier cannot be empty.")
+    if s.lower() in lookup:
+        return lookup[s.lower()]
+    if s.isdigit():
+        idx = int(s)
+        if idx < 1 or idx > max_col:
+            raise ValueError(
+                f"Column index '{spec}' out of valid range 1..{max_col} in sheet '{sheet_title}'."
+            )
+        return idx
+    if re.fullmatch(r"[A-Za-z]{1,3}", s):
+        idx = column_index_from_string(s.upper())
+        if idx < 1 or idx > max(max_col, 1):
+            raise ValueError(
+                f"Column '{spec}' out of valid range 1..{max_col} in sheet '{sheet_title}'."
+            )
+        return idx
+    raise ValueError(f"Column '{spec}' not found in sheet '{sheet_title}'.")
+
+
+_DELETE_FORMULA_REF_RE = re.compile(
+    r'"(?:[^"]|"")*"'
+    r"|((?:(?:'[^']+'|[A-Za-z0-9_.]+)!)?)(\$?[A-Za-z]{1,3})(\$?[0-9]+)"
+    r"(?:\s*:\s*(\$?[A-Za-z]{1,3})(\$?[0-9]+))?"
+)
+
+
+def _remap_range_endpoints(lo: int, hi: int, del_set: set[int]) -> Optional[Tuple[int, int]]:
+    while lo <= hi and lo in del_set:
+        lo += 1
+    while hi >= lo and hi in del_set:
+        hi -= 1
+    if lo > hi:
+        return None
+    new_lo = lo - sum(1 for d in del_set if d < lo)
+    new_hi = hi - sum(1 for d in del_set if d < hi)
+    return new_lo, new_hi
+
+
+def _remap_range_str_for_deletions(range_ref: str, del_rows: set[int], del_cols: set[int]) -> Optional[str]:
+    parts = [p.strip() for p in range_ref.split(":", 1)]
+    if len(parts) != 2:
+        return range_ref
+    m1 = re.match(r"^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$", parts[0])
+    m2 = re.match(r"^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$", parts[1])
+    if not m1 or not m2:
+        return range_ref
+    c1 = column_index_from_string(m1.group(2).upper())
+    r1 = int(m1.group(4))
+    c2 = column_index_from_string(m2.group(2).upper())
+    r2 = int(m2.group(4))
+    new_cs = _remap_range_endpoints(min(c1, c2), max(c1, c2), del_cols)
+    new_rs = _remap_range_endpoints(min(r1, r2), max(r1, r2), del_rows)
+    if new_cs is None or new_rs is None:
+        return None
+    return (
+        f"{m1.group(1)}{get_column_letter(new_cs[0])}{m1.group(3)}{new_rs[0]}:"
+        f"{m2.group(1)}{get_column_letter(new_cs[1])}{m2.group(3)}{new_rs[1]}"
+    )
+
+
+def _remap_formula_for_deletions(
+    formula: str,
+    sheet_title: str,
+    del_rows: set[int],
+    del_cols: set[int],
+) -> str:
+    """Shift formula cell/range references after deleting blank rows/columns (ERR_XLSX_002)."""
+    if not formula or not formula.startswith("=") or (not del_rows and not del_cols):
+        return formula
+
+    target_sheet_low = sheet_title.strip().lower()
+
+    def _repl(m: re.Match) -> str:
+        if m.group(2) is None:
+            return m.group(0)  # Double-quoted string literal
+        sheet_prefix = m.group(1) or ""
+        if sheet_prefix:
+            raw_sh = sheet_prefix[:-1].strip()
+            if raw_sh.startswith("'") and raw_sh.endswith("'"):
+                raw_sh = raw_sh[1:-1].replace("''", "'")
+            if raw_sh.lower() != target_sheet_low:
+                return m.group(0)
+
+        c1_s, r1_s = m.group(2), m.group(3)
+        c2_s, r2_s = m.group(4), m.group(5)
+        c1_dollar = "$" if "$" in c1_s else ""
+        r1_dollar = "$" if "$" in r1_s else ""
+        c1 = column_index_from_string(c1_s.replace("$", "").upper())
+        r1 = int(r1_s.replace("$", ""))
+
+        if c2_s and r2_s:
+            c2_dollar = "$" if "$" in c2_s else ""
+            r2_dollar = "$" if "$" in r2_s else ""
+            c2 = column_index_from_string(c2_s.replace("$", "").upper())
+            r2 = int(r2_s.replace("$", ""))
+            new_cs = _remap_range_endpoints(min(c1, c2), max(c1, c2), del_cols)
+            new_rs = _remap_range_endpoints(min(r1, r2), max(r1, r2), del_rows)
+            if new_cs is None or new_rs is None:
+                return "#REF!"
+            return (
+                f"{sheet_prefix}{c1_dollar}{get_column_letter(new_cs[0])}{r1_dollar}{new_rs[0]}:"
+                f"{c2_dollar}{get_column_letter(new_cs[1])}{r2_dollar}{new_rs[1]}"
+            )
+
+        if r1 in del_rows or c1 in del_cols:
+            return "#REF!"
+        new_r1 = r1 - sum(1 for d in del_rows if d < r1)
+        new_c1 = c1 - sum(1 for d in del_cols if d < c1)
+        return f"{sheet_prefix}{c1_dollar}{get_column_letter(new_c1)}{r1_dollar}{new_r1}"
+
+    return _DELETE_FORMULA_REF_RE.sub(_repl, formula)
+
+
+def _eval_ws_cell_with_fallback(
+    ws: Worksheet,
+    ws_val: Optional[Worksheet],
+    r: int,
+    c: int,
+    evaluator: Optional[ASTFormulaEvaluator],
+) -> Any:
+    """Resolve cell value prioritizing cached data_only value then ASTFormulaEvaluator (ERR_XLSX_015)."""
+    cell = ws.cell(r, c)
+    raw = cell.value
+    if not (isinstance(raw, str) and raw.startswith("=")):
+        return raw
+    if ws_val is not None:
+        v = ws_val.cell(r, c).value
+        if v is not None:
+            return v
+    if evaluator is not None:
+        ev_val = evaluator.get_cell_value(ws.title, cell.coordinate)
+        if isinstance(ev_val, list):
+            ev_val = ev_val[0][0] if ev_val and isinstance(ev_val[0], list) and ev_val[0] else (ev_val[0] if ev_val else None)
+        return ev_val
+    return raw
+
+
+def _copy_preserving_number_format(src_nf: Optional[str], val: Any, dst_cell: Any) -> None:
+    """Preserve number_format (dates, currency, '@') and enforce '@' on leading-zero strings (ERR_XLSX_007)."""
+    if isinstance(val, str) and val.startswith("0") and len(val) > 1 and val.isdigit():
+        dst_cell.number_format = "@"
+    elif src_nf and src_nf != "General":
+        dst_cell.number_format = src_nf
+
+
 def _cell_is_empty(val: Any) -> bool:
     if val is None:
         return True
@@ -212,62 +367,93 @@ def unpivot_worksheet(
         raise ValueError("Cần chỉ định ít nhất 1 cột giữ nguyên (id_columns).")
 
     wb = openpyxl.load_workbook(str(src))
-    ws = _select_worksheet(wb, sheet_name)
-    header_row = _detect_header_row(ws)
-    headers, _ = _get_header_map(ws, header_row)
-    max_col = ws.max_column or len(headers)
-    max_row = ws.max_row or header_row
+    wb_val: Optional[Any] = None
+    try:
+        ws = _select_worksheet(wb, sheet_name)
+        header_row = _detect_header_row(ws)
+        headers, _ = _get_header_map(ws, header_row)
+        max_col = ws.max_column or len(headers)
+        max_row = ws.max_row or header_row
 
-    id_indices = [_resolve_column_index(spec, ws, header_row) for spec in id_col_specs]
-    id_set = set(id_indices)
+        id_indices = [_resolve_column_index(spec, ws, header_row) for spec in id_col_specs]
+        id_set = set(id_indices)
 
-    val_specs = _parse_column_list(value_columns)
-    if val_specs:
-        val_indices = [_resolve_column_index(spec, ws, header_row) for spec in val_specs]
-    else:
-        val_indices = [c for c in range(1, max_col + 1) if c not in id_set]
+        val_specs = _parse_column_list(value_columns)
+        if val_specs:
+            val_indices = [_resolve_column_index(spec, ws, header_row) for spec in val_specs]
+        else:
+            val_indices = [c for c in range(1, max_col + 1) if c not in id_set]
 
-    if not val_indices:
-        raise ValueError("Không tìm thấy cột giá trị (value_columns) nào để xoay dọc (Unpivot).")
+        if not val_indices:
+            raise ValueError("Không tìm thấy cột giá trị (value_columns) nào để xoay dọc (Unpivot).")
 
-    if target_sheet_name in wb.sheetnames:
-        del wb[target_sheet_name]
-    out_ws = wb.create_sheet(title=target_sheet_name)
+        # ERR_XLSX_015: lazily load cached values / AST evaluator only when formula cells exist
+        check_cols = [*id_indices, *val_indices]
+        has_formulas = any(
+            isinstance(ws.cell(r, c).value, str) and str(ws.cell(r, c).value).startswith("=")
+            for r in range(header_row + 1, max_row + 1)
+            for c in check_cols
+        )
+        evaluator: Optional[ASTFormulaEvaluator] = None
+        ws_val: Optional[Worksheet] = None
+        if has_formulas:
+            wb_val = openpyxl.load_workbook(str(src), data_only=True)
+            ws_val = wb_val[ws.title]
+            evaluator = ASTFormulaEvaluator(wb)
 
-    id_headers = [headers[i - 1] for i in id_indices]
-    out_headers = [*id_headers, attribute_name.strip() or "ThuocTinh", value_name.strip() or "GiaTri"]
-    out_ws.append(out_headers)
-    _style_header_row(out_ws, 1, len(out_headers))
+        if target_sheet_name in wb.sheetnames:
+            del wb[target_sheet_name]
+        out_ws = wb.create_sheet(title=target_sheet_name)
 
-    rows_written = 0
-    for r in range(header_row + 1, max_row + 1):
-        id_vals = [ws.cell(r, c).value for c in id_indices]
-        if all(_cell_is_empty(v) for v in id_vals):
-            continue
+        id_headers = [headers[i - 1] for i in id_indices]
+        out_headers = [*id_headers, attribute_name.strip() or "ThuocTinh", value_name.strip() or "GiaTri"]
+        out_ws.append(out_headers)
+        _style_header_row(out_ws, 1, len(out_headers))
 
-        for vc in val_indices:
-            v = ws.cell(r, vc).value
-            if drop_empty and _cell_is_empty(v):
+        rows_written = 0
+        for r in range(header_row + 1, max_row + 1):
+            id_cells = [ws.cell(r, c) for c in id_indices]
+            id_vals = [_eval_ws_cell_with_fallback(ws, ws_val, r, c, evaluator) for c in id_indices]
+            if all(_cell_is_empty(v) for v in id_vals):
                 continue
-            attr_label = headers[vc - 1]
-            row_out = [*id_vals, attr_label, v]
-            out_ws.append([sanitize_xml_string(item) if isinstance(item, str) else item for item in row_out])
-            rows_written += 1
-            curr_r = rows_written + 1
-            for ci in range(1, len(out_headers) + 1):
-                cell = out_ws.cell(curr_r, ci)
-                cell.font = Font(name="Calibri", size=11)
-                cell.border = copy(_CELL_BORDER)
-                if rows_written % 2 == 0:
-                    cell.fill = copy(_ZEBRA_FILL)
 
-    out_ws.freeze_panes = "A2"
-    out_ws.auto_filter.ref = f"A1:{get_column_letter(len(out_headers))}{max(1, rows_written + 1)}"
-    out_ws.views.sheetView[0].showGridLines = True
-    _auto_fit_worksheet_columns(out_ws)
-    apply_worksheet_print_setup(out_ws, print_title_header_row=1)
+            for vc in val_indices:
+                v_cell = ws.cell(r, vc)
+                v = _eval_ws_cell_with_fallback(ws, ws_val, r, vc, evaluator)
+                if drop_empty and _cell_is_empty(v):
+                    continue
+                attr_label = headers[vc - 1]
+                row_out = [*id_vals, attr_label, v]
+                out_ws.append([sanitize_xml_string(item) if isinstance(item, str) else item for item in row_out])
+                rows_written += 1
+                curr_r = rows_written + 1
 
-    wb.save(str(dst))
+                # Preserve source number_format on ID columns & unpivoted value column (ERR_XLSX_007)
+                row_nfs: List[Optional[str]] = [
+                    *[c.number_format for c in id_cells],
+                    None,
+                    v_cell.number_format,
+                ]
+                for ci in range(1, len(out_headers) + 1):
+                    cell = out_ws.cell(curr_r, ci)
+                    cell.font = Font(name="Calibri", size=11)
+                    cell.border = copy(_CELL_BORDER)
+                    if rows_written % 2 == 0:
+                        cell.fill = copy(_ZEBRA_FILL)
+                    _copy_preserving_number_format(row_nfs[ci - 1], cell.value, cell)
+
+        out_ws.freeze_panes = "A2"
+        out_ws.auto_filter.ref = f"A1:{get_column_letter(len(out_headers))}{max(1, rows_written + 1)}"
+        out_ws.views.sheetView[0].showGridLines = True
+        _auto_fit_worksheet_columns(out_ws)
+        apply_worksheet_print_setup(out_ws, print_title_header_row=1)
+
+        wb.save(str(dst))
+    finally:
+        if wb_val is not None:
+            wb_val.close()
+        wb.close()
+
     safe_populate_cached_values(str(dst))
 
     return {
@@ -324,24 +510,12 @@ def _load_table_records(
             lookup.setdefault(name.lower(), c)
             lookup.setdefault(get_column_letter(c).lower(), c)
 
-        def _resolve_idx(spec: str) -> int:
-            s = str(spec or "").strip()
-            if not s:
-                raise ValueError("Column specifier cannot be empty.")
-            if s.lower() in lookup:
-                return lookup[s.lower()]
-            if s.isdigit():
-                return int(s)
-            if re.fullmatch(r"[A-Za-z]{1,3}", s):
-                from openpyxl.utils import column_index_from_string
-
-                return column_index_from_string(s.upper())
-            raise ValueError(f"Column '{spec}' not found in sheet '{ws.title}'.")
-
-        key_idx = _resolve_idx(key_col_spec)
-        amt_idx = _resolve_idx(amount_col_spec) if amount_col_spec else None
+        key_idx = _resolve_streaming_col_idx(key_col_spec, lookup, max_col, ws.title)
+        amt_idx = _resolve_streaming_col_idx(amount_col_spec, lookup, max_col, ws.title) if amount_col_spec else None
 
         records: List[Dict[str, Any]] = []
+        needs_formula_eval = False
+        ws_title = ws.title
         for r_idx, raw_row in enumerate(row_iter, start=header_row + 1):
             row_vals = list(raw_row)
             if len(row_vals) < max_col:
@@ -349,14 +523,13 @@ def _load_table_records(
             if all(_cell_is_empty(v) for v in row_vals):
                 continue
             raw_key = row_vals[key_idx - 1] if key_idx - 1 < len(row_vals) else None
+            raw_amt = row_vals[amt_idx - 1] if (amt_idx and amt_idx - 1 < len(row_vals)) else None
+            if raw_key is None or (amt_idx and raw_amt is None):
+                needs_formula_eval = True
             norm_key = _normalize_key_for_join(raw_key)
             if not norm_key:
                 continue
-            amt_val = (
-                _to_float_or_none(row_vals[amt_idx - 1])
-                if (amt_idx and amt_idx - 1 < len(row_vals))
-                else None
-            )
+            amt_val = _to_float_or_none(raw_amt) if amt_idx else None
             records.append(
                 {
                     "row": r_idx,
@@ -366,9 +539,54 @@ def _load_table_records(
                     "values": row_vals[:max_col],
                 }
             )
-        return headers, records, key_idx, amt_idx
     finally:
         wb.close()
+
+    # ERR_XLSX_015 fallback: evaluate uncached formula key/amount cells when workbook is not huge
+    if needs_formula_eval and not _is_large_xlsx(path):
+        wb_f = openpyxl.load_workbook(str(path), read_only=False, data_only=False)
+        try:
+            ws_f = wb_f[ws_title]
+            f_max_r = ws_f.max_row or header_row
+            has_formula_cells = any(
+                isinstance(ws_f.cell(r, c).value, str) and str(ws_f.cell(r, c).value).startswith("=")
+                for r in range(header_row + 1, f_max_r + 1)
+                for c in ([key_idx, amt_idx] if amt_idx else [key_idx])
+            )
+            if has_formula_cells:
+                ev = ASTFormulaEvaluator(wb_f)
+                wb_v2 = openpyxl.load_workbook(str(path), read_only=False, data_only=True)
+                try:
+                    ws_v2 = wb_v2[ws_title]
+                    rebuilt: List[Dict[str, Any]] = []
+                    for r in range(header_row + 1, f_max_r + 1):
+                        row_vals = [
+                            _eval_ws_cell_with_fallback(ws_f, ws_v2, r, c, ev)
+                            for c in range(1, max_col + 1)
+                        ]
+                        if all(_cell_is_empty(v) for v in row_vals):
+                            continue
+                        raw_key = row_vals[key_idx - 1]
+                        norm_key = _normalize_key_for_join(raw_key)
+                        if not norm_key:
+                            continue
+                        amt_val = _to_float_or_none(row_vals[amt_idx - 1]) if amt_idx else None
+                        rebuilt.append(
+                            {
+                                "row": r,
+                                "raw_key": raw_key,
+                                "norm_key": norm_key,
+                                "amount": amt_val,
+                                "values": row_vals,
+                            }
+                        )
+                    records = rebuilt
+                finally:
+                    wb_v2.close()
+        finally:
+            wb_f.close()
+
+    return headers, records, key_idx, amt_idx
 
 
 def _write_reconcile_sheet(
@@ -377,17 +595,27 @@ def _write_reconcile_sheet(
     headers: List[str],
     rows: List[List[Any]],
     accent_fill: Optional[PatternFill] = None,
+    key_col_indices: Sequence[int] = (1,),
 ) -> Worksheet:
     ws = wb.create_sheet(title=title)
     ws.append(headers)
     _style_header_row(ws, 1, len(headers))
 
+    key_col_set = set(key_col_indices)
     for idx, r_data in enumerate(rows, start=2):
-        ws.append([sanitize_xml_string(v) if isinstance(v, str) else v for v in r_data])
+        cleaned_row = []
+        for ci_1, v in enumerate(r_data, start=1):
+            if ci_1 in key_col_set and v is not None:
+                cleaned_row.append(sanitize_xml_string(str(v)))
+            else:
+                cleaned_row.append(sanitize_xml_string(v) if isinstance(v, str) else v)
+        ws.append(cleaned_row)
         for c in range(1, len(headers) + 1):
             cell = ws.cell(idx, c)
             cell.font = Font(name="Calibri", size=11)
             cell.border = copy(_CELL_BORDER)
+            if c in key_col_set or (isinstance(cell.value, str) and cell.value.startswith("0") and len(cell.value) > 1 and cell.value.isdigit()):
+                cell.number_format = "@"
             if accent_fill is not None and c == 1:
                 cell.fill = copy(accent_fill)
             elif idx % 2 == 1:
@@ -431,8 +659,8 @@ def reconcile_workbooks_by_key(
     eff_right_key = (right_key or "").strip() or left_key
     eff_right_amt = (right_amount_col or "").strip() or (left_amount_col.strip() if left_amount_col else None)
 
-    l_headers, l_records, _, l_amt_idx = _load_table_records(left_file, left_sheet, left_key, left_amount_col)
-    r_headers, r_records, _, r_amt_idx = _load_table_records(right_file, right_sheet, eff_right_key, eff_right_amt)
+    l_headers, l_records, l_key_idx, l_amt_idx = _load_table_records(left_file, left_sheet, left_key, left_amount_col)
+    r_headers, r_records, r_key_idx, r_amt_idx = _load_table_records(right_file, right_sheet, eff_right_key, eff_right_amt)
 
     # Index records by (norm_key, occurrence_idx) so duplicate keys match deterministically
     left_buckets: Dict[str, List[Dict[str, Any]]] = {}
@@ -461,14 +689,26 @@ def reconcile_workbooks_by_key(
             lr = l_list[i]
             rr = r_list[i]
             if check_amount:
-                la = lr["amount"] if lr["amount"] is not None else 0.0
-                ra = rr["amount"] if rr["amount"] is not None else 0.0
-                diff = round(la - ra, 4)
-                if abs(diff) <= tolerance:
-                    matched_rows.append([lr["raw_key"], lr["row"], rr["row"], la, ra, diff])
+                la = lr["amount"]
+                ra = rr["amount"]
+                if la is None or ra is None:
+                    mismatch_rows.append(
+                        [
+                            lr["raw_key"],
+                            lr["row"],
+                            rr["row"],
+                            la if la is not None else "MISSING",
+                            ra if ra is not None else "MISSING",
+                            "MISSING_AMOUNT",
+                        ]
+                    )
                 else:
-                    total_abs_variance += abs(diff)
-                    mismatch_rows.append([lr["raw_key"], lr["row"], rr["row"], la, ra, diff])
+                    diff = round(la - ra, 4)
+                    if abs(diff) <= tolerance:
+                        matched_rows.append([lr["raw_key"], lr["row"], rr["row"], la, ra, diff])
+                    else:
+                        total_abs_variance += abs(diff)
+                        mismatch_rows.append([lr["raw_key"], lr["row"], rr["row"], la, ra, diff])
             else:
                 matched_rows.append([lr["raw_key"], lr["row"], rr["row"]])
 
@@ -478,46 +718,49 @@ def reconcile_workbooks_by_key(
             only_right_rows.append([extra_r["raw_key"], extra_r["row"], *extra_r["values"]])
 
     out_wb = openpyxl.Workbook()
-    ws_sum = out_wb.active
-    assert ws_sum is not None
-    ws_sum.title = "_Reconcile_Summary"
+    try:
+        ws_sum = out_wb.active
+        assert ws_sum is not None
+        ws_sum.title = "_Reconcile_Summary"
 
-    ws_sum.append(["Hạng mục đối soát", "Số lượng dòng", "Ghi chú"])
-    _style_header_row(ws_sum, 1, 3)
+        ws_sum.append(["Hạng mục đối soát", "Số lượng dòng", "Ghi chú"])
+        _style_header_row(ws_sum, 1, 3)
 
-    summary_entries = [
-        ("Khớp hoàn toàn (Matched)", "=COUNTA(Matched!A:A)-1", "Trùng khóa và khớp số tiền (trong dung sai)"),
-        ("Khớp khóa nhưng lệch tiền (Amount_Mismatch)", "=COUNTA(Amount_Mismatch!A:A)-1", f"Dung sai kiểm tra: ±{tolerance}"),
-        (f"Chỉ có ở Bảng Trái ({left_file.name})", "=COUNTA(Only_In_Left!A:A)-1", "Thiếu ở bảng đối chiếu phải"),
-        (f"Chỉ có ở Bảng Phải ({right_file.name})", "=COUNTA(Only_In_Right!A:A)-1", "Phát sinh ngoài bảng trái"),
-        ("Tổng giá trị chênh lệch tuyệt đối", round(total_abs_variance, 2), "Tổng |Left - Right| của các dòng lệch"),
-    ]
-    fills = [_MATCHED_FILL, _MISMATCH_FILL, _ONLY_LEFT_FILL, _ONLY_RIGHT_FILL, _ZEBRA_FILL]
-    for idx, (label, formula_or_val, note) in enumerate(summary_entries, start=2):
-        ws_sum.append([label, formula_or_val, note])
-        for c in range(1, 4):
-            cell = ws_sum.cell(idx, c)
-            cell.font = Font(name="Calibri", size=11, bold=(c == 1))
-            cell.border = copy(_CELL_BORDER)
-            if c == 1:
-                cell.fill = copy(fills[idx - 2])
+        summary_entries = [
+            ("Khớp hoàn toàn (Matched)", "=COUNTA(Matched!A:A)-1", "Trùng khóa và khớp số tiền (trong dung sai)"),
+            ("Khớp khóa nhưng lệch tiền (Amount_Mismatch)", "=COUNTA(Amount_Mismatch!A:A)-1", f"Dung sai kiểm tra: ±{tolerance}"),
+            (f"Chỉ có ở Bảng Trái ({left_file.name})", "=COUNTA(Only_In_Left!A:A)-1", "Thiếu ở bảng đối chiếu phải"),
+            (f"Chỉ có ở Bảng Phải ({right_file.name})", "=COUNTA(Only_In_Right!A:A)-1", "Phát sinh ngoài bảng trái"),
+            ("Tổng giá trị chênh lệch tuyệt đối", round(total_abs_variance, 2), "Tổng |Left - Right| của các dòng lệch"),
+        ]
+        fills = [_MATCHED_FILL, _MISMATCH_FILL, _ONLY_LEFT_FILL, _ONLY_RIGHT_FILL, _ZEBRA_FILL]
+        for idx, (label, formula_or_val, note) in enumerate(summary_entries, start=2):
+            ws_sum.append([label, formula_or_val, note])
+            for c in range(1, 4):
+                cell = ws_sum.cell(idx, c)
+                cell.font = Font(name="Calibri", size=11, bold=(c == 1))
+                cell.border = copy(_CELL_BORDER)
+                if c == 1:
+                    cell.fill = copy(fills[idx - 2])
 
-    ws_sum.freeze_panes = "A2"
-    ws_sum.views.sheetView[0].showGridLines = True
-    _auto_fit_worksheet_columns(ws_sum)
-    apply_worksheet_print_setup(ws_sum, print_title_header_row=1)
+        ws_sum.freeze_panes = "A2"
+        ws_sum.views.sheetView[0].showGridLines = True
+        _auto_fit_worksheet_columns(ws_sum)
+        apply_worksheet_print_setup(ws_sum, print_title_header_row=1)
 
-    pair_headers = (
-        ["Khóa đối soát", "Dòng (Trái)", "Dòng (Phải)", "Số tiền Trái", "Số tiền Phải", "Chênh lệch (Trái - Phải)"]
-        if check_amount
-        else ["Khóa đối soát", "Dòng (Trái)", "Dòng (Phải)"]
-    )
-    _write_reconcile_sheet(out_wb, "Matched", pair_headers, matched_rows, accent_fill=_MATCHED_FILL)
-    _write_reconcile_sheet(out_wb, "Amount_Mismatch", pair_headers, mismatch_rows, accent_fill=_MISMATCH_FILL)
-    _write_reconcile_sheet(out_wb, "Only_In_Left", ["Khóa", "Dòng nguồn", *l_headers], only_left_rows, accent_fill=_ONLY_LEFT_FILL)
-    _write_reconcile_sheet(out_wb, "Only_In_Right", ["Khóa", "Dòng nguồn", *r_headers], only_right_rows, accent_fill=_ONLY_RIGHT_FILL)
+        pair_headers = (
+            ["Khóa đối soát", "Dòng (Trái)", "Dòng (Phải)", "Số tiền Trái", "Số tiền Phải", "Chênh lệch (Trái - Phải)"]
+            if check_amount
+            else ["Khóa đối soát", "Dòng (Trái)", "Dòng (Phải)"]
+        )
+        _write_reconcile_sheet(out_wb, "Matched", pair_headers, matched_rows, accent_fill=_MATCHED_FILL, key_col_indices=(1,))
+        _write_reconcile_sheet(out_wb, "Amount_Mismatch", pair_headers, mismatch_rows, accent_fill=_MISMATCH_FILL, key_col_indices=(1,))
+        _write_reconcile_sheet(out_wb, "Only_In_Left", ["Khóa", "Dòng nguồn", *l_headers], only_left_rows, accent_fill=_ONLY_LEFT_FILL, key_col_indices=(1, 2 + l_key_idx))
+        _write_reconcile_sheet(out_wb, "Only_In_Right", ["Khóa", "Dòng nguồn", *r_headers], only_right_rows, accent_fill=_ONLY_RIGHT_FILL, key_col_indices=(1, 2 + r_key_idx))
 
-    out_wb.save(str(dst))
+        out_wb.save(str(dst))
+    finally:
+        out_wb.close()
     safe_populate_cached_values(str(dst))
 
     return {
@@ -553,6 +796,9 @@ def _enrich_vietnamese_streaming(
 
     wb_in = openpyxl.load_workbook(str(src), read_only=True, data_only=True)
     wb_out = openpyxl.Workbook(write_only=True)
+    tmp_fd, tmp_save_path = tempfile.mkstemp(prefix=".vn_enrich_", suffix=".xlsx", dir=str(dst.parent))
+    os.close(tmp_fd)
+    need_replace = True
     try:
         ws_in = _select_worksheet(wb_in, sheet_name)
         ws_out = wb_out.create_sheet(title=ws_in.title[:31])
@@ -585,13 +831,7 @@ def _enrich_vietnamese_streaming(
         for i in range(max_col):
             lookup.setdefault(get_column_letter(i + 1).lower(), i + 1)
 
-        spec = source_column.strip()
-        if spec.lower() in lookup:
-            src_col_idx = lookup[spec.lower()]
-        elif spec.isdigit():
-            src_col_idx = int(spec)
-        else:
-            src_col_idx = column_index_from_string(spec.upper())
+        src_col_idx = _resolve_streaming_col_idx(source_column, lookup, max_col, ws_in.title)
 
         src_header = headers[src_col_idx - 1] if src_col_idx - 1 < len(headers) else source_column
         default_names = {
@@ -629,8 +869,8 @@ def _enrich_vietnamese_streaming(
                     converted_count += 1
             ws_out.append([*padded, out_val])
 
-        wb_out.save(str(dst))
-        return {
+        wb_out.save(tmp_save_path)
+        result_dict = {
             "ok": True,
             "output_path": str(dst),
             "sheet": ws_in.title,
@@ -643,6 +883,18 @@ def _enrich_vietnamese_streaming(
     finally:
         wb_in.close()
         wb_out.close()
+
+    try:
+        if need_replace and os.path.isfile(tmp_save_path):
+            os.replace(tmp_save_path, str(dst))
+    except Exception:
+        if os.path.exists(tmp_save_path):
+            try:
+                os.remove(tmp_save_path)
+            except OSError:
+                pass
+        raise
+    return result_dict
 
 
 def enrich_vietnamese_columns(
@@ -773,140 +1025,171 @@ def merge_or_split_sheets(
         raise ValueError("mode phải là 'merge_all_sheets' hoặc 'split_each_sheet'.")
 
     wb = openpyxl.load_workbook(str(src), data_only=False)
-    selected_names = _parse_column_list(sheet_names)
-    if selected_names:
-        target_sheets = [_select_worksheet(wb, nm) for nm in selected_names]
-    else:
-        target_sheets = list(wb.worksheets)
-
-    if not target_sheets:
-        raise ValueError("Workbook không có sheet nào để xử lý.")
-
-    if norm_mode == "merge_all_sheets":
-        dst = _resolve_output_path(src, output_path, "sheets_merged")
-        unified_headers: List[str] = []
-        seen_lower: set[str] = set()
-        sheet_payloads: List[Tuple[str, List[str], List[List[Any]]]] = []
-
-        for ws in target_sheets:
-            if ws.title == target_sheet_name:
-                continue
-            h_row = _detect_header_row(ws)
-            hdrs, _ = _get_header_map(ws, h_row)
-            for h in hdrs:
-                if h.lower() not in seen_lower:
-                    seen_lower.add(h.lower())
-                    unified_headers.append(h)
-
-            rows_data: List[List[Any]] = []
-            for r in range(h_row + 1, (ws.max_row or h_row) + 1):
-                vals = [ws.cell(r, c).value for c in range(1, len(hdrs) + 1)]
-                if all(_cell_is_empty(v) for v in vals):
-                    continue
-                rows_data.append(vals)
-            sheet_payloads.append((ws.title, hdrs, rows_data))
-
-        out_wb = openpyxl.Workbook()
-        out_ws = out_wb.active
-        assert out_ws is not None
-        out_ws.title = target_sheet_name
-
-        final_headers = ["Source_Sheet", *unified_headers]
-        out_ws.append(final_headers)
-        _style_header_row(out_ws, 1, len(final_headers))
-
-        total_rows = 0
-        for s_title, hdrs, rows_data in sheet_payloads:
-            hdr_pos = {h.lower(): idx for idx, h in enumerate(hdrs)}
-            for r_vals in rows_data:
-                aligned = [s_title]
-                for uh in unified_headers:
-                    pos = hdr_pos.get(uh.lower())
-                    val = r_vals[pos] if pos is not None and pos < len(r_vals) else None
-                    aligned.append(sanitize_xml_string(val) if isinstance(val, str) else val)
-                out_ws.append(aligned)
-                total_rows += 1
-                cur_r = total_rows + 1
-                for ci in range(1, len(final_headers) + 1):
-                    cell = out_ws.cell(cur_r, ci)
-                    cell.font = Font(name="Calibri", size=11)
-                    cell.border = copy(_CELL_BORDER)
-                    if total_rows % 2 == 0:
-                        cell.fill = copy(_ZEBRA_FILL)
-
-        out_ws.freeze_panes = "A2"
-        out_ws.auto_filter.ref = f"A1:{get_column_letter(len(final_headers))}{max(1, total_rows + 1)}"
-        out_ws.views.sheetView[0].showGridLines = True
-        _auto_fit_worksheet_columns(out_ws)
-        apply_worksheet_print_setup(out_ws, print_title_header_row=1)
-        out_wb.save(str(dst))
-        safe_populate_cached_values(str(dst))
-
-        return {
-            "ok": True,
-            "mode": norm_mode,
-            "output_path": str(dst),
-            "sheets_merged": len(sheet_payloads),
-            "total_rows": total_rows,
-            "target_sheet": target_sheet_name,
-        }
-
-    # split_each_sheet -> ZIP archive of single-sheet .xlsx files (single-load O(1) parse)
-    if output_path:
-        dst_zip = Path(output_path)
-    else:
-        dst_zip = src.with_name(f"{src.stem}_sheets_split.zip")
-    dst_zip.parent.mkdir(parents=True, exist_ok=True)
-
-    staging_dir = tempfile.mkdtemp(prefix="ag_split_sheets_")
-    created_files: List[str] = []
     try:
-        for idx, ws in enumerate(target_sheets, start=1):
-            child_wb = openpyxl.Workbook()
-            child_ws = child_wb.active
-            assert child_ws is not None
-            child_ws.title = ws.title[:31] or f"Sheet{idx}"
+        selected_names = _parse_column_list(sheet_names)
+        if selected_names:
+            target_sheets = [_select_worksheet(wb, nm) for nm in selected_names]
+        else:
+            target_sheets = list(wb.worksheets)
 
-            max_r = ws.max_row or 0
-            max_c = ws.max_column or 0
-            for c_idx in range(1, max_c + 1):
-                col_l = get_column_letter(c_idx)
-                if col_l in ws.column_dimensions and ws.column_dimensions[col_l].width:
-                    child_ws.column_dimensions[col_l].width = ws.column_dimensions[col_l].width
+        if not target_sheets:
+            raise ValueError("Workbook không có sheet nào để xử lý.")
 
-            for r_idx in range(1, max_r + 1):
-                if r_idx in ws.row_dimensions and ws.row_dimensions[r_idx].height:
-                    child_ws.row_dimensions[r_idx].height = ws.row_dimensions[r_idx].height
+        if norm_mode == "merge_all_sheets":
+            dst = _resolve_output_path(src, output_path, "sheets_merged")
+            wb_val = openpyxl.load_workbook(str(src), data_only=True)
+            evaluator: Optional[ASTFormulaEvaluator] = None
+            out_wb = openpyxl.Workbook()
+            try:
+                has_any_formula = any(
+                    isinstance(ws.cell(r, c).value, str) and str(ws.cell(r, c).value).startswith("=")
+                    for ws in target_sheets
+                    if ws.title != target_sheet_name
+                    for r in range(1, (ws.max_row or 0) + 1)
+                    for c in range(1, (ws.max_column or 0) + 1)
+                )
+                if has_any_formula:
+                    evaluator = ASTFormulaEvaluator(wb)
+
+                unified_headers: List[str] = []
+                seen_lower: set[str] = set()
+                sheet_payloads: List[Tuple[str, List[str], List[List[Tuple[Any, Optional[str]]]]]] = []
+
+                for ws in target_sheets:
+                    if ws.title == target_sheet_name:
+                        continue
+                    ws_val = wb_val[ws.title]
+                    h_row = _detect_header_row(ws)
+                    hdrs, _ = _get_header_map(ws, h_row)
+                    for h in hdrs:
+                        if h.lower() not in seen_lower:
+                            seen_lower.add(h.lower())
+                            unified_headers.append(h)
+
+                    rows_data: List[List[Tuple[Any, Optional[str]]]] = []
+                    for r in range(h_row + 1, (ws.max_row or h_row) + 1):
+                        row_pairs = [
+                            (
+                                _eval_ws_cell_with_fallback(ws, ws_val, r, c, evaluator),
+                                ws.cell(r, c).number_format,
+                            )
+                            for c in range(1, len(hdrs) + 1)
+                        ]
+                        if all(_cell_is_empty(v) for v, _ in row_pairs):
+                            continue
+                        rows_data.append(row_pairs)
+                    sheet_payloads.append((ws.title, hdrs, rows_data))
+
+                out_ws = out_wb.active
+                assert out_ws is not None
+                out_ws.title = target_sheet_name
+
+                final_headers = ["Source_Sheet", *unified_headers]
+                out_ws.append(final_headers)
+                _style_header_row(out_ws, 1, len(final_headers))
+
+                total_rows = 0
+                for s_title, hdrs, rows_data in sheet_payloads:
+                    hdr_pos = {h.lower(): idx for idx, h in enumerate(hdrs)}
+                    for r_pairs in rows_data:
+                        aligned_vals: List[Any] = [s_title]
+                        aligned_nfs: List[Optional[str]] = [None]
+                        for uh in unified_headers:
+                            pos = hdr_pos.get(uh.lower())
+                            if pos is not None and pos < len(r_pairs):
+                                val, nf = r_pairs[pos]
+                            else:
+                                val, nf = None, None
+                            aligned_vals.append(sanitize_xml_string(val) if isinstance(val, str) else val)
+                            aligned_nfs.append(nf)
+                        out_ws.append(aligned_vals)
+                        total_rows += 1
+                        cur_r = total_rows + 1
+                        for ci in range(1, len(final_headers) + 1):
+                            cell = out_ws.cell(cur_r, ci)
+                            cell.font = Font(name="Calibri", size=11)
+                            cell.border = copy(_CELL_BORDER)
+                            if total_rows % 2 == 0:
+                                cell.fill = copy(_ZEBRA_FILL)
+                            _copy_preserving_number_format(aligned_nfs[ci - 1], cell.value, cell)
+
+                out_ws.freeze_panes = "A2"
+                out_ws.auto_filter.ref = f"A1:{get_column_letter(len(final_headers))}{max(1, total_rows + 1)}"
+                out_ws.views.sheetView[0].showGridLines = True
+                _auto_fit_worksheet_columns(out_ws)
+                apply_worksheet_print_setup(out_ws, print_title_header_row=1)
+                out_wb.save(str(dst))
+            finally:
+                wb_val.close()
+                out_wb.close()
+
+            safe_populate_cached_values(str(dst))
+            return {
+                "ok": True,
+                "mode": norm_mode,
+                "output_path": str(dst),
+                "sheets_merged": len(sheet_payloads),
+                "total_rows": total_rows,
+                "target_sheet": target_sheet_name,
+            }
+
+        # split_each_sheet -> ZIP archive of single-sheet .xlsx files (single-load O(1) parse)
+        if output_path:
+            dst_zip = Path(output_path)
+        else:
+            dst_zip = src.with_name(f"{src.stem}_sheets_split.zip")
+        dst_zip.parent.mkdir(parents=True, exist_ok=True)
+
+        staging_dir = tempfile.mkdtemp(prefix="ag_split_sheets_")
+        created_files: List[str] = []
+        try:
+            for idx, ws in enumerate(target_sheets, start=1):
+                child_wb = openpyxl.Workbook()
+                child_ws = child_wb.active
+                assert child_ws is not None
+                child_ws.title = ws.title[:31] or f"Sheet{idx}"
+
+                max_r = ws.max_row or 0
+                max_c = ws.max_column or 0
                 for c_idx in range(1, max_c + 1):
-                    src_c = ws.cell(r_idx, c_idx)
-                    dst_c = child_ws.cell(r_idx, c_idx, value=src_c.value)
-                    _clone_cell_style(src_c, dst_c)
-                    if src_c.data_type == "s":
-                        dst_c.data_type = "s"
+                    col_l = get_column_letter(c_idx)
+                    if col_l in ws.column_dimensions and ws.column_dimensions[col_l].width:
+                        child_ws.column_dimensions[col_l].width = ws.column_dimensions[col_l].width
 
-            for rng in ws.merged_cells.ranges:
-                try:
-                    child_ws.merge_cells(str(rng))
-                except Exception:
-                    pass
-            if ws.freeze_panes:
-                child_ws.freeze_panes = ws.freeze_panes
-            child_ws.views.sheetView[0].showGridLines = True
-            apply_worksheet_print_setup(child_ws)
+                for r_idx in range(1, max_r + 1):
+                    if r_idx in ws.row_dimensions and ws.row_dimensions[r_idx].height:
+                        child_ws.row_dimensions[r_idx].height = ws.row_dimensions[r_idx].height
+                    for c_idx in range(1, max_c + 1):
+                        src_c = ws.cell(r_idx, c_idx)
+                        dst_c = child_ws.cell(r_idx, c_idx, value=src_c.value)
+                        _clone_cell_style(src_c, dst_c)
+                        if src_c.data_type == "s":
+                            dst_c.data_type = "s"
 
-            safe_slug = _safe_filename_slug(ws.title, fallback=f"Sheet_{idx}")
-            file_name = f"{idx:02d}_{safe_slug}.xlsx"
-            file_path = os.path.join(staging_dir, file_name)
-            child_wb.save(file_path)
-            child_wb.close()
-            created_files.append(file_name)
+                for rng in ws.merged_cells.ranges:
+                    try:
+                        child_ws.merge_cells(str(rng))
+                    except Exception:
+                        pass
+                if ws.freeze_panes:
+                    child_ws.freeze_panes = ws.freeze_panes
+                child_ws.views.sheetView[0].showGridLines = True
+                apply_worksheet_print_setup(child_ws)
 
-        with zipfile.ZipFile(str(dst_zip), "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for fname in created_files:
-                zf.write(os.path.join(staging_dir, fname), arcname=fname)
+                safe_slug = _safe_filename_slug(ws.title, fallback=f"Sheet_{idx}")
+                file_name = f"{idx:02d}_{safe_slug}.xlsx"
+                file_path = os.path.join(staging_dir, file_name)
+                child_wb.save(file_path)
+                child_wb.close()
+                created_files.append(file_name)
+
+            with zipfile.ZipFile(str(dst_zip), "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for fname in created_files:
+                    zf.write(os.path.join(staging_dir, fname), arcname=fname)
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
     finally:
         wb.close()
-        shutil.rmtree(staging_dir, ignore_errors=True)
 
     return {
         "ok": True,
@@ -998,27 +1281,67 @@ def cleanup_and_finalize_workbook(
                             cell.comment = None
                             comments_removed += 1
 
-            # Delete completely empty rows outside/below any merged ranges so merges never shift out of sync
+            # Determine completely empty rows & cols outside merged ranges so formulas/tables stay aligned (ERR_XLSX_002)
+            empty_rows: List[int] = []
             if remove_blank_rows and max_r > 0:
                 safe_floor_row = max((rng.max_row for rng in ws.merged_cells.ranges), default=0)
                 if max_r > safe_floor_row:
-                    empty_rows: List[int] = []
                     for r in range(safe_floor_row + 1, max_r + 1):
                         if all(_cell_is_empty(ws.cell(r, c).value) for c in range(1, max_c + 1)):
                             empty_rows.append(r)
-                    if empty_rows:
-                        blank_rows_removed += _delete_rows_grouped(ws, empty_rows)
 
-            # Delete completely empty columns outside/right of any merged ranges
-            if remove_blank_cols and (ws.max_column or 0) > 0:
+            empty_cols: List[int] = []
+            if remove_blank_cols and max_c > 0:
                 safe_floor_col = max((rng.max_col for rng in ws.merged_cells.ranges), default=0)
-                cur_max_r = ws.max_row or 0
-                cur_max_c = ws.max_column or 0
-                if cur_max_c > safe_floor_col:
-                    for c in range(cur_max_c, safe_floor_col, -1):
-                        if all(_cell_is_empty(ws.cell(r, c).value) for r in range(1, cur_max_r + 1)):
-                            ws.delete_cols(c, 1)
-                            blank_cols_removed += 1
+                if max_c > safe_floor_col:
+                    empty_row_set = set(empty_rows)
+                    for c in range(safe_floor_col + 1, max_c + 1):
+                        if all(
+                            _cell_is_empty(ws.cell(r, c).value)
+                            for r in range(1, max_r + 1)
+                            if r not in empty_row_set
+                        ):
+                            empty_cols.append(c)
+
+            if empty_rows or empty_cols:
+                del_row_set = set(empty_rows)
+                del_col_set = set(empty_cols)
+
+                if not paste_values:
+                    for r in range(1, max_r + 1):
+                        if r in del_row_set:
+                            continue
+                        for c in range(1, max_c + 1):
+                            if c in del_col_set:
+                                continue
+                            cell = ws.cell(r, c)
+                            if isinstance(cell.value, str) and cell.value.startswith("="):
+                                cell.value = _remap_formula_for_deletions(
+                                    cell.value, ws.title, del_row_set, del_col_set
+                                )
+
+                if ws.auto_filter and ws.auto_filter.ref:
+                    remapped_af = _remap_range_str_for_deletions(
+                        str(ws.auto_filter.ref), del_row_set, del_col_set
+                    )
+                    if remapped_af:
+                        ws.auto_filter.ref = remapped_af
+
+                if getattr(ws, "tables", None):
+                    for tbl in ws.tables.values():
+                        if getattr(tbl, "ref", None):
+                            remapped_tbl = _remap_range_str_for_deletions(
+                                str(tbl.ref), del_row_set, del_col_set
+                            )
+                            if remapped_tbl:
+                                tbl.ref = remapped_tbl
+
+                if empty_rows:
+                    blank_rows_removed += _delete_rows_grouped(ws, empty_rows)
+                if empty_cols:
+                    for c in sorted(empty_cols, reverse=True):
+                        ws.delete_cols(c, 1)
+                        blank_cols_removed += 1
 
             if unprotect:
                 ws.protection.sheet = False

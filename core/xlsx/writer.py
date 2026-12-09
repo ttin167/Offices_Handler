@@ -465,13 +465,17 @@ class UniversalExcelEngine:
         target = output_path or self.source_path
         if not target:
             raise ValueError("No output path specified for workbook save")
-        self.wb.save(target)
+        dest = os.path.abspath(target)
+        out_dir = os.path.dirname(dest)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        self.wb.save(dest)
         try:
             from core.xlsx.formula_evaluator import ASTFormulaEvaluator
-            ASTFormulaEvaluator.populate_cached_values(target)
+            ASTFormulaEvaluator.populate_cached_values(dest)
         except Exception:
             pass
-        return target
+        return dest
 
     def find_anchor(self, sheet_name: str, keyword: str, max_row: int = 150) -> Optional[Tuple[int, int]]:
         """
@@ -807,9 +811,9 @@ class UniversalExcelEngine:
                 if not isinstance(cell, Cell):
                     continue
 
-                is_id = (c_offset in id_cols) or (curr_col in id_cols)
+                is_id = c_offset in id_cols
 
-                if is_id:
+                if is_id and not (isinstance(val, str) and val.startswith("=")):
                     cell.number_format = "@"
                     cell.value = str(val) if val is not None else ""
                 elif isinstance(val, str) and val.startswith("="):
@@ -1251,11 +1255,13 @@ class UniversalExcelEngine:
 
         # 3. Populate Sheet Entries
         child_sheets = [s for s in self.wb.sheetnames if s != index_name]
+        escaped_index_name = index_name.replace("'", "''")
         for s_idx, sname in enumerate(child_sheets, start=1):
             row_idx = s_idx + 3
             child_ws = self.wb[sname]
             r_count = child_ws.max_row
             desc = (descriptions or {}).get(sname, f"Bảng dữ liệu trích xuất phân hệ {sname}")
+            escaped_sname = sname.replace("'", "''")
 
             bg_color = "F8FAFC" if s_idx % 2 == 0 else "FFFFFF"
             row_fill = PatternFill(fill_type="solid", start_color=bg_color, end_color=bg_color)
@@ -1286,7 +1292,7 @@ class UniversalExcelEngine:
 
             # Cột 5: Hyperlink nhảy trang
             c5 = idx_sheet.cell(row=row_idx, column=5)
-            c5.value = f'=HYPERLINK("#\'{sname}\'!A1", "👉 Mở Bảng")'
+            c5.value = f'=HYPERLINK("#\'{escaped_sname}\'!A1", "👉 Mở Bảng")'
             c5.alignment = Alignment(horizontal="center", vertical="center")
             c5.font = Font(name="Segoe UI", size=10, bold=True, color="1D4ED8", underline="single")
 
@@ -1296,9 +1302,45 @@ class UniversalExcelEngine:
 
             idx_sheet.row_dimensions[row_idx].height = 22
 
-            # 4. Attach back link to child sheet if requested
+            # 4. Attach back link without clobbering existing A1 header data
             if back_links and child_ws.max_row >= 1:
-                child_ws["A1"].value = f'=HYPERLINK("#\'{index_name}\'!A1", "⬅ Về Trang Mục Lục")'
+                existing_a1 = child_ws["A1"].value
+                already_backlink = (
+                    isinstance(existing_a1, str)
+                    and existing_a1.startswith("=HYPERLINK(")
+                    and index_name in existing_a1
+                )
+                if existing_a1 is not None and not already_backlink:
+                    child_ws.insert_rows(1, 1)
+                    self.shift_formulas_in_sheet(sname, insert_row=1, delta_rows=1)
+                    shifted_merges = []
+                    for m_range in list(child_ws.merged_cells.ranges):
+                        min_c, min_r, max_c, max_r = m_range.bounds
+                        shifted_merges.append(
+                            (
+                                m_range,
+                                f"{get_column_letter(min_c)}{min_r + 1}:{get_column_letter(max_c)}{max_r + 1}",
+                            )
+                        )
+                    for old_mr, new_mc in shifted_merges:
+                        child_ws.merged_cells.remove(old_mr)
+                        child_ws.merge_cells(new_mc)
+                    if child_ws.auto_filter and child_ws.auto_filter.ref:
+                        af_m = re.match(
+                            r"^([A-Za-z]+)(\d+):([A-Za-z]+)(\d+)$",
+                            str(child_ws.auto_filter.ref).replace("$", "").strip(),
+                        )
+                        if af_m:
+                            child_ws.auto_filter.ref = (
+                                f"{af_m.group(1)}{int(af_m.group(2)) + 1}:"
+                                f"{af_m.group(3)}{int(af_m.group(4)) + 1}"
+                            )
+                    if isinstance(child_ws.freeze_panes, str):
+                        fp_m = re.match(r"^([A-Za-z]+)(\d+)$", child_ws.freeze_panes.replace("$", "").strip())
+                        if fp_m:
+                            child_ws.freeze_panes = f"{fp_m.group(1)}{int(fp_m.group(2)) + 1}"
+
+                child_ws["A1"].value = f'=HYPERLINK("#\'{escaped_index_name}\'!A1", "⬅ Về Trang Mục Lục")'
                 child_ws["A1"].font = Font(name="Segoe UI", size=9, bold=True, color="1D4ED8", underline="single")
 
         # 5. Format Index Dimensions & Visibility
@@ -1354,20 +1396,6 @@ class UniversalExcelEngine:
             )
             modified.append(sname)
         return modified
-
-    def save(self, output_path: str) -> str:
-        """Saves mutated workbook preserving DrawingML packages (ERR_XLSX_006) and populating formula cache."""
-        dest = os.path.abspath(output_path)
-        out_dir = os.path.dirname(dest)
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
-        self.wb.save(dest)
-        try:
-            from core.xlsx.formula_evaluator import ASTFormulaEvaluator
-            ASTFormulaEvaluator.populate_cached_values(dest)
-        except Exception:
-            pass
-        return dest
 
 
 def apply_worksheet_print_setup(

@@ -137,6 +137,39 @@ def _is_loopback_origin(origin: str) -> bool:
     return is_loopback_origin(origin)
 
 
+def _parse_slide_indices(slides_arg: Any, total: int) -> list[int]:
+    """Parse slide selection ('all', list, or comma/hyphen ranges like '1-3, 5') into valid 1-based indices."""
+    if total <= 0:
+        return []
+    if str(slides_arg).strip().lower() == "all":
+        return list(range(1, total + 1))
+
+    target_indices: list[int] = []
+    raw_items: list[str] = (
+        [str(x) for x in slides_arg]
+        if isinstance(slides_arg, list)
+        else str(slides_arg).split(",")
+    )
+    for part in raw_items:
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            try:
+                p_start, p_end = token.split("-", 1)
+                start_i = max(1, int(p_start.strip()))
+                end_i = min(total, int(p_end.strip()))
+                if start_i <= end_i:
+                    target_indices.extend(range(start_i, end_i + 1))
+            except ValueError:
+                pass
+        elif token.isdigit():
+            idx = int(token)
+            if 1 <= idx <= total:
+                target_indices.append(idx)
+    return target_indices
+
+
 def export_pptx_slides(pptx_path: str, output_dir: str, slides_arg: Any = "all") -> list[dict[str, Any]]:
     """Export presentation slides to high-res PNG images via isolated Win32 COM or LibreOffice+PyMuPDF."""
     os.makedirs(output_dir, exist_ok=True)
@@ -160,22 +193,7 @@ def export_pptx_slides(pptx_path: str, output_dir: str, slides_arg: Any = "all")
             try:
                 deck = powerpoint.Presentations.Open(os.path.abspath(pptx_path), WithWindow=False)
                 total = deck.Slides.Count
-                if str(slides_arg).lower() == "all":
-                    target_indices = list(range(1, total + 1))
-                elif isinstance(slides_arg, list):
-                    target_indices = [int(x) for x in slides_arg if str(x).isdigit()]
-                else:
-                    target_indices = []
-                    for part in str(slides_arg).split(","):
-                        part = part.strip()
-                        if "-" in part:
-                            try:
-                                p_start, p_end = part.split("-", 1)
-                                target_indices.extend(range(int(p_start.strip()), int(p_end.strip()) + 1))
-                            except Exception:
-                                pass
-                        elif part.isdigit():
-                            target_indices.append(int(part))
+                target_indices = _parse_slide_indices(slides_arg, total)
 
                 for s_idx in target_indices:
                     if 1 <= s_idx <= total:
@@ -213,38 +231,33 @@ def export_pptx_slides(pptx_path: str, output_dir: str, slides_arg: Any = "all")
         try:
             import pymupdf  # type: ignore
 
-            temp_pdf_dir = tempfile.mkdtemp()
-            subprocess.run(
-                ["soffice", "--headless", "--convert-to", "pdf", os.path.abspath(pptx_path), "--outdir", temp_pdf_dir],
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=60,
-            )
-            temp_pdf = os.path.join(temp_pdf_dir, f"{base_name}.pdf")
-            if os.path.isfile(temp_pdf):
-                doc = pymupdf.open(temp_pdf)
-                total = len(doc)
-                if str(slides_arg).lower() == "all":
-                    target_indices = list(range(1, total + 1))
-                elif isinstance(slides_arg, list):
-                    target_indices = [int(x) for x in slides_arg if str(x).isdigit()]
-                else:
-                    target_indices = [int(x.strip()) for x in str(slides_arg).split(",") if x.strip().isdigit()]
-
-                for s_idx in target_indices:
-                    if 1 <= s_idx <= total:
-                        pix = doc[s_idx - 1].get_pixmap(dpi=150)
-                        fname = f"preview_{base_name}_slide_{s_idx:02d}.png"
-                        out_png = os.path.join(output_dir, fname)
-                        pix.save(out_png)
-                        exported.append({
-                            "slide": s_idx,
-                            "filename": fname,
-                            "path": out_png,
-                            "preview_url": f"/api/preview/{fname}",
-                        })
-                doc.close()
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_pdf_dir:
+                subprocess.run(
+                    ["soffice", "--headless", "--convert-to", "pdf", os.path.abspath(pptx_path), "--outdir", temp_pdf_dir],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=60,
+                )
+                temp_pdf = os.path.join(temp_pdf_dir, f"{base_name}.pdf")
+                if os.path.isfile(temp_pdf):
+                    doc = pymupdf.open(temp_pdf)
+                    try:
+                        total = len(doc)
+                        target_indices = _parse_slide_indices(slides_arg, total)
+                        for s_idx in target_indices:
+                            pix = doc[s_idx - 1].get_pixmap(dpi=150)
+                            fname = f"preview_{base_name}_slide_{s_idx:02d}.png"
+                            out_png = os.path.join(output_dir, fname)
+                            pix.save(out_png)
+                            exported.append({
+                                "slide": s_idx,
+                                "filename": fname,
+                                "path": out_png,
+                                "preview_url": f"/api/preview/{fname}",
+                            })
+                    finally:
+                        doc.close()
         except Exception as fb_err:
             print(f"[WARN] Headless fallback failed: {fb_err}")
 
@@ -357,16 +370,30 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
-    def _read_body_json(self) -> Dict[str, Any]:
-        content_length = int(self.headers.get("Content-Length", 0))
-        if content_length <= 0:
+    def _read_body_json(self, *, allow_list: bool = False) -> Any:
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            raise ValueError("Invalid Content-Length header")
+        if content_length < 0:
+            raise ValueError("Content-Length must be non-negative")
+        if content_length == 0:
             return {}
         if content_length > MAX_UPLOAD_SIZE_BYTES:
             raise ValueError(
                 f"Payload Too Large: {content_length} bytes exceeds maximum allowed {MAX_UPLOAD_SIZE_MB}MB"
             )
         raw_body = self.rfile.read(content_length).decode("utf-8", errors="replace")
-        return json.loads(raw_body) if raw_body else {}
+        if not raw_body.strip():
+            return {}
+        try:
+            parsed = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON request body: {exc.msg}") from exc
+        valid_types: Any = (dict, list) if allow_list else dict
+        if not isinstance(parsed, valid_types):
+            raise ValueError("Request body must be a JSON object")
+        return parsed
 
     def _dispatch_modular_route(self, method: str, path: str) -> bool:
         from server.routes import Router
@@ -391,11 +418,11 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"error": f"Endpoint not found: {path}"}, status=404)
                 return
             self._serve_static_file(path)
-        except Exception as exc:
+        except Exception:
             import traceback
 
             traceback.print_exc()
-            self._send_json({"error": f"Internal server error: {str(exc)}"}, status=500)
+            self._send_json({"error": "Internal server error"}, status=500)
 
     def do_DELETE(self) -> None:
         try:
@@ -405,8 +432,11 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
             if self._dispatch_modular_route("DELETE", path):
                 return
             self._send_json({"error": f"Endpoint not found: {path}"}, status=404)
-        except Exception as exc:
-            self._send_json({"error": f"Internal server error: {str(exc)}"}, status=500)
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            self._send_json({"error": "Internal server error"}, status=500)
 
     def _drain_unread_request_body(self, max_bytes: int = 8 * 1024 * 1024) -> None:
         """Drain bounded request body bytes before rejecting POST so proxies/browsers don't see TCP RST (ECONNRESET)."""
@@ -439,11 +469,11 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
             err_msg = str(exc)
             status_code = 413 if "Payload Too Large" in err_msg else 400
             self._send_json({"success": False, "error": err_msg}, status=status_code)
-        except Exception as exc:
+        except Exception:
             import traceback
 
             traceback.print_exc()
-            self._send_json({"success": False, "error": str(exc)}, status=500)
+            self._send_json({"success": False, "error": "Internal server error"}, status=500)
 
     def _handle_upload(self, content_type: str) -> None:
         handle_file_upload(self, content_type)
@@ -454,8 +484,8 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
     def _handle_job_stream(self, job_id: str) -> None:
         stream_job_sse(self, job_id)
 
-    def _dispatch_job_submission(self, action: str, p: Dict[str, Any]) -> str:
-        return dispatch_job_submission(action, p)
+    def _dispatch_job_submission(self, action: str, p: Dict[str, Any], execution_mode: str = "thread") -> str:
+        return dispatch_job_submission(action, p, execution_mode=execution_mode)
 
     def _stream_file_chunks(self, target_file: str, chunk_size: int = 65536) -> None:
         with open(target_file, "rb") as f:
@@ -472,22 +502,38 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
         ephemeral session tokens safely into loopback HTML entry responses.
         """
         clean_rel = rel_path.lstrip("/").replace("\\", "/") or "index.html"
+        if "\x00" in clean_rel or ".." in [seg for seg in clean_rel.split("/") if seg]:
+            self._send_json({"error": "Forbidden path traversal attempt"}, status=403)
+            return
         norm_rel = os.path.normpath(clean_rel)
         if norm_rel.startswith("..") or os.path.isabs(norm_rel):
             self._send_json({"error": "Forbidden path traversal attempt"}, status=403)
             return
 
+        rel_parts = [p.lower() for p in norm_rel.replace("\\", "/").split("/") if p and p != "."]
         base_name = os.path.basename(norm_rel).lower()
         ext = os.path.splitext(norm_rel)[1].lower()
 
-        forbidden_files = {".env", ".gitignore", ".dockerignore", "dockerfile", "requirements.txt", "pyproject.toml"}
+        forbidden_files = {
+            ".env", ".gitignore", ".dockerignore", "dockerfile",
+            "requirements.txt", "pyproject.toml", "package.json", "package-lock.json", "tsconfig.json",
+        }
         forbidden_extensions = {".py", ".pyc", ".env", ".git", ".log", ".bak", ".tmp", ".bat", ".sh", ".cmd", ".jar"}
+        forbidden_dirs = {
+            "__pycache__", "node_modules", "server", "core", "cli", "tests",
+            "tools", "e2e", "scratch", "output", "uploads", "specs", "docs",
+        }
         allowed_extensions = {
             ".html", ".css", ".js", ".mjs", ".json", ".png", ".jpg", ".jpeg",
             ".svg", ".ico", ".woff", ".woff2", ".ttf", ".webp", ".txt", ".map",
         }
 
-        if base_name.startswith(".") or base_name in forbidden_files or ext in forbidden_extensions:
+        if (
+            any(part.startswith(".") or part in forbidden_dirs for part in rel_parts)
+            or base_name.startswith(".")
+            or base_name in forbidden_files
+            or ext in forbidden_extensions
+        ):
             self._send_json({"error": "Forbidden: Access to sensitive file is prohibited"}, status=403)
             return
         if ext and ext not in allowed_extensions:
@@ -495,17 +541,27 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
             return
 
         target_file = None
+        allowed_static_roots: List[str] = []
         if os.path.isdir(DIST_DIR):
+            allowed_static_roots.append(os.path.realpath(DIST_DIR))
             dist_candidate = os.path.join(DIST_DIR, norm_rel)
             if os.path.isfile(dist_candidate):
                 target_file = dist_candidate
             elif norm_rel == "index.html" and os.path.isfile(os.path.join(DIST_DIR, "index.html")):
                 target_file = os.path.join(DIST_DIR, "index.html")
 
-        if not target_file:
-            base_candidate = os.path.join(BASE_DIR, norm_rel)
-            if os.path.isfile(base_candidate) and ext in allowed_extensions:
-                target_file = base_candidate
+        public_dir = os.path.join(BASE_DIR, "public")
+        if not target_file and os.path.isdir(public_dir):
+            allowed_static_roots.append(os.path.realpath(public_dir))
+            pub_candidate = os.path.join(public_dir, norm_rel)
+            if os.path.isfile(pub_candidate) and ext in allowed_extensions:
+                target_file = pub_candidate
+
+        if not target_file and norm_rel == "index.html":
+            root_index = os.path.join(BASE_DIR, "index.html")
+            if os.path.isfile(root_index):
+                allowed_static_roots.append(os.path.realpath(root_index))
+                target_file = root_index
 
         if not target_file and os.path.isdir(DIST_DIR) and not norm_rel.startswith("api"):
             spa_index = os.path.join(DIST_DIR, "index.html")
@@ -516,8 +572,12 @@ class OfficeApiHandler(http.server.BaseHTTPRequestHandler):
             self._send_json({"error": f"Static asset not found: {clean_rel}"}, status=404)
             return
 
-        target_abs = os.path.abspath(target_file)
-        if os.path.commonpath([os.path.abspath(BASE_DIR), target_abs]) != os.path.abspath(BASE_DIR):
+        target_real = os.path.realpath(target_file)
+        norm_real = os.path.normcase(target_real)
+        if not allowed_static_roots or not any(
+            os.path.commonpath([os.path.normcase(root), norm_real]) == os.path.normcase(root)
+            for root in allowed_static_roots
+        ):
             self._send_json({"error": "Forbidden path access"}, status=403)
             return
 

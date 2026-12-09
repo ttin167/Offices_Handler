@@ -130,3 +130,41 @@ def test_is_scanned_pdf_detection():
         assert is_scanned is False
         assert stats["avg_text_length"] > 20
 
+
+@pytest.mark.skipif(not HAS_PYMUPDF, reason="PyMuPDF not installed")
+def test_fill_pdf_form_fields_flatten_inplace_succeeds():
+    """Verifies converter-2-2: fill_pdf_form_fields(..., flatten=True) works without crashing on dest == dest."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        form_pdf = os.path.join(tmp_dir, "form.pdf")
+        flat_pdf = os.path.join(tmp_dir, "form_flattened.pdf")
+
+        doc = fitz.open()
+        page = doc.new_page(width=595, height=842)
+        w = fitz.Widget()
+        w.field_name = "applicant"
+        w.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+        w.rect = fitz.Rect(80, 100, 280, 130)
+        w.field_value = ""
+        page.add_widget(w)
+        doc.save(form_pdf)
+        doc.close()
+
+        res = fill_pdf_form_fields(
+            form_pdf,
+            flat_pdf,
+            {"applicant": "Tran Van B"},
+            flatten=True,
+        )
+        assert res["success"] is True
+        assert res["flattened"] is True
+        assert res["total_filled"] == 1
+        assert os.path.isfile(flat_pdf)
+
+        doc_out = fitz.open(flat_pdf)
+        try:
+            assert len(list(doc_out[0].widgets())) == 0
+            assert "Tran Van B" in doc_out[0].get_text()
+        finally:
+            doc_out.close()
+
+

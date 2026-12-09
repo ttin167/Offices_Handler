@@ -847,6 +847,17 @@ def _mask_protected_spans(
     return out, masked_values
 
 
+def _mask_preserving_offsets(
+    text: str,
+    preserve_quotes: bool = True,
+) -> str:
+    """Replace protected spans with equal-length PUA sentinels so match offsets align with `text`."""
+    out = _PROTECTED_SPAN_RE.sub(lambda m: "\uE002" * len(m.group(0)), text)
+    if preserve_quotes:
+        out = _QUOTED_SPAN_RE.sub(lambda m: "\uE002" * len(m.group(0)), out)
+    return out
+
+
 def _unmask_protected_spans(text: str, masked_values: Sequence[str]) -> str:
     """Restore sentinel tokens back to their original literal text."""
     out = text
@@ -939,7 +950,7 @@ def analyze_writing_style(
     findings: List[StyleFinding] = []
 
     for p_idx, para in enumerate(paragraphs):
-        masked_para, _ = _mask_protected_spans(para, preserve_quotes=True)
+        masked_para = _mask_preserving_offsets(para, preserve_quotes=True)
         sents = _split_sentences(para)
         all_sentences.extend(sents)
 
@@ -1317,16 +1328,44 @@ def _apply_transform_to_paragraph(
         return 0, []
 
     # Mixed formatting or protected XML nodes: transform strictly run-by-run
+    # Preserve leading/trailing horizontal spaces so adjacent runs never glue together
     modified = 0
     for r in runs:
         if not r.text or not r.text.strip():
             continue
-        res = transform_fn(r.text)
-        if res.refined_text != r.text:
-            r.text = res.refined_text
-            modified += 1
-            edits.extend(res.applied_edits)
+        lead_m = re.match(r"^([ \t]*)", r.text)
+        trail_m = re.search(r"([ \t]*)$", r.text)
+        lead_ws = lead_m.group(1) if lead_m else ""
+        trail_ws = trail_m.group(1) if trail_m else ""
+        core_end = len(r.text) - len(trail_ws) if trail_ws else len(r.text)
+        core_txt = r.text[len(lead_ws) : core_end]
+        res = transform_fn(core_txt)
+        if res.refined_text != core_txt:
+            cleaned_core = res.refined_text.strip(" \t")
+            if cleaned_core:
+                new_text = f"{lead_ws}{cleaned_core}{trail_ws}"
+            elif lead_ws and trail_ws:
+                new_text = " "
+            else:
+                new_text = lead_ws or trail_ws
+            if new_text != r.text:
+                r.text = new_text
+                modified += 1
+                edits.extend(res.applied_edits)
     return modified, edits
+
+
+def _iter_unique_table_cells(table: Any):
+    """Yield unique `<w:tc>` cells per table, skipping repeated merged-slot wrappers."""
+    seen_tc: set[Any] = set()
+    for row in table.rows:
+        for cell in row.cells:
+            tc = getattr(cell, "_tc", None)
+            dedup_key = tc if tc is not None else cell
+            if dedup_key in seen_tc:
+                continue
+            seen_tc.add(dedup_key)
+            yield cell
 
 
 def _is_heading_paragraph(paragraph: Any) -> bool:
@@ -1350,11 +1389,10 @@ def analyze_docx_writing_style(
     segments: List[str] = [p.text for p in doc.paragraphs if (p.text or "").strip()]
     if include_tables:
         for tbl in doc.tables:
-            for row in tbl.rows:
-                for cell in row.cells:
-                    for p in cell.paragraphs:
-                        if (p.text or "").strip():
-                            segments.append(p.text)
+            for cell in _iter_unique_table_cells(tbl):
+                for p in cell.paragraphs:
+                    if (p.text or "").strip():
+                        segments.append(p.text)
 
     combined = "\n".join(segments)
     report = analyze_writing_style(combined, style_id=style_id).to_dict()
@@ -1400,15 +1438,14 @@ def apply_writing_style_to_document(
 
     if include_tables:
         for tbl in doc.tables:
-            for row in tbl.rows:
-                for cell in row.cells:
-                    for p in cell.paragraphs:
-                        if include_headings or not _is_heading_paragraph(p):
-                            mod, ed = _apply_transform_to_paragraph(p, _xform)
-                            paragraphs_modified += mod
-                            all_edits.extend(ed)
-                        if (p.text or "").strip():
-                            scanned_texts.append(p.text)
+            for cell in _iter_unique_table_cells(tbl):
+                for p in cell.paragraphs:
+                    if include_headings or not _is_heading_paragraph(p):
+                        mod, ed = _apply_transform_to_paragraph(p, _xform)
+                        paragraphs_modified += mod
+                        all_edits.extend(ed)
+                    if (p.text or "").strip():
+                        scanned_texts.append(p.text)
 
     post_report = analyze_writing_style("\n".join(scanned_texts), style_id=canonical).to_dict()
     return {

@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Union
 
 import yaml
@@ -68,6 +69,23 @@ class WorkflowPipeline:
         self.steps: List[Dict[str, Any]] = list(self.spec.get("steps", []))
         if not self.steps:
             raise ValueError("Pipeline spec must contain a non-empty 'steps' list.")
+
+    @staticmethod
+    def _normalize_step_params(step_cfg: Dict[str, Any]) -> Dict[str, Any]:
+        """Merge explicit `params` dict (handling `None`) with top-level step keys."""
+        params = dict(step_cfg.get("params") or {})
+        for k, v in step_cfg.items():
+            if k not in ("action", "params") and k not in params:
+                params[k] = v
+        return params
+
+    def compute_final_extension(self, input_ext: str) -> str:
+        """Compute expected output extension across all configured steps cleanly."""
+        curr_ext = input_ext.lower()
+        for st in self.steps:
+            params = self._normalize_step_params(st)
+            curr_ext = self._determine_step_ext(curr_ext, str(st.get("action", "")), params)
+        return curr_ext
 
     def _determine_step_ext(self, current_ext: str, action: str, params: Dict[str, Any]) -> str:
         """Determines the output file extension produced by a given pipeline step."""
@@ -190,6 +208,8 @@ class WorkflowPipeline:
                 redact_pii=True,
                 pii_types=params.get("pii_types"),
             )
+            if not res.get("success", True):
+                raise RuntimeError(res.get("error", "PII redaction failed"))
             return {"output_file": res["output_file"], "metrics": res.get("metrics")}
 
         if act == "pdf_watermark":
@@ -206,14 +226,21 @@ class WorkflowPipeline:
         if act == "pdf_giap_lai":
             from core.converter.pdf_toolkit import stamp_giap_lai_pdf
 
-            stamp_path = params.get("stamp_path") or params.get("seal_path")
+            stamp_path = (
+                params.get("stamp_image_path")
+                or params.get("stamp_path")
+                or params.get("seal_image_path")
+                or params.get("seal_path")
+            )
             if not stamp_path:
                 raise ValueError("pdf_giap_lai requires 'stamp_path' parameter.")
             res = stamp_giap_lai_pdf(
                 input_file,
                 output_file,
-                seal_image_path=stamp_path,
-                position=str(params.get("position", "right")),
+                stamp_image_path=str(stamp_path),
+                side=str(params.get("side") or params.get("position", "right")),
+                stamp_diameter=float(params.get("stamp_diameter", 120.0)),
+                overlap_pct=float(params.get("overlap_pct", 8.0)),
             )
             return {"output_file": output_file, "details": res}
 
@@ -365,10 +392,8 @@ class WorkflowPipeline:
         base_dir = os.path.abspath(work_dir) if work_dir else os.path.dirname(src)
         os.makedirs(base_dir, exist_ok=True)
 
-        # Compute final extension after all steps
-        curr_ext = os.path.splitext(src)[1].lower()
-        for st in self.steps:
-            curr_ext = self._determine_step_ext(curr_ext, st.get("action", ""), st.get("params", {}))
+        # Compute final extension after all steps using normalized params
+        curr_ext = self.compute_final_extension(os.path.splitext(src)[1].lower())
 
         if not output_path:
             stem = os.path.splitext(os.path.basename(src))[0]
@@ -379,16 +404,13 @@ class WorkflowPipeline:
         intermediate_files: List[str] = []
         step_traces: List[Dict[str, Any]] = []
         current_input = src
-        pid_tag = f"{os.getpid()}_{int(time.time() * 1000) % 100000}"
+        pid_tag = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
 
         try:
             total_steps = len(self.steps)
             for idx, step_cfg in enumerate(self.steps, start=1):
                 action = str(step_cfg.get("action", "")).strip()
-                params = dict(step_cfg.get("params") or {})
-                for k, v in step_cfg.items():
-                    if k not in ("action", "params") and k not in params:
-                        params[k] = v
+                params = self._normalize_step_params(step_cfg)
                 if not action:
                     raise ValueError(f"Step #{idx} is missing 'action'.")
 
@@ -492,9 +514,7 @@ def run_bulk_directory_pipeline(
 
     def _process_one(f_path: str) -> Dict[str, Any]:
         stem, orig_ext = os.path.splitext(os.path.basename(f_path))
-        final_ext = orig_ext.lower()
-        for st in pipeline.steps:
-            final_ext = pipeline._determine_step_ext(final_ext, st.get("action", ""), st.get("params", {}))
+        final_ext = pipeline.compute_final_extension(orig_ext.lower())
         out_f = os.path.join(dest_dir, f"{stem}{final_ext}")
         return pipeline.run(f_path, output_path=out_f, work_dir=dest_dir)
 

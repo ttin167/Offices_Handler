@@ -400,6 +400,7 @@ class DiagramCanvas(tk.Frame):
         self._drag_start_mouse: tuple[float, float] = (0.0, 0.0)
         self._drag_start_node_pos: tuple[float, float] = (0.0, 0.0)
         self._drag_node_id: str | None = None
+        self._drag_snapshot_pushed: bool = False
         self._space_pressed: bool = False
 
         # Build Canvas Widget
@@ -551,15 +552,14 @@ class DiagramCanvas(tk.Frame):
                 break
 
         if clicked_node_id:
-            # Select node and prepare drag
+            # Select node and prepare drag (defer push_snapshot until real drag movement)
             self.select_node(clicked_node_id)
             node = self.state.nodes[clicked_node_id]
             self._drag_mode = "node"
             self._drag_node_id = clicked_node_id
             self._drag_start_mouse = (sx, sy)
             self._drag_start_node_pos = (node.x, node.y)
-            # Push snapshot at drag start for undo
-            self.state.push_snapshot()
+            self._drag_snapshot_pushed = False
             return
 
         # 2. Check if an Edge or Edge Label was clicked (Trap #3)
@@ -615,6 +615,12 @@ class DiagramCanvas(tk.Frame):
 
         dx_world = dx_screen / self.zoom_level
         dy_world = dy_screen / self.zoom_level
+        if dx_world == 0.0 and dy_world == 0.0:
+            return
+
+        if not self._drag_snapshot_pushed:
+            self.state.push_snapshot()
+            self._drag_snapshot_pushed = True
 
         # Update node logical coordinates
         node.x += dx_world
@@ -635,10 +641,11 @@ class DiagramCanvas(tk.Frame):
 
         if self._drag_mode == "node" and self._drag_node_id:
             node = self.state.nodes.get(self._drag_node_id)
-            if node:
-                # Snap to grid
+            if node and self._drag_snapshot_pushed:
+                # Snap to grid only if node was actually dragged
                 node.x = round(node.x / self.GRID_SIZE) * self.GRID_SIZE
                 node.y = round(node.y / self.GRID_SIZE) * self.GRID_SIZE
+                self.state.is_dirty = True
                 # Full clean redraw to ensure perfect alignment
                 self.redraw_all()
                 if self.on_state_modified:
@@ -646,6 +653,7 @@ class DiagramCanvas(tk.Frame):
 
         self._drag_mode = "none"
         self._drag_node_id = None
+        self._drag_snapshot_pushed = False
 
     def _on_delete_key(self, event: tk.Event) -> None:
         """Handle Delete/Backspace key on selected item."""
@@ -1234,14 +1242,21 @@ class PropertiesPanel(ttk.Frame):
 
         def commit_geo(*_) -> None:
             try:
-                node.x = float(x_var.get())
-                node.y = float(y_var.get())
-                node.width = float(w_var.get())
-                node.height = float(h_var.get())
-                self.diagram_state.is_dirty = True
-                self.canvas_widget.redraw_all()
-            except ValueError:
-                pass
+                new_x = float(x_var.get())
+                new_y = float(y_var.get())
+                new_w = float(w_var.get())
+                new_h = float(h_var.get())
+            except (ValueError, tk.TclError):
+                return
+            if (new_x, new_y, new_w, new_h) == (node.x, node.y, node.width, node.height):
+                return
+            self.diagram_state.push_snapshot()
+            node.x = new_x
+            node.y = new_y
+            node.width = new_w
+            node.height = new_h
+            self.diagram_state.is_dirty = True
+            self.canvas_widget.redraw_all()
 
         for entry in (x_entry, y_entry, w_entry, h_entry):
             entry.bind("<Return>", commit_geo)
@@ -1424,12 +1439,17 @@ class PropertiesPanel(ttk.Frame):
 
         def commit_offsets(*_) -> None:
             try:
-                edge.label_offset_x = float(ox_var.get())
-                edge.label_offset_y = float(oy_var.get())
-                self.diagram_state.is_dirty = True
-                self.canvas_widget.redraw_all()
-            except ValueError:
-                pass
+                new_ox = float(ox_var.get())
+                new_oy = float(oy_var.get())
+            except (ValueError, tk.TclError):
+                return
+            if (new_ox, new_oy) == (edge.label_offset_x, edge.label_offset_y):
+                return
+            self.diagram_state.push_snapshot()
+            edge.label_offset_x = new_ox
+            edge.label_offset_y = new_oy
+            self.diagram_state.is_dirty = True
+            self.canvas_widget.redraw_all()
 
         ox_spin.bind("<Return>", commit_offsets)
         ox_spin.bind("<FocusOut>", commit_offsets)
@@ -1471,13 +1491,17 @@ class PropertiesPanel(ttk.Frame):
 
         def commit_dim(*_) -> None:
             try:
-                self.diagram_state.push_snapshot()
-                self.diagram_state.width = float(w_var.get())
-                self.diagram_state.height = float(h_var.get())
-                self.diagram_state.is_dirty = True
-                self.canvas_widget.redraw_all()
-            except ValueError:
-                pass
+                new_w = float(w_var.get())
+                new_h = float(h_var.get())
+            except (ValueError, tk.TclError):
+                return
+            if (new_w, new_h) == (self.diagram_state.width, self.diagram_state.height):
+                return
+            self.diagram_state.push_snapshot()
+            self.diagram_state.width = new_w
+            self.diagram_state.height = new_h
+            self.diagram_state.is_dirty = True
+            self.canvas_widget.redraw_all()
 
         w_spin.bind("<Return>", commit_dim)
         w_spin.bind("<FocusOut>", commit_dim)
@@ -1652,7 +1676,8 @@ class DiagramEditorApp:
             if resp is None:
                 return
             if resp is True:
-                self._action_save()
+                if not self._action_save():
+                    return
 
         path = filedialog.askopenfilename(
             parent=self.root,

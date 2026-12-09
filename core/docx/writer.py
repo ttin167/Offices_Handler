@@ -420,8 +420,8 @@ def _resolve_image_stream(img_data: dict[str, Any]) -> Tuple[Optional[io.BytesIO
     Resolves image binary from Base64 or local file path.
     Returns (stream_or_path, error_message).
     """
-    # 1. Base64 data source
-    raw_b64 = img_data.get("base64") or img_data.get("data")
+    # 1. Base64 data source (accepts base64, data, and reader's data_uri)
+    raw_b64 = img_data.get("base64") or img_data.get("data") or img_data.get("data_uri")
     if raw_b64:
         try:
             if "," in raw_b64:
@@ -542,11 +542,16 @@ def _embed_image_element(
             final_h_cm = final_w_cm / aspect
         elif target_w_cm is None and target_h_cm is not None:
             final_h_cm = min(target_h_cm, usable_height_cm)
-            final_w_cm = min(final_h_cm * aspect, usable_width_cm)
-            final_h_cm = final_w_cm / aspect
+            final_w_cm = final_h_cm * aspect
         else:
-            final_w_cm = min(target_w_cm, usable_width_cm)
-            final_h_cm = min(target_h_cm, usable_height_cm)
+            box_w_cm = min(target_w_cm, usable_width_cm)
+            box_h_cm = min(target_h_cm, usable_height_cm)
+            if (box_w_cm / aspect) <= box_h_cm:
+                final_w_cm = box_w_cm
+                final_h_cm = box_w_cm / aspect
+            else:
+                final_h_cm = box_h_cm
+                final_w_cm = box_h_cm * aspect
 
         if final_h_cm > usable_height_cm:
             final_h_cm = usable_height_cm
@@ -612,6 +617,7 @@ def _write_table(
     table_data: dict[str, Any],
     anchor_para=None,
     base_font: Optional[str] = None,
+    remove_anchor: bool = True,
 ) -> Any:
     """
     Constructs a production-grade OpenXML table supporting:
@@ -632,6 +638,21 @@ def _write_table(
                 cells_flat.append(r_item)
             else:
                 cells_flat.append([r_item])
+
+    # Normalize each row and cell entry to dicts cleanly before inspecting spans/attributes
+    normalized_cells: list[list[dict[str, Any]]] = []
+    for r_cells in (cells_flat or []):
+        row_seq = r_cells if isinstance(r_cells, list) else [r_cells]
+        norm_row: list[dict[str, Any]] = []
+        for c_item in row_seq:
+            if isinstance(c_item, dict):
+                norm_row.append(c_item)
+            else:
+                norm_row.append({"text": str(c_item if c_item is not None else "")})
+        normalized_cells.append(norm_row)
+    cells_flat = normalized_cells
+
+    if isinstance(raw_rows, list):
         num_rows = len(cells_flat)
     elif isinstance(raw_rows, int):
         num_rows = raw_rows
@@ -666,6 +687,9 @@ def _write_table(
 
         col_cursor = 0
         for cell_data in row_cells:
+            raw_rowspan = int(cell_data.get("rowspan", 1))
+            if raw_rowspan == 0:
+                continue
             # Advance cursor to next unoccupied slot in this row
             while col_cursor < num_cols and occupied[r_idx][col_cursor]:
                 col_cursor += 1
@@ -674,7 +698,7 @@ def _write_table(
 
             c_idx = col_cursor
             colspan = max(1, int(cell_data.get("colspan", 1)))
-            rowspan = max(1, int(cell_data.get("rowspan", 1)))
+            rowspan = max(1, raw_rowspan)
 
             # Clamp span to table boundaries
             end_r = min(num_rows - 1, r_idx + rowspan - 1)
@@ -882,12 +906,13 @@ def _write_table(
                 if c_idx < len(col_widths_twips):
                     cell.width = Inches(col_widths_twips[c_idx] / 1440.0)
 
-    # If anchor_para is provided, move table XML before anchor and remove anchor
+    # If anchor_para is provided, move table XML before anchor and optionally remove anchor
     if anchor_para is not None:
         anchor_para._p.addprevious(table._tbl)
-        parent = anchor_para._p.getparent()
-        if parent is not None:
-            parent.remove(anchor_para._p)
+        if remove_anchor:
+            parent = anchor_para._p.getparent()
+            if parent is not None:
+                parent.remove(anchor_para._p)
 
     return table
 
@@ -981,12 +1006,53 @@ def _set_run_text_with_breaks(run, text: str) -> None:
             run.add_text(p)
 
 
+def _paragraph_printable_bounds_in(paragraph) -> Tuple[float, float]:
+    """Compute printable (usable_width_in, usable_height_in) for `paragraph`, defaulting to A4 margins."""
+    try:
+        sects = paragraph._p.xpath("ancestor::w:body/w:sectPr")
+        if sects:
+            sectPr = sects[-1]
+            pgSz = sectPr.find(qn("w:pgSz"))
+            pgMar = sectPr.find(qn("w:pgMar"))
+            pw_tw = int(pgSz.get(qn("w:w"), 11906)) if pgSz is not None else 11906
+            ph_tw = int(pgSz.get(qn("w:h"), 16838)) if pgSz is not None else 16838
+            lm_tw = int(pgMar.get(qn("w:left"), 1418)) if pgMar is not None else 1418
+            rm_tw = int(pgMar.get(qn("w:right"), 1134)) if pgMar is not None else 1134
+            tm_tw = int(pgMar.get(qn("w:top"), 1134)) if pgMar is not None else 1134
+            bm_tw = int(pgMar.get(qn("w:bottom"), 1134)) if pgMar is not None else 1134
+            return max(1.0, (pw_tw - lm_tw - rm_tw) / 1440.0), max(1.0, (ph_tw - tm_tw - bm_tw - 1134) / 1440.0)
+    except Exception:
+        pass
+    return 6.496, 9.3
+
+
+def _load_raster_stream_for_docx(img_path: str) -> Union[str, io.BytesIO]:
+    """Convert .webp/.svg/exotic formats into an in-memory PNG stream compatible with python-docx."""
+    ext = os.path.splitext(img_path)[1].lower()
+    if ext == ".svg":
+        try:
+            import fitz  # PyMuPDF
+            doc_svg = fitz.open(img_path)
+            pix = doc_svg[0].get_pixmap(dpi=200)
+            return io.BytesIO(pix.tobytes("png"))
+        except Exception as e:
+            raise ValueError(f"Unsupported SVG image without PyMuPDF: {img_path}") from e
+    if ext in {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff"}:
+        return img_path
+    buf = io.BytesIO()
+    with PILImage.open(img_path) as im:
+        im.convert("RGBA" if im.mode in ("P", "LA", "RGBA") else "RGB").save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
 def _replace_image_in_paragraph(paragraph, img_key: str, img_spec: Union[str, Dict[str, Any]]) -> bool:
     """
     Replaces an image placeholder {{IMAGE:key}} or {{key}} inside paragraph with an inline picture.
-    Preserves paragraph alignment and formatting.
+    Preserves sibling runs, handles split-run tokens, converts .webp/.svg cleanly, and enforces ERR_DOCX_005.
     """
-    if img_key not in paragraph.text:
+    full_text = paragraph.text or ""
+    if img_key not in full_text:
         return False
 
     img_path = ""
@@ -1000,20 +1066,55 @@ def _replace_image_in_paragraph(paragraph, img_key: str, img_spec: Union[str, Di
     if not img_path or not os.path.isfile(img_path):
         return False
 
-    # Remove the placeholder text from runs
+    try:
+        pic_source = _load_raster_stream_for_docx(img_path)
+    except Exception:
+        return False
+
+    # Enforce ERR_DOCX_005 printable bounds and preserve image aspect ratio
+    usable_w_in, usable_h_in = _paragraph_printable_bounds_in(paragraph)
+    req_w_in = float(width_in) if isinstance(width_in, (int, float)) and float(width_in) > 0 else 3.5
+    final_w_in = min(req_w_in, usable_w_in)
+    final_h_in: Optional[float] = None
+    try:
+        with PILImage.open(pic_source) as pim:
+            iw, ih = pim.size
+        if isinstance(pic_source, io.BytesIO):
+            pic_source.seek(0)
+        if iw > 0 and ih > 0:
+            aspect = iw / float(ih)
+            final_h_in = final_w_in / aspect
+            if final_h_in > usable_h_in:
+                final_h_in = usable_h_in
+                final_w_in = final_h_in * aspect
+    except Exception:
+        if isinstance(pic_source, io.BytesIO):
+            pic_source.seek(0)
+
+    # Remove the placeholder text across runs without destroying unrelated runs
+    removed_single = False
     for r in paragraph.runs:
         if img_key in r.text:
             r.text = r.text.replace(img_key, "")
+            removed_single = True
+    if not removed_single:
+        k_idx = full_text.find(img_key)
+        if k_idx != -1:
+            k_end = k_idx + len(img_key)
+            cur = 0
+            for r in paragraph.runs:
+                s_start, s_end = cur, cur + len(r.text)
+                cur = s_end
+                if s_start < k_end and s_end > k_idx:
+                    prefix = r.text[: max(0, k_idx - s_start)]
+                    suffix = r.text[max(0, k_end - s_start) :] if s_end > k_end else ""
+                    r.text = prefix + suffix
 
-    if img_key in paragraph.text:
-        paragraph.text = paragraph.text.replace(img_key, "")
-
-    # Add picture run
     run = paragraph.add_run()
-    if width_in and isinstance(width_in, (int, float)):
-        run.add_picture(img_path, width=Inches(float(width_in)))
+    if final_h_in is not None:
+        run.add_picture(pic_source, width=Inches(final_w_in), height=Inches(final_h_in))
     else:
-        run.add_picture(img_path, width=Inches(3.5))
+        run.add_picture(pic_source, width=Inches(final_w_in))
     return True
 
 
@@ -1049,6 +1150,8 @@ def _replace_text_in_paragraph(paragraph, replacements: dict[str, str]) -> int:
     sorted_keys = sorted(active_rep.keys(), key=len, reverse=True)
 
     for key in sorted_keys:
+        if not key:
+            continue
         val = active_rep[key]
         if key not in full_text:
             continue
@@ -1070,44 +1173,46 @@ def _replace_text_in_paragraph(paragraph, replacements: dict[str, str]) -> int:
             full_text = paragraph.text
             continue
 
-        # Multi-run split resolution
-        # Build character run spans: [(start_idx, end_idx, run_obj)]
-        spans = []
-        cur_idx = 0
-        for r in runs:
-            start = cur_idx
-            end = cur_idx + len(r.text)
-            spans.append((start, end, r))
-            cur_idx = end
-
-        # Locate key in full string
-        k_idx = full_text.find(key)
+        # Multi-run split resolution: rebuild spans each iteration & advance search cursor
+        search_from = 0
+        k_idx = full_text.find(key, search_from)
         while k_idx != -1:
+            runs = paragraph.runs
+            spans = []
+            cur_idx = 0
+            for r in runs:
+                start = cur_idx
+                end = cur_idx + len(r.text)
+                spans.append((start, end, r))
+                cur_idx = end
+
             k_end = k_idx + len(key)
-            # Find runs overlapping with [k_idx, k_end]
-            matching_runs = []
-            for s_start, s_end, r_obj in spans:
-                if s_start < k_end and s_end > k_idx:
-                    matching_runs.append((s_start, s_end, r_obj))
+            matching_runs = [
+                (s_start, s_end, r_obj)
+                for s_start, s_end, r_obj in spans
+                if s_start < k_end and s_end > k_idx
+            ]
+            if not matching_runs:
+                break
 
-            if matching_runs:
-                # First run gets the replacement text
-                first_start, first_end, first_run = matching_runs[0]
-                prefix = first_run.text[:max(0, k_idx - first_start)]
-                _set_run_text_with_breaks(first_run, prefix + val)
+            first_start, _first_end, first_run = matching_runs[0]
+            prefix = first_run.text[: max(0, k_idx - first_start)]
+            suffix = ""
+            if len(matching_runs) == 1 and _first_end > k_end:
+                suffix = first_run.text[max(0, k_end - first_start) :]
+            _set_run_text_with_breaks(first_run, prefix + val + suffix)
 
-                # Subsequent overlapping runs have the matched slice stripped
-                for other_start, other_end, other_run in matching_runs[1:]:
-                    if other_end <= k_end:
-                        other_run.text = ""
-                    else:
-                        suffix_offset = max(0, k_end - other_start)
-                        other_run.text = other_run.text[suffix_offset:]
+            for other_start, other_end, other_run in matching_runs[1:]:
+                if other_end <= k_end:
+                    other_run.text = ""
+                else:
+                    suffix_offset = max(0, k_end - other_start)
+                    other_run.text = other_run.text[suffix_offset:]
 
-                total_replaced += 1
-
+            total_replaced += 1
             full_text = paragraph.text
-            k_idx = full_text.find(key)
+            search_from = k_idx + len(val)
+            k_idx = full_text.find(key, search_from)
 
     return total_replaced
 
@@ -1252,7 +1357,7 @@ def patch_docx_template(
                             elif el_type == "image":
                                 _embed_image_element(doc, el, anchor_para=p)
                             elif el_type == "table":
-                                _write_table(doc, el, anchor_para=p)
+                                _write_table(doc, el, anchor_para=p, remove_anchor=False)
                         # Remove anchor paragraph
                         parent = p._p.getparent()
                         if parent is not None:
@@ -1523,7 +1628,7 @@ def inject_content_into_docx(
                 p.add_run(el["text"])
 
         elif elem_type == "table":
-            _write_table(doc, el, anchor_para=anchor_para)
+            _write_table(doc, el, anchor_para=anchor_para, remove_anchor=False)
         elif elem_type == "image":
             _embed_image_element(doc, el, anchor_para=anchor_para)
 

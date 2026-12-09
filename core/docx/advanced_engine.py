@@ -350,9 +350,13 @@ def translate_vn_to_en_protected(text: str, timeout_sec: float = 12.0) -> str:
                 data = json.loads(resp.read().decode('utf-8'))
                 translated = ''.join([item[0] for item in data[0] if item[0]])
                 
-                # Unmask placeholders
+                # Unmask placeholders safely (avoid regex escape parsing on quoted backslashes)
                 for idx, q in enumerate(quotes):
-                    translated = re.sub(rf'__QUOTED_{idx}__|_ _QUOTED_{idx}_ _|_QUOTED_{idx}_|__QUOTED_ {idx}__', q, translated)
+                    translated = re.sub(
+                        rf"__QUOTED_{idx}__|_ _QUOTED_{idx}_ _|_QUOTED_{idx}_|__QUOTED_ {idx}__",
+                        lambda _m, rep=q: rep,
+                        translated,
+                    )
                 return translated
         except Exception:
             time.sleep(0.5)

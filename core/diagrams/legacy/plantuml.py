@@ -189,69 +189,70 @@ def render_plantuml_to_png(
 
     # Windows Trap 2 & Trap 4: Create temp .puml, write with UTF-8, and close handle before subprocess
     tmp_puml = tempfile.NamedTemporaryFile(suffix=".puml", mode="w", encoding="utf-8", delete=False)
-    tmp_puml.write(effective_puml + "\n")
-    tmp_puml.close()
-
     temp_out_dir = tempfile.mkdtemp(prefix="plantuml_out_")
 
-    # Windows Trap 2: -charset UTF-8
-    # Windows Trap 3: -DPLANTUML_LIMIT_SIZE=16384
-    cmd = [
-        java_bin,
-        "-DPLANTUML_LIMIT_SIZE=16384",
-        "-jar",
-        plantuml_jar,
-        "-charset",
-        "UTF-8",
-        f"-Sdpi={dpi}",
-        "-tpng",
-        "-o",
-        temp_out_dir,
-        tmp_puml.name,
-    ]
-
     try:
+        tmp_puml.write(effective_puml + "\n")
+        tmp_puml.close()
+
+        # Windows Trap 2: -charset UTF-8
+        # Windows Trap 3: -DPLANTUML_LIMIT_SIZE=16384
+        cmd = [
+            java_bin,
+            "-DPLANTUML_LIMIT_SIZE=16384",
+            "-jar",
+            plantuml_jar,
+            "-charset",
+            "UTF-8",
+            f"-Sdpi={dpi}",
+            "-tpng",
+            "-o",
+            temp_out_dir,
+            tmp_puml.name,
+        ]
+
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
             shell=(os.name == "nt"),
         )
+
+        # Atomic Protection: check exit code and stderr
+        if proc.returncode != 0:
+            err_msg = proc.stderr.strip() or proc.stdout.strip()
+            raise RuntimeError(
+                f"PlantUML rendering failed (exit code {proc.returncode}). DOCX was not modified.\nDetail:\n{err_msg}"
+            )
+
+        # Find generated PNG in temp_out_dir
+        generated_pngs = [
+            f for f in os.listdir(temp_out_dir) if f.lower().endswith(".png")
+        ]
+        if not generated_pngs:
+            err_detail = proc.stderr.strip() or proc.stdout.strip()
+            raise FileNotFoundError(
+                f"PlantUML did not generate any PNG file in output directory.\nConsole output:\n{err_detail}"
+            )
+
+        temp_png_path = os.path.join(temp_out_dir, generated_pngs[0])
+
+        # Move generated PNG to target location
+        if os.path.isfile(output_png):
+            try:
+                os.unlink(output_png)
+            except OSError:
+                pass
+        shutil.move(temp_png_path, output_png)
     finally:
         try:
             os.unlink(tmp_puml.name)
         except OSError:
             pass
-
-    # Atomic Protection: check exit code and stderr
-    if proc.returncode != 0:
-        err_msg = proc.stderr.strip() or proc.stdout.strip()
         shutil.rmtree(temp_out_dir, ignore_errors=True)
-        raise RuntimeError(
-            f"PlantUML rendering failed (exit code {proc.returncode}). DOCX was not modified.\nDetail:\n{err_msg}"
-        )
-
-    # Find generated PNG in temp_out_dir
-    generated_pngs = [
-        f for f in os.listdir(temp_out_dir) if f.lower().endswith(".png")
-    ]
-    if not generated_pngs:
-        shutil.rmtree(temp_out_dir, ignore_errors=True)
-        err_detail = proc.stderr.strip() or proc.stdout.strip()
-        raise FileNotFoundError(
-            f"PlantUML did not generate any PNG file in output directory.\nConsole output:\n{err_detail}"
-        )
-
-    temp_png_path = os.path.join(temp_out_dir, generated_pngs[0])
-
-    # Move generated PNG to target location
-    if os.path.isfile(output_png):
-        try:
-            os.unlink(output_png)
-        except OSError:
-            pass
-    shutil.move(temp_png_path, output_png)
-    shutil.rmtree(temp_out_dir, ignore_errors=True)
 
     # Validate output PNG
     if not os.path.isfile(output_png):

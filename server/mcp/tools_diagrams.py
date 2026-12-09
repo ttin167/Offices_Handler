@@ -136,8 +136,10 @@ def execute_pptx_template_patch(args: Dict[str, Any]) -> Dict[str, Any]:
     if act == "mail_merge":
         out_zip = args.get("output_path") or (os.path.splitext(tpl)[0] + "_merged.zip")
         return batch_mail_merge_pptx(tpl, args["data_source"], out_zip, filename_pattern=str(args.get("filename_pattern", "slide_{index}")))
-    out_p = args.get("output_path") or (os.path.splitext(tpl)[0] + "_patched.pptx")
-    return patch_pptx_template(tpl, out_p, replacements=args.get("replacements") or {}, image_replacements=args.get("image_replacements"))
+    if act == "patch":
+        out_p = args.get("output_path") or (os.path.splitext(tpl)[0] + "_patched.pptx")
+        return patch_pptx_template(tpl, out_p, replacements=args.get("replacements") or {}, image_replacements=args.get("image_replacements"))
+    raise ValueError(f"Unsupported pptx_template_patch action: '{act}'")
 
 def execute_pptx_toolkit(args: Dict[str, Any]) -> Dict[str, Any]:
     from core.pptx.toolkit import (
@@ -159,9 +161,11 @@ def execute_pptx_toolkit(args: Dict[str, Any]) -> Dict[str, Any]:
         return merge_pptx_files(args["input_paths"], args["output_path"])
     if act == "split":
         return split_pptx_slides(args["input_path"], args["slide_ranges"], args["output_path"])
-    fmt = str(args.get("target_format", "md")).lower()
-    out_p = args.get("output_path") or (os.path.splitext(args["input_path"])[0] + (".docx" if fmt == "docx" else ".md"))
-    return extract_pptx_notes_and_text(args["input_path"], out_p, target_format=fmt)
+    if act == "extract_notes":
+        fmt = str(args.get("target_format", "md")).lower()
+        out_p = args.get("output_path") or (os.path.splitext(args["input_path"])[0] + (".docx" if fmt == "docx" else ".md"))
+        return extract_pptx_notes_and_text(args["input_path"], out_p, target_format=fmt)
+    raise ValueError(f"Unsupported pptx_toolkit action: '{act}'")
 
 def execute_doc_image_enhance(args: Dict[str, Any]) -> Dict[str, Any]:
     from core.converter.image_enhancer import enhance_document_or_photo

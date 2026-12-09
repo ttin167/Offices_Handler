@@ -15,7 +15,9 @@ from .base import (
     download_url_for,
     get_output_dir,
     read_json_body,
+    resolve_allowed_pkcs11_library,
     resolve_body_file,
+    resolve_safe_output_path,
     resolve_workspace_file,
     router,
     send_error,
@@ -83,7 +85,16 @@ def handle_pdf_tools(handler: Any) -> None:
         if not inputs:
             send_json(handler, {"success": False, "error": "No valid input PDF files specified for merge"}, status=400)
             return
-        out_path = os.path.join(out_dir, body.get("output_name", "merged_document.pdf"))
+        try:
+            _, out_path = resolve_safe_output_path(
+                out_dir,
+                body.get("output_name"),
+                "merged_document.pdf",
+                required_ext=".pdf",
+            )
+        except ValueError as ex:
+            send_json(handler, {"success": False, "error": str(ex)}, status=400)
+            return
         res_path = merge_pdfs(inputs, out_path)
         out_name = os.path.basename(res_path)
         send_json(handler, {"success": True, "action": "merge", "filename": out_name, "download_url": download_url_for(out_name)})
@@ -95,8 +106,16 @@ def handle_pdf_tools(handler: Any) -> None:
         if not resolved_images:
             send_json(handler, {"success": False, "error": "No valid input image files specified for images_to_pdf"}, status=400)
             return
-        out_name = body.get("output_name", f"images_bundle_{int(time.time())}.pdf")
-        out_file = os.path.join(out_dir, out_name)
+        try:
+            out_name, out_file = resolve_safe_output_path(
+                out_dir,
+                body.get("output_name"),
+                f"images_bundle_{int(time.time())}.pdf",
+                required_ext=".pdf",
+            )
+        except ValueError as ex:
+            send_json(handler, {"success": False, "error": str(ex)}, status=400)
+            return
         details = convert_images_to_pdf(
             resolved_images,
             out_file,
@@ -385,8 +404,16 @@ def handle_pdf_images_to_pdf(handler: Any) -> None:
     if not resolved_images:
         send_json(handler, {"success": False, "error": "No valid input images found"}, status=400)
         return
-    out_name = body.get("output_name") or f"images_bundle_{int(time.time())}.pdf"
-    out_file = os.path.join(get_output_dir(), out_name)
+    try:
+        out_name, out_file = resolve_safe_output_path(
+            get_output_dir(),
+            body.get("output_name"),
+            f"images_bundle_{int(time.time())}.pdf",
+            required_ext=".pdf",
+        )
+    except ValueError as ex:
+        send_json(handler, {"success": False, "error": str(ex)}, status=400)
+        return
     details = convert_images_to_pdf(
         resolved_images,
         out_file,
@@ -477,6 +504,11 @@ def handle_pdf_crypto_sign(handler: Any) -> None:
     out_name = f"{base_name}_crypto_signed.pdf"
     out_path = os.path.join(get_output_dir(), out_name)
     try:
+        validated_pkcs11 = (
+            resolve_allowed_pkcs11_library(body.get("pkcs11_library"))
+            if body.get("pkcs11_library")
+            else None
+        )
         details = crypto_sign_pdf(
             src,
             out_path,
@@ -487,7 +519,7 @@ def handle_pdf_crypto_sign(handler: Any) -> None:
             pfx_path=resolve_workspace_file(body.get("pfx_path")) if body.get("pfx_path") else None,
             pfx_password=body.get("pfx_password"),
             cert_thumbprint=body.get("cert_thumbprint") or None,
-            pkcs11_library=body.get("pkcs11_library") or None,
+            pkcs11_library=validated_pkcs11,
             pkcs11_pin=body.get("pkcs11_pin") or None,
             stamp_image=resolve_workspace_file(body.get("stamp_image")) if body.get("stamp_image") else None,
             page=body.get("page", "last"),

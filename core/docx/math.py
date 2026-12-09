@@ -14,6 +14,7 @@ Dual-Mode Architecture:
 
 from __future__ import annotations
 
+import html
 import re
 import sys
 from dataclasses import dataclass
@@ -350,50 +351,49 @@ def add_math_token_run(
     return run
 
 
+def _tokens_to_omml_xml(sub_expr: str) -> List[str]:
+    """Convert inline math tokens into XML-escaped OMML fragments."""
+    runs_xml: List[str] = []
+    for t in parse_inline_math(sub_expr):
+        safe_txt = html.escape(t.text, quote=False)
+        if t.is_subscript:
+            runs_xml.append(
+                f"<m:sSub><m:e><m:r><m:t></m:t></m:r></m:e>"
+                f'<m:sub><m:r><m:t xml:space="preserve">{safe_txt}</m:t></m:r></m:sub></m:sSub>'
+            )
+        elif t.is_superscript:
+            runs_xml.append(
+                f"<m:sSup><m:e><m:r><m:t></m:t></m:r></m:e>"
+                f'<m:sup><m:r><m:t xml:space="preserve">{safe_txt}</m:t></m:r></m:sup></m:sSup>'
+            )
+        else:
+            runs_xml.append(f'<m:r><m:t xml:space="preserve">{safe_txt}</m:t></m:r>')
+    return runs_xml
+
+
 def create_omml_equation_element(expr: str) -> Any:
     """
     Constructs an OMML <m:oMath> XML element for complex block equations.
-    Supports fractions \\frac{num}{den} and radicals \\sqrt{val}.
+    Supports inline/multiple fractions \\frac{num}{den} and surrounding tokens cleanly.
     """
     clean_expr = replace_latex_symbols(expr.strip())
-    
-    # Handle fraction: \frac{a}{b}
-    frac_match = re.search(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", clean_expr)
-    if frac_match:
-        num = frac_match.group(1).strip()
-        den = frac_match.group(2).strip()
-        omml_xml = f"""
-        <m:oMath xmlns:m="{M_NS}" xmlns:w="{W_NS}">
-            <m:f>
-                <m:num><m:r><m:t>{num}</m:t></m:r></m:num>
-                <m:den><m:r><m:t>{den}</m:t></m:r></m:den>
-            </m:f>
-        </m:oMath>
-        """
-        return parse_xml(omml_xml)
-        
-    # Standard OMML text run
-    tokens = parse_inline_math(clean_expr)
-    runs_xml = []
-    for t in tokens:
-        if t.is_subscript:
-            runs_xml.append(f"""
-            <m:sSub>
-                <m:e><m:r><m:t></m:t></m:r></m:e>
-                <m:sub><m:r><m:t>{t.text}</m:t></m:r></m:sub>
-            </m:sSub>
-            """)
-        elif t.is_superscript:
-            runs_xml.append(f"""
-            <m:sSup>
-                <m:e><m:r><m:t></m:t></m:r></m:e>
-                <m:sup><m:r><m:t>{t.text}</m:t></m:r></m:sup>
-            </m:sSup>
-            """)
-        else:
-            runs_xml.append(f"<m:r><m:t>{t.text}</m:t></m:r>")
+    parts_xml: List[str] = []
+    pos = 0
+    for frac_match in re.finditer(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", clean_expr):
+        if frac_match.start() > pos:
+            parts_xml.extend(_tokens_to_omml_xml(clean_expr[pos : frac_match.start()]))
+        num_safe = html.escape(frac_match.group(1).strip(), quote=False)
+        den_safe = html.escape(frac_match.group(2).strip(), quote=False)
+        parts_xml.append(
+            f'<m:f><m:num><m:r><m:t xml:space="preserve">{num_safe}</m:t></m:r></m:num>'
+            f'<m:den><m:r><m:t xml:space="preserve">{den_safe}</m:t></m:r></m:den></m:f>'
+        )
+        pos = frac_match.end()
 
-    combined = "".join(runs_xml)
+    if pos < len(clean_expr):
+        parts_xml.extend(_tokens_to_omml_xml(clean_expr[pos:]))
+
+    combined = "".join(parts_xml)
     omml_xml = f'<m:oMath xmlns:m="{M_NS}" xmlns:w="{W_NS}">{combined}</m:oMath>'
     return parse_xml(omml_xml)
 

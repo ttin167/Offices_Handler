@@ -263,3 +263,136 @@ def test_mcp_and_cli_facade_exports_complete() -> None:
     ):
         assert hasattr(srv_app, app_sym)
 
+
+def test_converter_md_styles_toc_frontmatter_urls_and_staging(tmp_path: Path, monkeypatch) -> None:
+    """Verifies converter-1-1, 1-4, 1-5, 1-8, 1-9, 1-12, 1-13, 1-14, and 1-15."""
+    import io
+    import docx
+    import pymupdf as fitz
+    from PIL import Image
+    from core.converter.markdown import (
+        _md_to_html_printable,
+        decoupled_to_docx,
+        docx_to_decoupled,
+        docx_to_pdf,
+        extract_docx_styling_metadata,
+        extract_pdf_styling_metadata,
+        markdown_to_html,
+        markdown_to_pdf,
+        pdf_to_markdown,
+        update_markdown_toc_in_file,
+    )
+
+    # 1. converter-1-5: extract_pdf_styling_metadata handles grayscale & CMYK vector fills
+    pdf_path = tmp_path / "styles.pdf"
+    pdoc = fitz.open()
+    pg = pdoc.new_page(width=595, height=842)
+    pg.draw_rect(fitz.Rect(50, 50, 200, 100), fill=(0.5,))  # 1-tuple grayscale
+    pg.draw_rect(fitz.Rect(50, 120, 200, 170), fill=(0.1, 0.2, 0.3, 0.0))  # 4-tuple CMYK
+    pg.insert_text((60, 220), "Sample Heading Text", fontsize=14)
+    pdoc.save(str(pdf_path))
+    pdoc.close()
+
+    opened_pdoc = fitz.open(str(pdf_path))
+    try:
+        pdf_meta = extract_pdf_styling_metadata(opened_pdoc)
+    finally:
+        opened_pdoc.close()
+    assert pdf_meta["geometry"]["page_size"] == "A4"
+    assert pdf_meta["tables"]["header_background"].startswith("#")
+
+    # 2. converter-1-1: docx_to_decoupled extracts DOCX images by rId + converter-1-15 docx metadata
+    d = docx.Document()
+    d.add_heading("Embedded Diagram Section", level=1)
+    img_buf = io.BytesIO()
+    Image.new("RGB", (32, 32), (20, 120, 220)).save(img_buf, format="PNG")
+    img_buf.seek(0)
+    d.add_picture(img_buf)
+    src_docx = tmp_path / "with_img.docx"
+    d.save(str(src_docx))
+
+    loaded_d = docx.Document(str(src_docx))
+    docx_meta = extract_docx_styling_metadata(loaded_d)
+    assert docx_meta["geometry"]["page_size"] in ("A4", "Letter")
+
+    md_out = tmp_path / "with_img.md"
+    yaml_out = tmp_path / "with_img.style.yaml"
+    ok_dec, out_md_path, _out_yaml_path = docx_to_decoupled(str(src_docx), str(md_out), str(yaml_out))
+    assert ok_dec is True
+    md_body = Path(out_md_path).read_text(encoding="utf-8")
+    assert "![Image](with_img_assets/docx_img_1" in md_body
+
+    # 3. converter-1-4: horizontal rule --- at top and non-dict YAML list do not corrupt Markdown
+    hr_md = tmp_path / "hr_start.md"
+    hr_md.write_text("---\n\n# Real Heading\n\nParagraph kept intact.\n", encoding="utf-8")
+    list_yaml = tmp_path / "hr_start.style.yaml"
+    list_yaml.write_text("- item1\n- item2\n", encoding="utf-8")
+    hr_docx = tmp_path / "hr_start.docx"
+    ok_hr, out_hr = decoupled_to_docx(str(hr_md), str(hr_docx), str(list_yaml))
+    assert ok_hr is True
+    chk_d = docx.Document(out_hr)
+    all_txt = "\n".join(p.text for p in chk_d.paragraphs)
+    assert "Real Heading" in all_txt and "Paragraph kept intact" in all_txt
+
+    # 4. converter-1-9: update_markdown_toc_in_file handles LaTeX backslash \ge safely
+    toc_md = tmp_path / "latex_toc.md"
+    toc_md.write_text(
+        "# Title\n\n<!-- TOC_START -->\nold\n<!-- TOC_END -->\n\n## Metric $x \\ge 100$\n\nBody\n",
+        encoding="utf-8",
+    )
+    assert update_markdown_toc_in_file(str(toc_md)) is True
+    updated_toc_txt = toc_md.read_text(encoding="utf-8")
+    assert "\\ge 100" in updated_toc_txt
+
+    # 5. converter-1-8: _md_to_html_printable & markdown_to_html preserve https:// and data:image/png URLs
+    rich_md = tmp_path / "rich.md"
+    data_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    rich_md.write_text(
+        f"# Web Images\n\n![Remote](https://example.com/a.png)\n\n![Inline]({data_uri})\n",
+        encoding="utf-8",
+    )
+    ok_html, out_html = markdown_to_html(str(rich_md))
+    assert ok_html is True
+    html_txt = Path(out_html).read_text(encoding="utf-8")
+    assert 'src="https://example.com/a.png"' in html_txt
+    assert f'src="{data_uri}"' in html_txt
+    assert "file:///" not in _md_to_html_printable(rich_md.read_text(encoding="utf-8"), str(tmp_path))
+
+    # 6. converter-1-13 & 1-14: markdown_to_pdf & pdf_to_markdown propagate versioned paths and clean temp dirs
+    stage_md = tmp_path / "stage_doc.md"
+    stage_md.write_text("# Doc\n\nHello\n", encoding="utf-8")
+    versioned_docx = tmp_path / "alt_versioned.docx"
+    docx.Document().save(str(versioned_docx))
+    seen_pdf_inputs = []
+
+    monkeypatch.setattr("core.converter.md_compiler.markdown_to_docx", lambda *a, **k: (True, str(versioned_docx)))
+    monkeypatch.setattr(
+        "core.converter.md_compiler.docx_to_pdf",
+        lambda src_d, *a, **k: (seen_pdf_inputs.append(src_d) or (True, str(tmp_path / "out.pdf"))),
+    )
+    ok_mp, _ = markdown_to_pdf(str(stage_md), str(tmp_path / "out.pdf"))
+    assert ok_mp is True
+    assert seen_pdf_inputs == [str(versioned_docx)]
+    assert not any(p.name.startswith(".md2pdf_") for p in tmp_path.iterdir())
+
+    monkeypatch.setattr("core.converter.engine.convert_pdf_to_docx_flow", lambda *a, **k: (False, "fail"))
+    ok_pm, _ = pdf_to_markdown(str(pdf_path), str(tmp_path / "pm.md"))
+    assert ok_pm is False
+    assert not any(p.name.startswith(".pdf2md_") for p in tmp_path.iterdir())
+
+    # converter-1-14: LibreOffice failed exitcode never moves unrelated existing PDF in out_dir
+    unrelated_pdf = tmp_path / "hr_start.pdf"
+    unrelated_pdf.write_bytes(b"%PDF-unrelated-keep")
+    fake_soffice = tmp_path / "soffice"
+    fake_soffice.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("shutil.which", lambda cmd: str(fake_soffice) if cmd == "soffice" else None)
+    import subprocess
+    from types import SimpleNamespace
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="lo fail"))
+    monkeypatch.setattr("core.converter.md_compiler._find_edge_path", lambda: None)
+    ok_dp, _ = docx_to_pdf(str(hr_docx), str(tmp_path / "target_other.pdf"))
+    assert ok_dp is False
+    assert unrelated_pdf.read_bytes() == b"%PDF-unrelated-keep"
+
+

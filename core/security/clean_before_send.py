@@ -105,7 +105,7 @@ def clean_before_send(
         elif ext == ".pdf":
             from core.converter.pdf_toolkit import convert_to_pdfa, flatten_and_sanitize_pdf
 
-            step1 = os.path.join(tmp_dir, f"{src.stem}_flat.pdf") if convert_pdfa else str(dst)
+            step1 = os.path.join(tmp_dir, f"{src.stem}_flat.pdf")
             flat_res = flatten_and_sanitize_pdf(
                 str(src),
                 step1,
@@ -116,8 +116,23 @@ def clean_before_send(
             details["pdf_flatten"] = flat_res
             actions_taken.append("Flatten PDF Forms/Annotations & Scrub Hidden Metadata")
 
+            step2 = os.path.join(tmp_dir, f"{src.stem}_cdr.pdf") if convert_pdfa else str(dst)
+            san_res = sanitize_document(
+                step1,
+                output_path=step2,
+                defuse_formulas=False,
+                strip_metadata=True,
+                unhide_sheets=False,
+                deep_cdr=True,
+                redact_pii=redact_pii,
+            )
+            details["sanitizer"] = san_res
+            actions_taken.append("PDF Deep CDR & Metadata Scrub")
+            if redact_pii:
+                actions_taken.append("Smart Vietnamese PII Redaction in PDF")
+
             if convert_pdfa:
-                pdfa_res = convert_to_pdfa(step1, str(dst), part=2, conformance="B")
+                pdfa_res = convert_to_pdfa(step2, str(dst), part=2, conformance="B")
                 details["pdfa"] = pdfa_res
                 actions_taken.append("Convert to ISO 19005-2 PDF/A-2b")
 

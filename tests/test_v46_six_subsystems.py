@@ -19,6 +19,7 @@ import re
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 from pathlib import Path
 
 try:
@@ -499,6 +500,195 @@ class TestV46SixSubsystems(unittest.TestCase):
         self.assertEqual(dry_res.get("mode"), "dry_run")
         self.assertTrue(dry_res.get("profile_cleaned"))
         self.assertFalse(os.path.exists(dry_res.get("user_data_dir", "")))
+
+    def test_09_reporting_cross_sheet_parens_text_ids_and_merge_sheets(self) -> None:
+        """Regression tests for xlsx-2-5, xlsx-2-6, xlsx-2-14, and xlsx-2-15."""
+        from unittest.mock import patch
+
+        # 1. xlsx-2-5 & xlsx-2-14: cross-sheet fallback, parenthesized arithmetic, and safe_save_docx fallback path
+        src = os.path.join(self.temp_dir, "cross_sheet_brief.xlsx")
+        wb = openpyxl.Workbook()
+        ws1 = wb.active
+        ws1.title = "Summary"
+        ws1.append(["Metric", "Val", "Bonus", "Combined"])
+        ws1.append(["Sales", "=SUM(Detail!B2:B3)", 50, "=(B2+C2)*2"])
+        ws2 = wb.create_sheet("Detail")
+        ws2.append(["Item", "Amt"])
+        ws2.append(["X", 100])
+        ws2.append(["Y", 200])
+        wb.save(src)
+        wb.close()
+
+        md_out = os.path.join(self.temp_dir, "cross.md")
+        res_md = excel_to_brief(src, md_out, title="Cross Sheet Brief")
+        self.assertTrue(res_md["success"])
+        with open(md_out, "r", encoding="utf-8") as f:
+            md_txt = f.read()
+        self.assertIn("300", md_txt)
+        self.assertIn("700", md_txt)
+
+        locked_docx = os.path.join(self.temp_dir, "locked_brief.docx")
+        fallback_docx = os.path.join(self.temp_dir, "locked_brief_fallback.docx")
+
+        def _fake_safe_save(doc_obj, target):
+            doc_obj.save(fallback_docx)
+            return fallback_docx
+
+        with patch("core.docx.post_processor.safe_save_docx", side_effect=_fake_safe_save):
+            res_doc = excel_to_brief(src, locked_docx, target_format="docx")
+        self.assertEqual(res_doc["output_path"], fallback_docx)
+        self.assertTrue(os.path.isfile(fallback_docx))
+
+        # 2. xlsx-2-6 & xlsx-2-15: consolidate_workbooks preserves '@' IDs (COUNTA not SUM), and sanitizes merge_sheets
+        b1 = os.path.join(self.temp_dir, "b1[2026].xlsx")
+        b2 = os.path.join(self.temp_dir, "b2'test.xlsx")
+        wb1 = openpyxl.Workbook()
+        s1 = wb1.active
+        s1.title = "Q1'HN"
+        s1.append(["MaNV", "Luong", "Thuong"])
+        s1.append(["00123", 1000, "=100*2"])
+        s1["A2"].number_format = "@"
+        wb1.save(b1)
+        wb1.close()
+
+        wb2 = openpyxl.Workbook()
+        s2 = wb2.active
+        s2.title = "Q1 HCM"
+        s2.append(["MaNV", "Luong", "Thuong"])
+        s2.append(["45678", 2000, "=200*2"])
+        s2["A2"].number_format = "@"
+        wb2.save(b2)
+        wb2.close()
+
+        app_out = os.path.join(self.temp_dir, "appended.xlsx")
+        res_app = consolidate_workbooks([b1, b2], app_out, mode="append_rows")
+        self.assertTrue(res_app["success"])
+        wb_app = openpyxl.load_workbook(app_out, data_only=False)
+        ws_app = wb_app["Consolidated_Data"]
+        self.assertEqual(ws_app.cell(2, 2).number_format, "@")
+        self.assertEqual(ws_app.cell(3, 2).number_format, "@")
+        self.assertEqual(ws_app.cell(2, 4).value, 200)
+        self.assertTrue(str(ws_app.cell(4, 2).value).startswith("=COUNTA("))
+        self.assertTrue(str(ws_app.cell(4, 3).value).startswith("=SUM("))
+        wb_app.close()
+
+        merge_out = os.path.join(self.temp_dir, "merged_sheets.xlsx")
+        res_ms = consolidate_workbooks([b1, b2], merge_out, mode="merge_sheets")
+        self.assertTrue(res_ms["success"])
+        self.assertEqual(res_ms["sheets_created"], 2)
+        wb_ms = openpyxl.load_workbook(merge_out, data_only=False)
+        for sh in wb_ms.sheetnames:
+            self.assertFalse(any(ch in sh for ch in r"\/*?:[]"))
+        data_sh = [n for n in wb_ms.sheetnames if n != "Index_Dashboard"][0]
+        self.assertEqual(wb_ms[data_sh].cell(2, 1).value, "00123")
+        self.assertEqual(wb_ms[data_sh].cell(2, 1).number_format, "@")
+        wb_ms.close()
+
+    def test_11_pipeline_steps_giap_lai_sign_replace_ext_and_concurrent_bulk(self) -> None:
+        """core-misc-1, 3, 6, 15: Cover pdf_giap_lai, pdf_sign, docx_replace, xlsx_to_brief, params=None ext, & concurrent bulk."""
+        from PIL import Image
+
+        # 1. core-misc-6: compute_final_extension supports top-level target_format & params=None
+        p_ext = WorkflowPipeline({
+            "steps": [
+                {"action": "convert", "params": None, "target_format": "md"},
+                {"action": "xlsx_to_brief", "params": None, "target_format": "pdf"},
+            ]
+        })
+        self.assertEqual(p_ext.compute_final_extension(".xlsx"), ".pdf")
+
+        # Prepare tiny seal/signature PNG
+        seal_png = os.path.join(self.temp_dir, "seal.png")
+        Image.new("RGBA", (120, 120), (200, 30, 30, 200)).save(seal_png, format="PNG")
+
+        # Prepare 2-page PDF for pdf_giap_lai + pdf_sign
+        src_pdf = os.path.join(self.temp_dir, "contract.pdf")
+        pdoc = fitz.open()
+        for idx in range(2):
+            pg = pdoc.new_page()
+            pg.insert_text((72, 72), f"Contract Page {idx + 1}")
+        pdoc.save(src_pdf)
+        pdoc.close()
+
+        # 2. core-misc-1 & 15: Execute pdf_giap_lai -> pdf_sign pipeline cleanly
+        signed_pdf = os.path.join(self.temp_dir, "contract_sealed.pdf")
+        pdf_pipe = WorkflowPipeline({
+            "steps": [
+                {"action": "pdf_giap_lai", "stamp_path": seal_png, "position": "right"},
+                {
+                    "action": "pdf_sign",
+                    "signatures": [{"image_path": seal_png, "page": 2, "rect": [100, 100, 200, 160]}],
+                },
+            ]
+        })
+        res_pdf = pdf_pipe.run(src_pdf, output_path=signed_pdf, work_dir=self.temp_dir)
+        self.assertTrue(res_pdf["success"])
+        self.assertEqual(res_pdf["steps_executed"], 2)
+        self.assertTrue(os.path.isfile(signed_pdf))
+        check_pdf = fitz.open(signed_pdf)
+        self.assertEqual(len(check_pdf), 2)
+        self.assertGreaterEqual(len(check_pdf[0].get_images()), 1)
+        check_pdf.close()
+
+        # 3. core-misc-15: docx_replace + doc_redact_pii + xlsx_to_brief steps
+        src_docx = os.path.join(self.temp_dir, "tpl.docx")
+        d = Document()
+        d.add_paragraph("Contract for {{CLIENT}} | CCCD: 001099123456")
+        d.save(src_docx)
+        out_docx = os.path.join(self.temp_dir, "tpl_out.docx")
+        res_docx = WorkflowPipeline({
+            "steps": [
+                {"action": "docx_replace", "replacements": {"{{CLIENT}}": "ACME Corp"}},
+                {"action": "doc_redact_pii"},
+            ]
+        }).run(src_docx, output_path=out_docx, work_dir=self.temp_dir)
+        self.assertTrue(res_docx["success"])
+        d_res = Document(out_docx)
+        body_txt = "\n".join(p.text for p in d_res.paragraphs)
+        self.assertIn("ACME Corp", body_txt)
+        self.assertIn("[REDACTED_CCCD]", body_txt)
+
+        # xlsx_to_brief top-level target_format="md" without explicit output_path
+        src_xlsx = os.path.join(self.temp_dir, "kpi.xlsx")
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Metric", "Val"])
+        ws.append(["Revenue", 500])
+        wb.save(src_xlsx)
+        wb.close()
+        res_brief = WorkflowPipeline({
+            "steps": [{"action": "xlsx_to_brief", "params": None, "target_format": "md"}]
+        }).run(src_xlsx, work_dir=self.temp_dir)
+        self.assertTrue(res_brief["output_file"].endswith(".md"))
+        self.assertTrue(os.path.isfile(res_brief["output_file"]))
+
+        # 4. core-misc-3 & 15: Concurrent multi-worker run_bulk_directory_pipeline (6 files x 2 steps)
+        bulk_in = os.path.join(self.temp_dir, "bulk_in")
+        bulk_out = os.path.join(self.temp_dir, "bulk_out")
+        os.makedirs(bulk_in, exist_ok=True)
+        for idx in range(6):
+            fpath = os.path.join(bulk_in, f"doc_{idx}.docx")
+            dd = Document()
+            dd.add_paragraph(f"Worker doc {idx} for {{CLIENT}} | Phone: 0987654321")
+            dd.save(fpath)
+
+        bulk_res = run_bulk_directory_pipeline(
+            input_dir=bulk_in,
+            output_dir=bulk_out,
+            pipeline_spec={
+                "steps": [
+                    {"action": "docx_replace", "replacements": {"{{CLIENT}}": "VinaTech"}},
+                    {"action": "doc_redact_pii"},
+                ]
+            },
+            file_pattern="*.docx",
+            max_workers=4,
+        )
+        self.assertTrue(bulk_res["success"], bulk_res)
+        self.assertEqual(bulk_res["total_files"], 6)
+        self.assertEqual(bulk_res["succeeded"], 6)
+        dangling_temps = [n for n in os.listdir(bulk_out) if "_temp_" in n]
+        self.assertEqual(dangling_temps, [])
 
 
 if __name__ == "__main__":

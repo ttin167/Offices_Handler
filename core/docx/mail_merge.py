@@ -203,18 +203,40 @@ def evaluate_condition(condition_str: str, record: Dict[str, Any]) -> bool:
 
             right_val_raw = right_part.strip().strip("'\"")
 
-            # Handle type coercion for numeric comparison
-            try:
-                if isinstance(left_val, (int, float)):
-                    right_val = float(right_val_raw)
-                    return func(float(left_val), right_val)
-                elif isinstance(right_val_raw, (int, float)):
-                    return func(float(left_val or 0), float(right_val_raw))
-            except Exception:
-                pass
+            def _try_float(val: Any) -> Optional[float]:
+                if val is None or isinstance(val, bool):
+                    return None
+                if isinstance(val, (int, float)):
+                    return float(val)
+                s = str(val).strip()
+                if not s:
+                    return None
+                try:
+                    return float(s)
+                except ValueError:
+                    return None
 
-            # String comparison
-            s_left = str(left_val or "").strip()
+            def _has_leading_zero_code(val: Any) -> bool:
+                if not isinstance(val, str):
+                    return False
+                s = val.strip()
+                return len(s) > 1 and s.startswith("0") and not s.startswith(("0.", "-0.")) and s.isdigit()
+
+            # Numeric comparison for relational ops or non-leading-zero numeric equality
+            left_num = _try_float(left_val)
+            right_num = _try_float(right_val_raw)
+            is_ordered_op = op.strip() in (">", "<", ">=", "<=")
+            preserve_code_str = (not is_ordered_op) and (
+                _has_leading_zero_code(left_val) or _has_leading_zero_code(right_val_raw)
+            )
+            if left_num is not None and right_num is not None and not preserve_code_str:
+                try:
+                    return func(left_num, right_num)
+                except Exception:
+                    pass
+
+            # String comparison (keep 0 / False as literal strings instead of coercing to "")
+            s_left = str(left_val if left_val is not None else "").strip()
             s_right = str(right_val_raw).strip()
             return func(s_left, s_right)
 
@@ -446,9 +468,29 @@ def _process_nested_table_blocks(doc: Document, record: Dict[str, Any]) -> None:
 
             row_idx = parent.index(row._tr)
 
-            for item_idx, item in enumerate(raw_items, start=1):
-                if not isinstance(item, dict):
-                    continue
+            valid_items = [item for item in raw_items if isinstance(item, dict)]
+            if not valid_items:
+                # Clear placeholder tokens on the row without leaving a 0-row <w:tbl>
+                empty_replacements: Dict[str, str] = {
+                    "{{index}}": "",
+                    "{index}": "",
+                    "{{stt}}": "",
+                    "{stt}": "",
+                }
+                if match:
+                    empty_replacements[match.group(0)] = ""
+                for end_m in table_end_re.finditer(row_text):
+                    empty_replacements[end_m.group(0)] = ""
+                for tok_m in re.finditer(r"\{\{[^{}]+\}\}|\{[A-Za-z0-9_]+\.[A-Za-z0-9_]+\}", row_text):
+                    empty_replacements[tok_m.group(0)] = ""
+                for cell in row.cells:
+                    for p in cell.paragraphs:
+                        _replace_text_in_paragraph(p, empty_replacements)
+                if len(table.rows) > 1:
+                    rows_to_remove.append(row)
+                continue
+
+            for item_idx, item in enumerate(valid_items, start=1):
 
                 cloned_tr = copy.deepcopy(row._tr)
                 parent.insert(row_idx, cloned_tr)
@@ -484,7 +526,7 @@ def _process_nested_table_blocks(doc: Document, record: Dict[str, Any]) -> None:
 
         for r in rows_to_remove:
             p_elem = r._tr.getparent()
-            if p_elem is not None:
+            if p_elem is not None and len(table.rows) > 1:
                 p_elem.remove(r._tr)
 
 
@@ -661,12 +703,38 @@ def execute_mail_merge(
                     if anchor_key in p.text:
                         p_parent = p._p.getparent()
                         if isinstance(block_spec, dict) and block_spec.get("type") == "table":
-                            # Dynamic table construction from records
+                            # Dynamic table construction from records (including headers and cell values)
                             t_spec = block_spec
-                            rows_data = t_spec.get("rows", [])
-                            num_rows = len(rows_data)
-                            num_cols = len(t_spec.get("headers", rows_data[0] if rows_data else []))
-                            new_t = doc.add_table(rows=num_rows, cols=num_cols)
+                            headers = list(t_spec.get("headers") or [])
+                            rows_data = list(t_spec.get("rows") or [])
+                            if not headers and not rows_data:
+                                if p_parent is not None:
+                                    p_parent.remove(p._p)
+                                break
+                            norm_rows: List[List[str]] = []
+                            for r_item in rows_data:
+                                if isinstance(r_item, dict):
+                                    keys = headers if headers else list(r_item.keys())
+                                    if not headers:
+                                        headers = [str(k) for k in keys]
+                                    norm_rows.append([str(r_item.get(k, "") if r_item.get(k) is not None else "") for k in keys])
+                                elif isinstance(r_item, (list, tuple)):
+                                    norm_rows.append([str(c if c is not None else "") for c in r_item])
+                                else:
+                                    norm_rows.append([str(r_item)])
+                            num_cols = max(len(headers), max((len(r) for r in norm_rows), default=0), 1)
+                            all_rows_to_write: List[List[str]] = []
+                            if headers:
+                                all_rows_to_write.append([str(h) for h in headers])
+                            all_rows_to_write.extend(norm_rows)
+                            new_t = doc.add_table(rows=len(all_rows_to_write), cols=num_cols)
+                            new_t.style = "Table Grid"
+                            for r_idx, row_vals in enumerate(all_rows_to_write):
+                                for c_idx in range(min(len(row_vals), num_cols)):
+                                    cell_p = new_t.rows[r_idx].cells[c_idx].paragraphs[0]
+                                    run = cell_p.add_run(row_vals[c_idx])
+                                    if headers and r_idx == 0:
+                                        run.bold = True
                             # Move table right before anchor paragraph
                             if p_parent is not None:
                                 p_parent.insert(p_parent.index(p._p), new_t._tbl)

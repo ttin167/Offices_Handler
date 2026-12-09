@@ -80,7 +80,10 @@ def clamp_inline_images_to_printable_width(
     pw = int(sec.page_width or Cm(21.0))
     lm = int(sec.left_margin or Cm(3.0))
     rm = int(sec.right_margin or Cm(1.5))
-    max_w_emu = max(int(Cm(min_width_cm)), min(int(Cm(max_width_cm)), pw - lm - rm))
+    printable_w = pw - lm - rm
+    if printable_w <= 0:
+        printable_w = int(Cm(max_width_cm))
+    max_w_emu = min(int(Cm(max_width_cm)), printable_w)
 
     clamped = 0
     for shape in getattr(doc, "inline_shapes", ()):

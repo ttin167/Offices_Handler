@@ -189,3 +189,52 @@ def test_ocr_fallback_without_tesseract_and_hybrid_pdf(tmp_path, monkeypatch):
     assert doc_res["pages"][0]["backend"] == "pdf_text_layer"
     assert "Embedded Digital Layer Text 2026" in doc_res["full_text"]
 
+
+def test_ocr_zero_page_handle_close_blank_skew_and_docx_failure_no_raw_md(tmp_path, monkeypatch):
+    """Verifies converter-2-7, converter-2-10, and converter-2-14."""
+    import core.converter.ocr_pipeline as ocr_mod
+
+    # 1. converter-2-14: Blank uniform image returns 0.0 skew angle instead of -5.0
+    blank_img = Image.new("RGB", (200, 200), color=(255, 255, 255))
+    assert detect_skew_angle(blank_img) == 0.0
+
+    # 2. converter-2-10 & 2-7: 0-page PDF closes PyMuPDF handle in is_scanned_pdf and raises in process_document
+    dummy_pdf = tmp_path / "zero_page.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4\n")
+    closed_flags = []
+
+    class ZeroPageDoc:
+        def __len__(self):
+            return 0
+
+        def close(self):
+            closed_flags.append(True)
+
+    monkeypatch.setattr(ocr_mod.pymupdf, "open", lambda *a, **kw: ZeroPageDoc())
+    is_sc, stats = is_scanned_pdf(str(dummy_pdf))
+    assert is_sc is False
+    assert "0 pages" in " ".join(stats["reasons"])
+    assert len(closed_flags) == 1
+
+    pipeline = VietnameseOcrPipeline(lang="vie+eng", filter_red_stamp=False, deskew=False)
+    with pytest.raises(ValueError, match="0 trang"):
+        pipeline.process_document(str(dummy_pdf), output_path=str(tmp_path / "out.pdf"))
+    assert len(closed_flags) == 2
+
+    # 3. converter-2-7: DOCX failure must raise rather than writing raw Markdown into .docx
+    ocr_mod_img = tmp_path / "scan.png"
+    Image.new("RGB", (100, 80), color=(255, 255, 255)).save(ocr_mod_img)
+    monkeypatch.setattr(
+        ocr_mod,
+        "run_ocr_with_fallback",
+        lambda *a, **kw: {"success": True, "text": "# Raw Markdown Text", "lang_used": "eng", "backend": "mock", "error": None},
+    )
+    import core.docx.post_processor as pp_mod
+
+    monkeypatch.setattr(pp_mod, "safe_save_docx", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("locked")))
+    bad_docx = tmp_path / "locked_out.docx"
+    with pytest.raises(RuntimeError, match="DOCX"):
+        pipeline.process_document(str(ocr_mod_img), output_path=str(bad_docx))
+    assert not bad_docx.exists()
+
+

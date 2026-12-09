@@ -305,3 +305,85 @@ def test_p2_full_catalog_functions_and_dynamic_scopes(tmp_path):
     wb_cached.close()
 
 
+def test_batch_a_xlsx_formula_fixes_and_bounds():
+    import datetime
+
+    ev = ASTFormulaEvaluator()
+    # Full-column & full-row ranges (xlsx-1-1)
+    ev.set_cell_value("Matched", "A1", "ID")
+    ev.set_cell_value("Matched", "A2", "K01")
+    ev.set_cell_value("Matched", "A3", "K02")
+    ev.set_cell_value("Matched", "B1", "Val")
+    ev.set_cell_value("Matched", "B2", 100)
+    ev.set_cell_value("Matched", "B3", 200)
+    ev.set_cell_value("Matched", "C2", 50)
+    assert ev.evaluate_formula("=COUNTA(Matched!A:A) - 1") == 2
+    assert ev.evaluate_formula("=SUM(Matched!B:B)") == 300.0
+    assert ev.evaluate_formula("=SUM(Matched!2:2)") == 150.0
+    assert ev.evaluate_formula('=COUNTA(INDIRECT("Matched!A:A"))') == 3
+
+    # AVERAGEIFS mismatched range length without IndexError (xlsx-1-6)
+    ev.set_cell_value("Sheet1", "A1", "IT")
+    ev.set_cell_value("Sheet1", "A2", "HR")
+    ev.set_cell_value("Sheet1", "B1", 10)
+    ev.set_cell_value("Sheet1", "B2", 20)
+    ev.set_cell_value("Sheet1", "B3", 30)
+    ev.set_cell_value("Sheet1", "B4", 40)
+    assert ev.evaluate_formula('=AVERAGEIFS(B1:B4, A1:A2, "IT")') == 10.0
+
+    # Preserving 0 instead of 'or 1' (xlsx-1-8)
+    assert ev.evaluate_formula("=DATE(2026, 3, 0)") == datetime.date(2026, 2, 28)
+    assert ev.evaluate_formula("=DATE(2026, 0, 15)") == datetime.date(2025, 12, 15)
+    assert ev.evaluate_formula("=INDEX(Matched!A2:B3, 2, 0)") == [["K02", 200]]
+    assert ev.evaluate_formula('=TEXTBEFORE("a-b", "-", 0)') == "#VALUE!"
+    assert ev.evaluate_formula('=TEXTAFTER("a-b", "-", 0)') == "#VALUE!"
+    assert ev.evaluate_formula("=SORT(Matched!B2:B3, 0)") == "#VALUE!"
+    assert ev.evaluate_formula("=SEQUENCE(2, 0)") == "#CALC!"
+
+    # Criteria bool vs int and VN/ISO dates (xlsx-1-9)
+    assert matches_excel_criteria(True, 1) is False
+    assert matches_excel_criteria(False, 0) is False
+    assert matches_excel_criteria(1, True) is False
+    assert matches_excel_criteria(True, True) is True
+    assert matches_excel_criteria(datetime.date(2026, 3, 15), ">=01/03/2026") is True
+    assert matches_excel_criteria(datetime.date(2026, 2, 15), ">=01/03/2026") is False
+    assert matches_excel_criteria("15/03/2026", "2026-03-15") is True
+
+    # Logical functions & 2D IF broadcasting (xlsx-1-10)
+    assert ev.evaluate_formula('=IF("FALSE", 1, 2)') == 2
+    assert ev.evaluate_formula('=NOT("FALSE")') is True
+    assert ev.evaluate_formula('=AND(TRUE, #DIV/0!)') == "#DIV/0!"
+    assert ev.evaluate_formula('=OR(FALSE, #N/A)') == "#N/A"
+    ev.set_cell_value("Logic", "A1", True)
+    ev.set_cell_value("Logic", "A2", None)
+    ev.set_cell_value("Logic", "A3", True)
+    ev.set_cell_value("Logic", "B1", None)
+    ev.set_cell_value("Logic", "B2", None)
+    assert ev.evaluate_formula("=AND(Logic!A1:A3)") is True
+    assert ev.evaluate_formula("=AND(Logic!B1:B2)") == "#VALUE!"
+    ev.set_cell_value("Logic", "C1", 10)
+    ev.set_cell_value("Logic", "C2", 20)
+    ev.set_cell_value("Logic", "C3", 30)
+    assert ev.evaluate_formula("=SUM(IF(Logic!C1:C3 > 15, Logic!C1:C3, 0))") == 50.0
+
+    # Rounding half-away-from-zero & error/text propagation (xlsx-1-11)
+    assert ev.evaluate_formula("=ROUND(2.5, 0)") == 3.0
+    assert ev.evaluate_formula("=ROUND(-2.5, 0)") == -3.0
+    assert ev.evaluate_formula('=ROUND("abc", 0)') == "#VALUE!"
+    assert ev.evaluate_formula("=ROUND(#DIV/0!, 0)") == "#DIV/0!"
+    assert ev.evaluate_formula('=INT("abc")') == "#VALUE!"
+    assert ev.evaluate_formula("=ABS(#N/A)") == "#N/A"
+    assert ev.evaluate_formula('=MOD("bad", 3)') == "#VALUE!"
+
+    # Bounded exponentiation & SEQUENCE & range DoS protection (xlsx-1-12)
+    assert ev.evaluate_formula("=9 ^ 9999999") == "#NUM!"
+    assert ev.evaluate_formula("=2 ^ 1024") == "#NUM!"
+    assert ev.evaluate_formula("=(-1) ^ 0.5") == "#NUM!"
+    assert ev.evaluate_formula("=0 ^ -1") == "#DIV/0!"
+    assert ev.evaluate_formula("=SEQUENCE(1000, 1000)") == "#NUM!"
+    assert ev.evaluate_formula("=SUM(A1:Z20000)") == "#VALUE!"
+
+    # WORKDAY.INTL all-weekend infinite loop guard (xlsx-1-14)
+    assert ev.evaluate_formula('=WORKDAY.INTL("2026-11-16", 5, "1111111")') == "#VALUE!"
+
+

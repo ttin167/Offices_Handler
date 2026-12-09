@@ -268,7 +268,8 @@ def test_app_delete_dispatch_and_modular_error_propagation() -> None:
         assert h_boom.status_code == 500
         payload = json.loads(h_boom.wfile.getvalue().decode("utf-8"))
         assert payload["success"] is False
-        assert "modular route boom" in payload["error"]
+        assert payload["error"] == "Internal server error"
+        assert "modular route boom" not in payload["error"]
     finally:
         router_inst._exact_routes.pop(("POST", test_route), None)
 

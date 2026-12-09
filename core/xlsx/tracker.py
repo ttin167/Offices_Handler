@@ -230,68 +230,71 @@ class OfficeWorkTracker:
             }
 
         wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "FSD_Mockup_Log"
-        ws.views.sheetView[0].showGridLines = True
+        try:
+            ws = wb.active
+            ws.title = "FSD_Mockup_Log"
+            ws.views.sheetView[0].showGridLines = True
 
-        ws.merge_cells("A1:J1")
-        ws["A1"] = "NHẬT KÝ THEO DÕI CÔNG VIỆC VĂN PHÒNG & XỬ LÝ TÀI LIỆU"
-        ws["A1"].font = _FONT_TITLE
-        ws["A1"].fill = _FILL_NAVY
-        ws["A1"].alignment = _ALIGN_CENTER
-        ws.row_dimensions[1].height = 36
+            ws.merge_cells("A1:J1")
+            ws["A1"] = "NHẬT KÝ THEO DÕI CÔNG VIỆC VĂN PHÒNG & XỬ LÝ TÀI LIỆU"
+            ws["A1"].font = _FONT_TITLE
+            ws["A1"].fill = _FILL_NAVY
+            ws["A1"].alignment = _ALIGN_CENTER
+            ws.row_dimensions[1].height = 36
 
-        ws.row_dimensions[2].height = 30
-        for idx, (label, width) in enumerate(_LOG_HEADERS, start=1):
-            col_l = get_column_letter(idx)
-            cell = ws[f"{col_l}2"]
-            cell.value = label
-            cell.font = _FONT_HDR
-            cell.fill = _FILL_NAVY
-            cell.border = _BORDER_HEADER
-            cell.alignment = _ALIGN_WRAP_CENTER
-            ws.column_dimensions[col_l].width = width
+            ws.row_dimensions[2].height = 30
+            for idx, (label, width) in enumerate(_LOG_HEADERS, start=1):
+                col_l = get_column_letter(idx)
+                cell = ws[f"{col_l}2"]
+                cell.value = label
+                cell.font = _FONT_HDR
+                cell.fill = _FILL_NAVY
+                cell.border = _BORDER_HEADER
+                cell.alignment = _ALIGN_WRAP_CENTER
+                ws.column_dimensions[col_l].width = width
 
-        ws.freeze_panes = "A3"
-        ws.auto_filter.ref = "A2:J2"
+            ws.freeze_panes = "A3"
+            ws.auto_filter.ref = "A2:J2"
 
-        today_str = datetime.date.today().strftime("%d/%m/%Y")
-        sample_rows = [
-            (
-                1,
-                today_str,
-                "Kế toán - Tài chính",
-                "FIN-PAY-01",
-                "Bảng lương Tổng hợp Tháng 11",
-                "Tạo mới",
-                "Chuẩn hóa công thức SUMIFS theo phòng ban, bảo toàn mã NV/CCCD dạng text '@'.",
-                "Xuất báo cáo tổng hợp DOCX + chèn biểu đồ cột chi phí lương.",
-                "Đã duyệt",
-                "Khởi tạo mẫu chuẩn Office Suite",
-            ),
-            (
-                2,
-                today_str,
-                "Hành chính - Nhân sự",
-                "ADM-DOC-02",
-                "Công văn Triển khai Quy trình Số",
-                "Bổ sung",
-                "Áp dụng thể thức Nghị định 30/2020/NĐ-CP và chèn dấu giáp lai PDF tự động.",
-                "Trộn thư hàng loạt từ danh sách nhân sự Excel sang DOCX.",
-                "Chờ Review",
-                "Đang kiểm tra in thử PDF/A",
-            ),
-        ]
-        for r_idx, row_data in enumerate(sample_rows, start=3):
-            _write_log_row(ws, r_idx, row_data)
+            today_str = datetime.date.today().strftime("%d/%m/%Y")
+            sample_rows = [
+                (
+                    1,
+                    today_str,
+                    "Kế toán - Tài chính",
+                    "FIN-PAY-01",
+                    "Bảng lương Tổng hợp Tháng 11",
+                    "Tạo mới",
+                    "Chuẩn hóa công thức SUMIFS theo phòng ban, bảo toàn mã NV/CCCD dạng text '@'.",
+                    "Xuất báo cáo tổng hợp DOCX + chèn biểu đồ cột chi phí lương.",
+                    "Đã duyệt",
+                    "Khởi tạo mẫu chuẩn Office Suite",
+                ),
+                (
+                    2,
+                    today_str,
+                    "Hành chính - Nhân sự",
+                    "ADM-DOC-02",
+                    "Công văn Triển khai Quy trình Số",
+                    "Bổ sung",
+                    "Áp dụng thể thức Nghị định 30/2020/NĐ-CP và chèn dấu giáp lai PDF tự động.",
+                    "Trộn thư hàng loạt từ danh sách nhân sự Excel sang DOCX.",
+                    "Chờ Review",
+                    "Đang kiểm tra in thử PDF/A",
+                ),
+            ]
+            for r_idx, row_data in enumerate(sample_rows, start=3):
+                _write_log_row(ws, r_idx, row_data)
 
-        apply_worksheet_print_setup(ws, orientation="landscape", print_title_header_row=2)
+            apply_worksheet_print_setup(ws, orientation="landscape", print_title_header_row=2)
 
-        ws_overview = wb.create_sheet(title="Module_Overview")
-        _build_overview_sheet(ws_overview)
+            ws_overview = wb.create_sheet(title="Module_Overview")
+            _build_overview_sheet(ws_overview)
 
-        self.project_file.parent.mkdir(parents=True, exist_ok=True)
-        wb.save(str(self.project_file))
+            self.project_file.parent.mkdir(parents=True, exist_ok=True)
+            wb.save(str(self.project_file))
+        finally:
+            wb.close()
         safe_populate_cached_values(str(self.project_file))
         return {
             "ok": True,
@@ -317,35 +320,38 @@ class OfficeWorkTracker:
             self.init_project_tracking(force=False)
 
         wb = openpyxl.load_workbook(str(self.project_file))
-        ws = _resolve_target_sheet(wb)
+        try:
+            ws = _resolve_target_sheet(wb)
 
-        last_stt = 0
-        max_row = ws.max_row or 2
-        for r in range(3, max_row + 1):
-            v = ws.cell(r, 1).value
-            if v is not None and str(v).strip().isdigit():
-                last_stt = max(last_stt, int(str(v).strip()))
-            elif ws.cell(r, 4).value is not None or ws.cell(r, 5).value is not None:
-                last_stt += 1
+            last_stt = 0
+            max_row = ws.max_row or 2
+            for r in range(3, max_row + 1):
+                v = ws.cell(r, 1).value
+                if v is not None and str(v).strip().isdigit():
+                    last_stt = max(last_stt, int(str(v).strip()))
+                elif ws.cell(r, 4).value is not None or ws.cell(r, 5).value is not None:
+                    last_stt += 1
 
-        next_stt = last_stt + 1
-        target_row = max(3, max_row + 1)
-        actual_date = (date_str or "").strip() or datetime.date.today().strftime("%d/%m/%Y")
+            next_stt = last_stt + 1
+            target_row = max(3, max_row + 1)
+            actual_date = (date_str or "").strip() or datetime.date.today().strftime("%d/%m/%Y")
 
-        row_tuple = (
-            next_stt,
-            actual_date,
-            module.strip(),
-            code.strip(),
-            name.strip(),
-            change_type.strip(),
-            rules.strip(),
-            ui.strip(),
-            status.strip(),
-            notes.strip(),
-        )
-        _write_log_row(ws, target_row, row_tuple)
-        wb.save(str(self.project_file))
+            row_tuple = (
+                next_stt,
+                actual_date,
+                module.strip(),
+                code.strip(),
+                name.strip(),
+                change_type.strip(),
+                rules.strip(),
+                ui.strip(),
+                status.strip(),
+                notes.strip(),
+            )
+            _write_log_row(ws, target_row, row_tuple)
+            wb.save(str(self.project_file))
+        finally:
+            wb.close()
         safe_populate_cached_values(str(self.project_file))
 
         return {
@@ -403,30 +409,33 @@ class OfficeWorkTracker:
             raise FileNotFoundError(f"Project tracking workbook not found: {self.project_file}")
 
         wb = openpyxl.load_workbook(str(self.project_file))
-        ws = _resolve_target_sheet(wb)
-        target_row = self._find_entry_row(ws, row=row, code=code)
+        try:
+            ws = _resolve_target_sheet(wb)
+            target_row = self._find_entry_row(ws, row=row, code=code)
 
-        current_stt = ws.cell(target_row, 1).value
-        cur_date = ws.cell(target_row, 2).value
-        if isinstance(cur_date, (datetime.date, datetime.datetime)):
-            cur_date_str = cur_date.strftime("%d/%m/%Y")
-        else:
-            cur_date_str = str(cur_date or "")
+            current_stt = ws.cell(target_row, 1).value
+            cur_date = ws.cell(target_row, 2).value
+            if isinstance(cur_date, (datetime.date, datetime.datetime)):
+                cur_date_str = cur_date.strftime("%d/%m/%Y")
+            else:
+                cur_date_str = str(cur_date or "")
 
-        updated_tuple = (
-            current_stt,
-            date_str.strip() if date_str is not None and date_str.strip() else cur_date_str,
-            module.strip() if module is not None else str(ws.cell(target_row, 3).value or ""),
-            new_code.strip() if new_code is not None and new_code.strip() else str(ws.cell(target_row, 4).value or ""),
-            name.strip() if name is not None else str(ws.cell(target_row, 5).value or ""),
-            change_type.strip() if change_type is not None else str(ws.cell(target_row, 6).value or ""),
-            rules.strip() if rules is not None else str(ws.cell(target_row, 7).value or ""),
-            ui.strip() if ui is not None else str(ws.cell(target_row, 8).value or ""),
-            status.strip() if status is not None else str(ws.cell(target_row, 9).value or ""),
-            notes.strip() if notes is not None else str(ws.cell(target_row, 10).value or ""),
-        )
-        _write_log_row(ws, target_row, updated_tuple)
-        wb.save(str(self.project_file))
+            updated_tuple = (
+                current_stt,
+                date_str.strip() if date_str is not None and date_str.strip() else cur_date_str,
+                module.strip() if module is not None else str(ws.cell(target_row, 3).value or ""),
+                new_code.strip() if new_code is not None and new_code.strip() else str(ws.cell(target_row, 4).value or ""),
+                name.strip() if name is not None else str(ws.cell(target_row, 5).value or ""),
+                change_type.strip() if change_type is not None else str(ws.cell(target_row, 6).value or ""),
+                rules.strip() if rules is not None else str(ws.cell(target_row, 7).value or ""),
+                ui.strip() if ui is not None else str(ws.cell(target_row, 8).value or ""),
+                status.strip() if status is not None else str(ws.cell(target_row, 9).value or ""),
+                notes.strip() if notes is not None else str(ws.cell(target_row, 10).value or ""),
+            )
+            _write_log_row(ws, target_row, updated_tuple)
+            wb.save(str(self.project_file))
+        finally:
+            wb.close()
         safe_populate_cached_values(str(self.project_file))
 
         return {
@@ -449,21 +458,24 @@ class OfficeWorkTracker:
             raise FileNotFoundError(f"Project tracking workbook not found: {self.project_file}")
 
         wb = openpyxl.load_workbook(str(self.project_file))
-        ws = _resolve_target_sheet(wb)
-        target_row = self._find_entry_row(ws, row=row, code=code)
-        deleted_code = str(ws.cell(target_row, 4).value or "")
-        deleted_name = str(ws.cell(target_row, 5).value or "")
+        try:
+            ws = _resolve_target_sheet(wb)
+            target_row = self._find_entry_row(ws, row=row, code=code)
+            deleted_code = str(ws.cell(target_row, 4).value or "")
+            deleted_name = str(ws.cell(target_row, 5).value or "")
 
-        ws.delete_rows(target_row, 1)
+            ws.delete_rows(target_row, 1)
 
-        # Renumber STT column sequentially from row 3 onward
-        seq = 1
-        for r in range(3, (ws.max_row or 2) + 1):
-            if any(ws.cell(r, col).value is not None and str(ws.cell(r, col).value).strip() != "" for col in (4, 5, 7)):
-                ws.cell(r, 1, value=seq)
-                seq += 1
+            # Renumber STT column sequentially from row 3 onward
+            seq = 1
+            for r in range(3, (ws.max_row or 2) + 1):
+                if any(ws.cell(r, col).value is not None and str(ws.cell(r, col).value).strip() != "" for col in (4, 5, 7)):
+                    ws.cell(r, 1, value=seq)
+                    seq += 1
 
-        wb.save(str(self.project_file))
+            wb.save(str(self.project_file))
+        finally:
+            wb.close()
         safe_populate_cached_values(str(self.project_file))
 
         return {
@@ -486,52 +498,55 @@ class OfficeWorkTracker:
             return []
 
         wb = openpyxl.load_workbook(str(self.project_file), data_only=True)
-        ws = _resolve_target_sheet(wb)
-        records: List[Dict[str, Any]] = []
+        try:
+            ws = _resolve_target_sheet(wb)
+            records: List[Dict[str, Any]] = []
 
-        for r in range(3, (ws.max_row or 2) + 1):
-            stt = ws.cell(r, 1).value
-            dt_val = ws.cell(r, 2).value
-            mod = ws.cell(r, 3).value
-            code = ws.cell(r, 4).value
-            name = ws.cell(r, 5).value
-            c_type = ws.cell(r, 6).value
-            rules = ws.cell(r, 7).value
-            ui = ws.cell(r, 8).value
-            status = ws.cell(r, 9).value
-            notes = ws.cell(r, 10).value
+            for r in range(3, (ws.max_row or 2) + 1):
+                stt = ws.cell(r, 1).value
+                dt_val = ws.cell(r, 2).value
+                mod = ws.cell(r, 3).value
+                code = ws.cell(r, 4).value
+                name = ws.cell(r, 5).value
+                c_type = ws.cell(r, 6).value
+                rules = ws.cell(r, 7).value
+                ui = ws.cell(r, 8).value
+                status = ws.cell(r, 9).value
+                notes = ws.cell(r, 10).value
 
-            if not any(v is not None and str(v).strip() != "" for v in (code, name, rules)):
-                continue
+                if not any(v is not None and str(v).strip() != "" for v in (code, name, rules)):
+                    continue
 
-            if isinstance(dt_val, (datetime.date, datetime.datetime)):
-                dt_str = dt_val.strftime("%d/%m/%Y")
-            else:
-                dt_str = str(dt_val or "").strip()
+                if isinstance(dt_val, (datetime.date, datetime.datetime)):
+                    dt_str = dt_val.strftime("%d/%m/%Y")
+                else:
+                    dt_str = str(dt_val or "").strip()
 
-            if date_filter and date_filter.strip() != dt_str:
-                continue
-            if module_filter and module_filter.strip().lower() not in str(mod or "").lower():
-                continue
-            if status_filter and status_filter.strip().lower() != str(status or "").strip().lower():
-                continue
+                if date_filter and date_filter.strip() != dt_str:
+                    continue
+                if module_filter and module_filter.strip().lower() not in str(mod or "").lower():
+                    continue
+                if status_filter and status_filter.strip().lower() != str(status or "").strip().lower():
+                    continue
 
-            records.append(
-                {
-                    "row": r,
-                    "stt": stt,
-                    "date": dt_str,
-                    "module": str(mod or ""),
-                    "code": str(code or ""),
-                    "name": str(name or ""),
-                    "type": str(c_type or ""),
-                    "rules": str(rules or ""),
-                    "ui": str(ui or ""),
-                    "status": str(status or ""),
-                    "notes": str(notes or ""),
-                }
-            )
-        return records
+                records.append(
+                    {
+                        "row": r,
+                        "stt": stt,
+                        "date": dt_str,
+                        "module": str(mod or ""),
+                        "code": str(code or ""),
+                        "name": str(name or ""),
+                        "type": str(c_type or ""),
+                        "rules": str(rules or ""),
+                        "ui": str(ui or ""),
+                        "status": str(status or ""),
+                        "notes": str(notes or ""),
+                    }
+                )
+            return records
+        finally:
+            wb.close()
 
     def sync_daily_report(
         self,
@@ -574,37 +589,40 @@ class OfficeWorkTracker:
                 raise FileNotFoundError(f"Task tracking workbook not found: {self.task_file}")
             day_month = "-".join(target_date.split("/")[:2]) if "/" in target_date else target_date[:5]
             wb_task = openpyxl.load_workbook(str(self.task_file))
-            if day_month not in wb_task.sheetnames:
-                raise ValueError(
-                    f"Daily sheet '{day_month}' not found in {self.task_file.name}. "
-                    f"Available: {wb_task.sheetnames}"
-                )
-            target_sheet = day_month
-            ws_t = wb_task[day_month]
+            try:
+                if day_month not in wb_task.sheetnames:
+                    raise ValueError(
+                        f"Daily sheet '{day_month}' not found in {self.task_file.name}. "
+                        f"Available: {wb_task.sheetnames}"
+                    )
+                target_sheet = day_month
+                ws_t = wb_task[day_month]
 
-            insert_r = 3
-            while insert_r <= (ws_t.max_row or 3) + 1:
-                c_val = ws_t.cell(insert_r, 3).value
-                if c_val is None or str(c_val).strip() == "":
-                    break
-                insert_r += 1
+                insert_r = 3
+                while insert_r <= (ws_t.max_row or 3) + 1:
+                    c_val = ws_t.cell(insert_r, 3).value
+                    if c_val is None or str(c_val).strip() == "":
+                        break
+                    insert_r += 1
 
-            for item in generated_tasks:
-                ws_t.cell(insert_r, 1, value=insert_r - 2)
-                ws_t.cell(insert_r, 2, value=item["module"])
-                ws_t.cell(insert_r, 3, value=item["description"])
-                ws_t.cell(insert_r, 4, value=item["status"])
-                ws_t.cell(insert_r, 5, value=item["notes"])
-                for col_i in range(1, 6):
-                    c = ws_t.cell(insert_r, col_i)
-                    c.font = _FONT_DATA
-                    c.border = _BORDER_THIN
-                    c.alignment = _ALIGN_WRAP_LEFT if col_i in (3, 5) else _ALIGN_WRAP_CENTER
-                ws_t.row_dimensions[insert_r].height = 24
-                insert_r += 1
+                for item in generated_tasks:
+                    ws_t.cell(insert_r, 1, value=insert_r - 2)
+                    ws_t.cell(insert_r, 2, value=item["module"])
+                    ws_t.cell(insert_r, 3, value=item["description"])
+                    ws_t.cell(insert_r, 4, value=item["status"])
+                    ws_t.cell(insert_r, 5, value=item["notes"])
+                    for col_i in range(1, 6):
+                        c = ws_t.cell(insert_r, col_i)
+                        c.font = _FONT_DATA
+                        c.border = _BORDER_THIN
+                        c.alignment = _ALIGN_WRAP_LEFT if col_i in (3, 5) else _ALIGN_WRAP_CENTER
+                    ws_t.row_dimensions[insert_r].height = 24
+                    insert_r += 1
 
-            wb_task.save(str(self.task_file))
-            injected = True
+                wb_task.save(str(self.task_file))
+                injected = True
+            finally:
+                wb_task.close()
 
         return {
             "ok": True,
@@ -627,8 +645,10 @@ class OfficeWorkTracker:
         task_sheets: List[str] = []
         if self.task_file.exists():
             wb_t = openpyxl.load_workbook(str(self.task_file), read_only=True)
-            task_sheets = list(wb_t.sheetnames)
-            wb_t.close()
+            try:
+                task_sheets = list(wb_t.sheetnames)
+            finally:
+                wb_t.close()
 
         return {
             "ok": True,

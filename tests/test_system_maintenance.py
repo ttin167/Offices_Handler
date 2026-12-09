@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from core.system_maintenance import SystemMaintenanceEngine, MaintenanceReport
 
@@ -223,6 +224,101 @@ class TestSystemMaintenanceSuite(unittest.TestCase):
         self.assertIsInstance(mpo, dict)
         if sys.platform == "win32" and not mpo.get("is_admin"):
             self.assertIn("recommendation", mpo)
+
+    def test_16_prune_web_outputs_absent_and_db_protection(self):
+        """core-misc-4 & 5: Handle absent .web_outputs cleanly and preserve RAG/history SQLite DBs."""
+        absent_res = self.engine.prune_web_outputs(dry_run=False, max_age_days=7)
+        self.assertEqual(absent_res.get("errors"), [])
+        report = self.engine.run_all(
+            dry_run=False,
+            clean_locks=False,
+            clean_temp=False,
+            reap_processes=False,
+            vacuum_db=False,
+            clear_cache=False,
+            rotate_logs=False,
+            prune_outputs=True,
+            check_mpo=False,
+        )
+        self.assertEqual(report.errors, [])
+
+        web_out = os.path.join(self.test_dir, ".web_outputs")
+        os.makedirs(web_out, exist_ok=True)
+        old_ts = time.time() - (30 * 86400)
+        protected_names = [
+            "studio_history.db",
+            "studio_history.db-wal",
+            "universal_rag_fts.db",
+            "universal_rag_fts.db-shm",
+            "custom_index.sqlite",
+        ]
+        for fname in protected_names:
+            fpath = os.path.join(web_out, fname)
+            with open(fpath, "wb") as f:
+                f.write(b"sqlite-data")
+            os.utime(fpath, (old_ts, old_ts))
+
+        stale_pdf = os.path.join(web_out, "stale_export.pdf")
+        with open(stale_pdf, "wb") as f:
+            f.write(b"%PDF-1.4")
+        os.utime(stale_pdf, (old_ts, old_ts))
+
+        res = self.engine.prune_web_outputs(dry_run=False, max_age_days=7)
+        self.assertEqual(res["pruned_count"], 1)
+        self.assertFalse(os.path.exists(stale_pdf))
+        for fname in protected_names:
+            self.assertTrue(os.path.exists(os.path.join(web_out, fname)), f"Deleted protected DB: {fname}")
+
+    def test_17_clean_temp_artifacts_dedup_and_age_filter(self):
+        """core-misc-7: Deduplicate overlapping temp globs and enforce max_age_hours in workspace."""
+        old_overlap = os.path.join(self.test_dir, "step_1_temp.tmp")
+        fresh_overlap = os.path.join(self.test_dir, "step_2_temp.tmp")
+        payload = b"1234567890"
+        with open(old_overlap, "wb") as f:
+            f.write(payload)
+        with open(fresh_overlap, "wb") as f:
+            f.write(payload)
+
+        old_ts = time.time() - (5 * 3600)
+        os.utime(old_overlap, (old_ts, old_ts))
+
+        res = self.engine.clean_temp_artifacts(dry_run=False, max_age_hours=2.0)
+        self.assertEqual(res["found_files_count"], 1)
+        self.assertEqual(res["removed_files_count"], 1)
+        self.assertEqual(res["bytes_freed"], len(payload))
+        self.assertEqual(res["errors"], [])
+        self.assertFalse(os.path.exists(old_overlap))
+        self.assertTrue(os.path.exists(fresh_overlap))
+
+    def test_18_rotate_logs_bytes_freed_and_rmtree_failure_tracking(self):
+        """core-misc-13 & 14: Count only overwritten .old bytes freed; track failed rmtree cleanly."""
+        log1 = os.path.join(self.test_dir, "first.log")
+        with open(log1, "wb") as f:
+            f.write(b"x" * (1024 * 1024 + 50))
+        r1 = self.engine.rotate_and_prune_logs(dry_run=False, max_size_mb=1.0)
+        self.assertEqual(r1["rotated_count"], 1)
+        self.assertEqual(r1["bytes_freed"], 0)
+
+        log2 = os.path.join(self.test_dir, "second.log")
+        old_backup = log2 + ".old"
+        with open(old_backup, "wb") as f:
+            f.write(b"y" * 512)
+        with open(log2, "wb") as f:
+            f.write(b"x" * (1024 * 1024 + 50))
+        r2 = self.engine.rotate_and_prune_logs(dry_run=False, max_size_mb=1.0)
+        self.assertGreaterEqual(r2["rotated_count"], 1)
+        self.assertEqual(r2["bytes_freed"], 512)
+
+        # Locked cache dir failure must not silently count as removed
+        locked_cache = os.path.join(self.test_dir, "__pycache__")
+        os.makedirs(locked_cache, exist_ok=True)
+        with open(os.path.join(locked_cache, "mod.pyc"), "wb") as f:
+            f.write(b"abc")
+        with patch("core.system_maintenance.shutil.rmtree", side_effect=PermissionError("locked")):
+            c_res = self.engine.clean_bytecode_and_test_cache(dry_run=False)
+        self.assertEqual(c_res["pycache_dirs_count"], 0)
+        self.assertEqual(c_res["bytes_freed"], 0)
+        self.assertTrue(any("locked" in err for err in c_res["errors"]))
 
 
 if __name__ == "__main__":

@@ -501,3 +501,115 @@ def test_new_v53_routes_registered_and_error_safe(tmp_path: Path) -> None:
     assert router.match("POST", "/api/email/extract-attachments") is not None
     assert router.match("POST", "/api/xlsx/unlock") is not None
     assert router.match("POST", "/api/xlsx/protect-open") is not None
+
+
+def test_email_void_tags_rtf_subject_fallback_and_outlook_com_watchdog(tmp_path: Path, monkeypatch) -> None:
+    """Verifies converter-1-2, converter-1-3, and converter-1-11."""
+    import sys
+    import types
+    from types import SimpleNamespace
+    import core.converter.email_handler as eh
+
+    # 1. converter-1-2: Unclosed void HTML tags (<meta>, <link>, <input>) must not drop trailing body
+    raw_email_html = (
+        '<meta charset="utf-8">'
+        '<link rel="stylesheet" href="x.css">'
+        '<input type="hidden" value="1">'
+        '<script>alert(1)</script>'
+        '<p>Visible Important Body</p>'
+    )
+    cleaned_html = eh._sanitize_email_html(raw_email_html)
+    assert "Visible Important Body" in cleaned_html
+    assert "alert(1)" not in cleaned_html
+
+    # 2. converter-1-3: Compressed-RTF-only .msg with subject must fall through instead of returning empty body
+    fake_msg = tmp_path / "rtf_only.msg"
+    fake_msg.write_bytes(b"dummy")
+    monkeypatch.setattr(
+        eh,
+        "_parse_cfbf_msg_native",
+        lambda p: {
+            "format": "msg",
+            "engine": "cfbf_native",
+            "subject": "Has Subject No Plain Text",
+            "from": "",
+            "to": "",
+            "cc": "",
+            "date": "",
+            "body_text": "",
+            "body_html": "",
+            "attachments": [],
+        },
+    )
+
+    class FakeExtractMsgItem:
+        subject = "Has Subject No Plain Text"
+        sender = "sender@vn.example"
+        to = "rcpt@vn.example"
+        cc = ""
+        date = ""
+        body = "Decoded RTF Body"
+        htmlBody = ""
+        attachments = []
+
+        def close(self):
+            return None
+
+    fake_em_mod = types.ModuleType("extract_msg")
+    fake_em_mod.Message = lambda path: FakeExtractMsgItem()
+    monkeypatch.setitem(sys.modules, "extract_msg", fake_em_mod)
+    res_em = eh._parse_msg_with_fallbacks(str(fake_msg))
+    assert res_em["engine"] == "extract_msg"
+    assert res_em["body_text"] == "Decoded RTF Body"
+
+    # 3. converter-1-11: Outlook COM fallback runs via ComProcessWatchdog + CoInitialize/CoUninitialize + item.Close(1)
+    monkeypatch.setitem(sys.modules, "extract_msg", None)
+    monkeypatch.setattr("sys.platform", "win32")
+    events = []
+
+    class FakeItem:
+        Subject = "COM Subject"
+        SenderName = "COM Sender"
+        To = "to@vn.example"
+        CC = ""
+        SentOn = ""
+        Body = "COM Body Text"
+        HTMLBody = ""
+        Attachments = SimpleNamespace(Count=0)
+
+        def Close(self, flag):
+            events.append(("item.Close", flag))
+
+    fake_ns = SimpleNamespace(OpenSharedItem=lambda p: FakeItem())
+    fake_outlook = SimpleNamespace(GetNamespace=lambda mapi: fake_ns)
+    fake_win32_client = types.ModuleType("win32com.client")
+    fake_win32_client.Dispatch = lambda name: (events.append(("Dispatch", name)) or fake_outlook)
+    fake_win32 = types.ModuleType("win32com")
+    fake_win32.client = fake_win32_client
+    fake_pythoncom = types.ModuleType("pythoncom")
+    fake_pythoncom.CoInitialize = lambda: events.append(("CoInit",))
+    fake_pythoncom.CoUninitialize = lambda: events.append(("CoUninit",))
+
+    monkeypatch.setitem(sys.modules, "win32com", fake_win32)
+    monkeypatch.setitem(sys.modules, "win32com.client", fake_win32_client)
+    monkeypatch.setitem(sys.modules, "pythoncom", fake_pythoncom)
+
+    watchdog_calls = []
+    from core.converter.com_watchdog import ComProcessWatchdog
+
+    orig_run = ComProcessWatchdog.run_with_timeout
+
+    def spy_run(cls, fn, *a, **kw):
+        watchdog_calls.append(kw.get("app_type"))
+        return fn()
+
+    monkeypatch.setattr(ComProcessWatchdog, "run_with_timeout", classmethod(spy_run))
+    res_com = eh._parse_msg_with_fallbacks(str(fake_msg))
+    monkeypatch.setattr(ComProcessWatchdog, "run_with_timeout", orig_run)
+
+    assert res_com["engine"] == "outlook_com"
+    assert res_com["body_text"] == "COM Body Text"
+    assert watchdog_calls == ["outlook"]
+    assert ("item.Close", 1) in events
+    assert ("CoInit",) in events and ("CoUninit",) in events
+

@@ -7,15 +7,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.parse
-from typing import Any
+from typing import Any, Optional
 
 from .base import (
     download_url_for,
     get_output_dir,
     read_json_body,
     resolve_body_file,
+    resolve_safe_output_path,
     resolve_workspace_file,
     router,
     send_json,
@@ -226,9 +228,16 @@ def handle_pptx_build(handler: Any) -> None:
     tmpl_param = body.get("template_path") or body.get("template_pptx") or spec.get("template")
     template = resolve_workspace_file(tmpl_param) if tmpl_param else None
 
-    custom_name = body.get("output_name")
-    out_name = custom_name or f"presentation_{int(time.time() * 1000)}.pptx"
-    out_path = os.path.join(get_output_dir(), out_name)
+    try:
+        out_name, out_path = resolve_safe_output_path(
+            get_output_dir(),
+            body.get("output_name"),
+            f"presentation_{int(time.time() * 1000)}.pptx",
+            required_ext=".pptx",
+        )
+    except ValueError as exc:
+        send_json(handler, {"success": False, "error": str(exc)}, status=400)
+        return
 
     t0 = time.time()
     try:
@@ -295,18 +304,81 @@ def handle_render_diagram(handler: Any) -> None:
     })
 
 
+def _resolve_code_diagram_source(source_path: str) -> Optional[str]:
+    """Resolve a `.py`/`.sql`/`.prisma` file strictly inside `.web_uploads`, `.web_outputs`, or `examples`."""
+    from .base import get_base_dir, get_output_dir, get_upload_dir
+
+    cleaned = (source_path or "").strip()
+    if not cleaned or "\x00" in cleaned or ".." in [p for p in re.split(r"[\\/]+", cleaned) if p]:
+        return None
+
+    base_dir = get_base_dir()
+    allowed_roots = [
+        get_upload_dir(),
+        get_output_dir(),
+        os.path.join(base_dir, "examples"),
+    ]
+    real_roots = [os.path.realpath(r) for r in allowed_roots]
+
+    def _within_allowed(cand: str) -> bool:
+        if not os.path.isfile(cand):
+            return False
+        ext = os.path.splitext(cand)[1].lower()
+        if ext not in (".py", ".sql", ".prisma"):
+            return False
+        real_c = os.path.normcase(os.path.realpath(cand))
+        return any(
+            os.path.commonpath([os.path.normcase(rr), real_c]) == os.path.normcase(rr)
+            for rr in real_roots
+        )
+
+    candidates = [cleaned]
+    if not os.path.isabs(cleaned):
+        candidates.extend(os.path.join(r, cleaned) for r in allowed_roots)
+    for cand in candidates:
+        if _within_allowed(cand):
+            return os.path.abspath(cand)
+    return None
+
+
 @router.post("/api/diagrams/from-code")
 def handle_diagram_from_code(handler: Any) -> None:
     from core.diagrams.code_to_diagram import generate_diagram_from_code
 
     body = read_json_body(handler)
-    src_code = body.get("source_code") or body.get("source_path") or body.get("code")
-    if not src_code:
+    raw_path = body.get("source_path")
+    inline_code = body.get("source_code") or body.get("code")
+
+    if raw_path:
+        if not isinstance(raw_path, str):
+            send_json(handler, {"success": False, "error": "source_path must be a string"}, status=400)
+            return
+        resolved = _resolve_code_diagram_source(raw_path)
+        if not resolved:
+            send_json(
+                handler,
+                {"success": False, "error": f"Source file not found or outside sandbox: {raw_path}"},
+                status=400,
+            )
+            return
+        actual_src = resolved
+    elif inline_code:
+        if not isinstance(inline_code, str) or not inline_code.strip():
+            send_json(handler, {"success": False, "error": "source_code must be a non-empty string"}, status=400)
+            return
+        stripped = inline_code.strip()
+        if os.path.exists(stripped) or (len(stripped) < 260 and os.path.exists(os.path.abspath(stripped))):
+            send_json(
+                handler,
+                {"success": False, "error": "Filesystem paths must be passed via sandboxed source_path."},
+                status=400,
+            )
+            return
+        actual_src = inline_code
+    else:
         send_json(handler, {"success": False, "error": "source_code or source_path is required"}, status=400)
         return
 
-    resolved_src = resolve_workspace_file(src_code) if isinstance(src_code, str) and len(src_code) < 260 else None
-    actual_src = resolved_src or src_code
     ts = int(time.time() * 1000)
     out_dir = get_output_dir()
     png_name = f"code_diag_{ts}.png"
@@ -357,8 +429,16 @@ def handle_diagram_inject(handler: Any) -> None:
     if ext == ".docx":
         from core.docx.writer import inject_diagram_into_docx
 
-        out_name = body.get("output_name") or f"{stem}_with_diagram.docx"
-        out_path = os.path.join(out_dir, out_name)
+        try:
+            out_name, out_path = resolve_safe_output_path(
+                out_dir,
+                body.get("output_name"),
+                f"{stem}_with_diagram.docx",
+                required_ext=".docx",
+            )
+        except ValueError as exc:
+            send_json(handler, {"success": False, "error": str(exc)}, status=400)
+            return
         saved = inject_diagram_into_docx(
             source_docx_path=target_doc,
             output_path=out_path,
@@ -383,8 +463,16 @@ def handle_diagram_inject(handler: Any) -> None:
     if ext == ".pptx":
         from core.pptx.engine import insert_diagram_into_pptx
 
-        out_name = body.get("output_name") or f"{stem}_with_diagram.pptx"
-        out_path = os.path.join(out_dir, out_name)
+        try:
+            out_name, out_path = resolve_safe_output_path(
+                out_dir,
+                body.get("output_name"),
+                f"{stem}_with_diagram.pptx",
+                required_ext=".pptx",
+            )
+        except ValueError as exc:
+            send_json(handler, {"success": False, "error": str(exc)}, status=400)
+            return
         slide_idx_raw = body.get("slide_index")
         slide_idx = int(slide_idx_raw) if slide_idx_raw not in (None, "", 0, "0") else None
         saved = insert_diagram_into_pptx(
@@ -598,10 +686,16 @@ def handle_pptx_merge(handler: Any) -> None:
             send_json(handler, {"success": False, "error": "Cần chọn ít nhất 2 tệp PowerPoint (.pptx) để gộp."}, status=400)
             return
 
-        out_name = str(body.get("output_name") or f"merged_slides_{int(time.time())}.pptx")
-        if not out_name.lower().endswith(".pptx"):
-            out_name += ".pptx"
-        out_path = os.path.join(get_output_dir(), out_name)
+        try:
+            out_name, out_path = resolve_safe_output_path(
+                get_output_dir(),
+                body.get("output_name"),
+                f"merged_slides_{int(time.time())}.pptx",
+                required_ext=".pptx",
+            )
+        except ValueError as exc:
+            send_json(handler, {"success": False, "error": str(exc)}, status=400)
+            return
         res = merge_pptx_files(resolved, out_path)
         _record_safe("pptx_merge", f"{len(resolved)} decks", out_name, res["output_path"])
         send_json(handler, {"success": True, "filename": out_name, "download_url": download_url_for(out_name), **res})

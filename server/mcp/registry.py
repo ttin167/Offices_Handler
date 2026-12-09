@@ -147,14 +147,35 @@ def _emit_progress(
 
 
 def handle_rpc_request(
-    request: Dict[str, Any],
+    request: Any,
     *,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Process single JSON-RPC 2.0 request dictionary and return response dict."""
+    if not isinstance(request, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: payload must be a JSON object"},
+        }
+
     req_id = request.get("id")
     method = request.get("method")
-    params = request.get("params") or {}
+    if not isinstance(method, str) or not method.strip():
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32600, "message": "Invalid Request: missing or non-string 'method'"},
+        }
+
+    raw_params = request.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid params: 'params' must be a JSON object"},
+        }
+    params: Dict[str, Any] = raw_params or {}
 
     if req_id is None and method in ("notifications/initialized", "notifications/cancelled"):
         log_debug(f"Received notification: {method}")
@@ -187,8 +208,16 @@ def handle_rpc_request(
 
     if method == "tools/call":
         tool_name = params.get("name")
-        arguments = params.get("arguments", {})
-        meta = params.get("_meta") or {}
+        raw_args = params.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'arguments' must be a JSON object"},
+            }
+        arguments: Dict[str, Any] = raw_args or {}
+        raw_meta = params.get("_meta")
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
         progress_token = meta.get("progressToken")
 
         handler = TOOL_DISPATCHER.get(tool_name)
@@ -218,8 +247,8 @@ def handle_rpc_request(
             }
         except Exception as exc:
             err_msg = str(exc)
-            log_debug(f"Error executing {tool_name}: {err_msg}")
-            _emit_progress(progress_callback, progress_token, 100, f"Failed {tool_name}: {err_msg}")
+            log_debug(f"Error executing {tool_name}: {err_msg}\n{traceback.format_exc()}")
+            _emit_progress(progress_callback, progress_token, 100, f"Failed {tool_name}: {type(exc).__name__}")
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -228,7 +257,7 @@ def handle_rpc_request(
                         {
                             "type": "text",
                             "text": json.dumps(
-                                {"error": err_msg, "traceback": traceback.format_exc()},
+                                {"error": err_msg, "error_type": type(exc).__name__},
                                 indent=2,
                                 ensure_ascii=False,
                             ),
@@ -258,7 +287,14 @@ def handle_rpc_request(
 
     if method == "prompts/get":
         p_name = params.get("name", "")
-        p_args = params.get("arguments") or {}
+        raw_p_args = params.get("arguments")
+        if raw_p_args is not None and not isinstance(raw_p_args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: 'arguments' must be a JSON object"},
+            }
+        p_args = raw_p_args or {}
         try:
             prompt_payload = get_prompt(p_name, p_args)
             return {"jsonrpc": "2.0", "id": req_id, "result": prompt_payload}

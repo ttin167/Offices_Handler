@@ -41,7 +41,25 @@ from .openxml_text import (
     sanitize_openxml_presentation,
     set_paragraph_text_clean,
 )
-from .slide_builders import add_title_slide, add_chapter_slide, add_content_slide, add_two_column_slide, _render_device_mockup, add_mockup_slide, add_split_mockup_slide, add_diagram_slide, add_split_diagram_slide, add_dual_diagram_slide, add_metrics_summary_slide, add_thank_you_slide, add_kpi_cards_slide, add_grid_cards_slide, add_table_slide, paginate_slide_specs
+from .slide_builders import (
+    add_title_slide,
+    add_chapter_slide,
+    add_content_slide,
+    add_two_column_slide,
+    _render_device_mockup,
+    add_mockup_slide,
+    add_split_mockup_slide,
+    add_diagram_slide,
+    add_split_diagram_slide,
+    add_dual_diagram_slide,
+    add_metrics_summary_slide,
+    add_thank_you_slide,
+    add_kpi_cards_slide,
+    add_grid_cards_slide,
+    add_table_slide,
+    add_code_slide,
+    paginate_slide_specs,
+)
 
 def add_kpi_summary_slide(
     prs: PresentationType,
@@ -686,11 +704,19 @@ def write_pptx_from_spec(
             try:
                 from .charts import add_chart_slide
             except (ImportError, ValueError):
-                try:
-                    from core.pptx.charts import add_chart_slide
-                except (ImportError, ValueError):
-                    from core.pptx.charts import add_chart_slide  # type: ignore
-            slide_obj = add_chart_slide(prs, s, theme=theme)
+                from core.pptx.charts import add_chart_slide
+            slide_obj = add_chart_slide(prs, s, theme=theme, target_slide=target_slide)
+        elif stype in ("code", "code_block", "ascii_diagram"):
+            slide_obj = add_code_slide(
+                prs,
+                title=title,
+                code=s.get("code", s.get("content", "")),
+                language=s.get("language", "text"),
+                subtitle=subtitle,
+                banner=banner,
+                theme_name=applied_theme,
+                target_slide=target_slide,
+            )
         elif stype in ("kpi_summary", "kpi_metrics", "kpi_summary_slide"):
             slide_obj = add_kpi_summary_slide(
                 prs,
@@ -735,12 +761,22 @@ def write_pptx_from_spec(
         if slide_obj is not None and is_in_place:
             _update_slide_number(slide_obj, slide_num, theme)
 
-    # Trim extra slides if slide_count specified
-    target_count = spec.get("slide_count")
-    if target_count is not None and len(prs.slides) > target_count:
+    # Trim extra slides if slide_count specified and drop package relationships cleanly
+    raw_target_count = spec.get("slide_count")
+    if raw_target_count is not None:
+        try:
+            target_count = max(0, int(raw_target_count))
+        except (TypeError, ValueError):
+            target_count = len(prs.slides)
         while len(prs.slides) > target_count:
             idx_to_del = len(prs.slides) - 1
             slide_id = prs.slides._sldIdLst[idx_to_del]
+            r_id = getattr(slide_id, "rId", None)
             prs.slides._sldIdLst.remove(slide_id)
+            if r_id:
+                try:
+                    prs.part.drop_rel(r_id)
+                except Exception:
+                    pass
 
     return safe_save_pptx(prs, output_path)

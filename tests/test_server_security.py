@@ -250,16 +250,25 @@ class TestServerSecurity(unittest.TestCase):
     def test_09_session_purge_and_local_copilot_lock(self):
         """Validates POST /api/session/purge and default Local-Only Copilot enforcement."""
         os.makedirs(UPLOAD_DIR, exist_ok=True)
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
         temp_secret = os.path.join(UPLOAD_DIR, "_test_purge_dummy.txt")
         with open(temp_secret, "w", encoding="utf-8") as f:
             f.write("sensitive local content")
+        sentinel_db = os.path.join(OUTPUT_DIR, "_test_purge_keep.db")
+        with open(sentinel_db, "wb") as f:
+            f.write(b"SQLite format 3\x00")
 
-        h_purge = DummyMockHandler(b"{}", {"Content-Length": "2"}, path="/api/session/purge", method="POST")
-        h_purge.do_POST()
-        self.assertEqual(h_purge.status_code, 200)
-        purge_res = json.loads(h_purge.wfile.getvalue().decode("utf-8"))
-        self.assertTrue(purge_res["success"])
-        self.assertFalse(os.path.exists(temp_secret))
+        try:
+            h_purge = DummyMockHandler(b"{}", {"Content-Length": "2"}, path="/api/session/purge", method="POST")
+            h_purge.do_POST()
+            self.assertEqual(h_purge.status_code, 200)
+            purge_res = json.loads(h_purge.wfile.getvalue().decode("utf-8"))
+            self.assertTrue(purge_res["success"])
+            self.assertFalse(os.path.exists(temp_secret))
+            self.assertTrue(os.path.exists(sentinel_db))
+        finally:
+            if os.path.exists(sentinel_db):
+                os.remove(sentinel_db)
 
         h_cop = DummyMockHandler(b"", {}, path="/api/copilot/status", method="GET")
         h_cop.do_GET()
@@ -267,6 +276,203 @@ class TestServerSecurity(unittest.TestCase):
         cop_res = json.loads(h_cop.wfile.getvalue().decode("utf-8"))
         self.assertTrue(cop_res["copilot"]["local_only_enforced"])
         self.assertTrue(cop_res["copilot"]["cloud"]["blocked_by_local_policy"])
+
+    def test_10_output_path_and_mail_merge_sandbox_guards(self):
+        """Validates server-2-4/2-6/2-7/1-3: rejects traversal in output_name, output_dir, target_ext, and mail-merge data_source."""
+        from docx import Document
+        from server.jobs.runners import execute_job_action
+        from server.routes import Router
+        from server.routes.base import (
+            build_output_filepath,
+            get_output_dir,
+            get_upload_dir,
+            resolve_safe_output_path,
+            resolve_safe_output_subdir,
+            sanitize_target_ext,
+        )
+
+        out_root = get_output_dir()
+        for bad_name in ("../evil.zip", "..\\evil.zip", "sub/evil.zip", "C:\\evil.zip", ".hidden.zip"):
+            with self.assertRaises(ValueError):
+                resolve_safe_output_path(out_root, bad_name, "default.zip", required_ext=".zip")
+
+        with self.assertRaises(ValueError):
+            resolve_safe_output_subdir(out_root, "../outside_dir", "sub")
+        with self.assertRaises(ValueError):
+            sanitize_target_ext("../py", allowed_exts=(".docx", ".pdf"))
+        with self.assertRaises(ValueError):
+            build_output_filepath("doc.docx", "safe", ext="../py")
+
+        fname, fpath = build_output_filepath("doc.docx", "../../bad", ext=".pdf")
+        self.assertNotIn("..", fname)
+        self.assertEqual(os.path.dirname(os.path.abspath(fpath)), os.path.abspath(out_root))
+
+        tpl_path = os.path.join(get_upload_dir(), "_test_sec_tpl.docx")
+        doc = Document()
+        doc.add_paragraph("Hello {{name}}")
+        doc.save(tpl_path)
+
+        try:
+            # 1. /api/mail-merge rejects out-of-sandbox data_source string
+            req1 = MagicMock()
+            req1._read_body_json = MagicMock(return_value={
+                "template": tpl_path,
+                "data_source": "C:\\Windows\\System32\\drivers\\etc\\hosts",
+            })
+            req1._send_json = MagicMock()
+            self.assertTrue(Router.get_instance().dispatch(req1, "POST", "/api/mail-merge"))
+            args1, kwargs1 = req1._send_json.call_args
+            self.assertEqual(kwargs1.get("status", args1[1] if len(args1) > 1 else 200), 400)
+            self.assertFalse(args1[0]["success"])
+
+            # 2. /api/mail-merge rejects out-of-sandbox output_dir & zip traversal
+            req2 = MagicMock()
+            req2._read_body_json = MagicMock(return_value={
+                "template": tpl_path,
+                "data": [{"name": "Alice"}],
+                "output_dir": os.path.join(BASE_DIR, "server"),
+            })
+            req2._send_json = MagicMock()
+            self.assertTrue(Router.get_instance().dispatch(req2, "POST", "/api/mail-merge"))
+            args2, kwargs2 = req2._send_json.call_args
+            self.assertEqual(kwargs2.get("status", args2[1] if len(args2) > 1 else 200), 400)
+
+            # 3. /api/batch/convert rejects traversal output_name
+            req3 = MagicMock()
+            req3._read_body_json = MagicMock(return_value={
+                "files": [tpl_path],
+                "target_ext": ".pdf",
+                "output_name": "../../escape.zip",
+            })
+            req3._send_json = MagicMock()
+            self.assertTrue(Router.get_instance().dispatch(req3, "POST", "/api/batch/convert"))
+            args3, kwargs3 = req3._send_json.call_args
+            self.assertEqual(kwargs3.get("status", args3[1] if len(args3) > 1 else 200), 400)
+
+            # 4. Background runner rejects traversal / out-of-sandbox paths
+            with self.assertRaises(FileNotFoundError):
+                execute_job_action(
+                    "mail-merge",
+                    {"template": tpl_path, "data_source": os.path.join(BASE_DIR, "pyproject.toml")},
+                    lambda _p, _m: None,
+                )
+            with self.assertRaises(ValueError):
+                execute_job_action(
+                    "batch-convert",
+                    {"files": [tpl_path], "target_ext": ".pdf", "output_name": "../escape.zip"},
+                    lambda _p, _m: None,
+                )
+            with self.assertRaises(ValueError):
+                execute_job_action(
+                    "pipeline-batch",
+                    {"files": [tpl_path], "spec": {"steps": []}, "output_name": "../escape.zip"},
+                    lambda _p, _m: None,
+                )
+        finally:
+            if os.path.exists(tpl_path):
+                os.remove(tpl_path)
+
+    def test_11_static_dotfiles_preview_xss_db_download_from_code_and_pdfa_sign(self):
+        """Validates server-1-2, server-2-2, server-2-3, server-2-5, and server-1-4."""
+        import pymupdf as fitz
+        from core.converter.pdf_toolkit import verify_pdf_crypto_signature
+        from server.mcp.tools_pdf import execute_pdf_crypto_sign_and_pdfa
+        from server.routes import Router
+        from server.routes.base import get_output_dir, get_upload_dir
+        from server.routes.file_routes import serve_workspace_file
+
+        # 1. server-1-2: static handler blocks dot-directories & internal folders
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        dot_probe = os.path.join(UPLOAD_DIR, "_test_static_probe.txt")
+        with open(dot_probe, "w", encoding="utf-8") as f:
+            f.write("secret upload")
+        try:
+            for blocked_path in (
+                ".web_uploads/_test_static_probe.txt",
+                ".git/HEAD",
+                "server/app.py",
+                "package.json",
+                "README.md",
+            ):
+                h_stat = DummyMockHandler(b"", {}, path="/" + blocked_path, method="GET")
+                h_stat._serve_static_file(blocked_path)
+                self.assertEqual(h_stat.status_code, 403, f"Expected 403 for {blocked_path}")
+        finally:
+            if os.path.exists(dot_probe):
+                os.remove(dot_probe)
+
+        # 2. server-2-3: serve_workspace_file blocks studio_history.db and sensitive DBs
+        h_db = DummyMockHandler(b"", {}, path="/api/download/studio_history.db", method="GET")
+        serve_workspace_file(h_db, "studio_history.db", as_attachment=True)
+        self.assertEqual(h_db.status_code, 403)
+
+        # 3. server-2-2: /api/preview/ enforces sandbox CSP & nosniff on .html/.svg
+        preview_svg = os.path.join(OUTPUT_DIR, "_test_preview_xss.svg")
+        with open(preview_svg, "w", encoding="utf-8") as f:
+            f.write('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+        try:
+            h_prev = DummyMockHandler(b"", {}, path="/api/preview/_test_preview_xss.svg", method="GET")
+            serve_workspace_file(h_prev, "_test_preview_xss.svg", as_attachment=False)
+            self.assertEqual(h_prev.status_code, 200)
+            hdrs = {k.lower(): v for k, v in h_prev._headers_buffer}
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertIn("sandbox", hdrs.get("content-security-policy", ""))
+        finally:
+            if os.path.exists(preview_svg):
+                os.remove(preview_svg)
+
+        # 4. server-2-5: /api/diagrams/from-code rejects outside-sandbox paths & path smuggling in code
+        for bad_body in (
+            {"source_path": os.path.join(BASE_DIR, "server", "app.py")},
+            {"source_path": os.path.join(BASE_DIR, "server")},
+            {"source_code": "server/app.py"},
+            {"code": BASE_DIR},
+        ):
+            req_diag = MagicMock()
+            req_diag._read_body_json = MagicMock(return_value=bad_body)
+            req_diag._send_json = MagicMock()
+            self.assertTrue(Router.get_instance().dispatch(req_diag, "POST", "/api/diagrams/from-code"))
+            args_d, kwargs_d = req_diag._send_json.call_args
+            self.assertEqual(kwargs_d.get("status", args_d[1] if len(args_d) > 1 else 200), 400)
+
+        # Valid inline code still works
+        req_inline = MagicMock()
+        req_inline._read_body_json = MagicMock(return_value={"source_code": "class Order:\n    id: int\n"})
+        req_inline._send_json = MagicMock()
+        self.assertTrue(Router.get_instance().dispatch(req_inline, "POST", "/api/diagrams/from-code"))
+        args_in, kwargs_in = req_inline._send_json.call_args
+        self.assertEqual(kwargs_in.get("status", args_in[1] if len(args_in) > 1 else 200), 200)
+        self.assertTrue(args_in[0]["success"])
+        for fname_key in ("png_path", "drawio_path", "svg_path"):
+            fp = args_in[0].get(fname_key)
+            if fp and os.path.exists(fp):
+                os.remove(fp)
+
+        # 5. server-1-4: pdf_crypto_sign_and_pdfa mode='both' produces intact signature + PDF/A
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_pdf = os.path.join(tmpdir, "raw.pdf")
+            out_pdf = os.path.join(tmpdir, "signed_pdfa.pdf")
+            d = fitz.open()
+            d.new_page().insert_text((72, 72), "PDF/A + Signature test")
+            d.save(src_pdf)
+            d.close()
+
+            both_res = execute_pdf_crypto_sign_and_pdfa({
+                "file_path": src_pdf,
+                "output_path": out_pdf,
+                "mode": "both",
+                "signer_name": "Antigravity QA",
+            })
+            self.assertTrue(both_res["success"])
+            ver = verify_pdf_crypto_signature(out_pdf)
+            self.assertTrue(ver["is_signed"])
+            self.assertTrue(ver["integrity_verified"])
+            self.assertFalse(ver["tamper_detected"])
+            check_d = fitz.open(out_pdf)
+            try:
+                self.assertIn("pdfaid:part>2<", check_d.get_xml_metadata())
+            finally:
+                check_d.close()
 
 
 if __name__ == "__main__":

@@ -117,6 +117,62 @@ class TestJobManager(unittest.TestCase):
         self.assertEqual(job_manager.JobManager, JobManager)
         self.assertIsInstance(job_manager.global_job_manager, JobManager)
 
+    def test_06_late_subscribe_receives_terminal_snapshot(self):
+        """core-misc-8: Subscribing after job finishes delivers terminal SSE event immediately."""
+        job_id = self.manager.submit_job("done_fast", {}, lambda _p, _u: {"ok": 1})
+        for _ in range(50):
+            cur = self.manager.get_job(job_id)
+            if cur and cur["status"] == "completed":
+                break
+            time.sleep(0.02)
+
+        sub_q = self.manager.subscribe(job_id)
+        self.assertIsNotNone(sub_q)
+        evt = sub_q.get(timeout=0.5)
+        self.assertEqual(evt["status"], "completed")
+        self.assertEqual(evt["result"], {"ok": 1})
+        self.manager.unsubscribe(job_id, sub_q)
+
+        fail_id = self.manager.submit_job("fail_fast", {}, lambda _p, _u: (_ for _ in ()).throw(RuntimeError("boom")))
+        for _ in range(50):
+            cur = self.manager.get_job(fail_id)
+            if cur and cur["status"] == "failed":
+                break
+            time.sleep(0.02)
+
+        fail_q = self.manager.subscribe(fail_id)
+        fail_evt = fail_q.get(timeout=0.5)
+        self.assertEqual(fail_evt["status"], "failed")
+        self.assertIn("boom", fail_evt["error"])
+        self.manager.unsubscribe(fail_id, fail_q)
+
+    def test_07_history_eviction_caps_terminal_jobs(self):
+        """core-misc-8: Evict oldest finished jobs without active subscribers above max_history."""
+        bounded = JobManager(max_workers=2, max_history=4)
+        try:
+            job_ids = []
+            for idx in range(8):
+                jid = bounded.submit_job(f"act_{idx}", {}, lambda _p, _u, v=idx: v)
+                job_ids.append(jid)
+
+            for _ in range(100):
+                done_cnt = sum(
+                    1
+                    for jid in job_ids
+                    if (bounded.get_job(jid) or {}).get("status") in ("completed", "failed")
+                )
+                if done_cnt == len(job_ids):
+                    break
+                time.sleep(0.02)
+
+            # Force final prune synchronization and verify bounded dict size
+            self.assertLessEqual(len(bounded._jobs), 4)
+            # Oldest jobs should be evicted, newest retained
+            self.assertIsNone(bounded.get_job(job_ids[0]))
+            self.assertIsNotNone(bounded.get_job(job_ids[-1]))
+        finally:
+            bounded.shutdown(wait=True)
+
 
 if __name__ == "__main__":
     unittest.main()

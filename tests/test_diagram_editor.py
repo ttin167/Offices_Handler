@@ -290,6 +290,90 @@ def test_interactive_drag_and_edge_selection() -> None:
     root.destroy()
 
 
+def test_click_without_drag_preserves_redo_and_open_cancel_aborts() -> None:
+    from unittest.mock import patch
+    from diagram_editor import DiagramEditorApp, PropertiesPanel
+    import tkinter.ttk as ttk
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        state = DiagramState()
+        state.add_node("n1", "Screen 1", 100.0, 100.0)
+        state.add_node("n2", "Screen 2", 320.0, 100.0)
+        state.add_edge("n1", "n2", label="Next")
+        assert state.undo()
+        assert len(state._future) == 1
+        state.is_dirty = False
+
+        canvas_widget = DiagramCanvas(root, state)
+        canvas_widget.pack()
+        root.update()
+
+        sx, sy = canvas_widget.world_to_screen(150.0, 140.0)
+
+        class MockEvent(tk.Event):
+            def __init__(self, x: int, y: int, widget: tk.Misc) -> None:
+                super().__init__()
+                self.x = int(x)
+                self.y = int(y)
+                self.widget = widget
+
+        # Pure selection click without motion must NOT push undo snapshot, mark dirty, or clear redo
+        hist_before = len(state._history)
+        future_before = len(state._future)
+        canvas_widget._on_left_down(MockEvent(sx, sy, canvas_widget.canvas))
+        canvas_widget._on_left_up(MockEvent(sx, sy, canvas_widget.canvas))
+        assert canvas_widget.selected_item == ("node", "n1")
+        assert len(state._history) == hist_before
+        assert len(state._future) == future_before
+        assert state.is_dirty is False
+
+        # PropertiesPanel commit_geo & commit_offsets push snapshot + handle tk.TclError safely
+        props = PropertiesPanel(root, state, canvas_widget)
+        props.pack()
+        root.update()
+
+        def _collect_spinboxes(widget: tk.Misc) -> list[ttk.Spinbox]:
+            res: list[ttk.Spinbox] = []
+            for ch in widget.winfo_children():
+                if isinstance(ch, ttk.Spinbox):
+                    res.append(ch)
+                res.extend(_collect_spinboxes(ch))
+            return res
+
+        import re as _re
+
+        spins = _collect_spinboxes(props.body_frame)
+        assert len(spins) >= 4
+        x_spin = spins[0]
+        commit_script = _re.sub(r"%[a-zA-Z#]", "0", x_spin.bind("<Return>"))
+        # Empty input triggers tk.TclError inside DoubleVar.get() -> must not crash
+        x_spin.delete(0, "end")
+        props.tk.eval(commit_script)
+        assert state.nodes["n1"].x == 100.0
+
+        # Valid change pushes undo snapshot before mutating node.x
+        x_spin.delete(0, "end")
+        x_spin.insert(0, "240")
+        props.tk.eval(commit_script)
+        assert state.nodes["n1"].x == 240.0
+        assert state.undo() is True
+        assert state.nodes["n1"].x == 100.0
+
+        # DiagramEditorApp._action_open aborts if user cancels save inside _action_save
+        app = DiagramEditorApp(master=root)
+        app.state.add_node("dirty_node", "Dirty", 50.0, 50.0)
+        app.state.is_dirty = True
+        with patch("core.diagrams.editor.messagebox.askyesnocancel", return_value=True), \
+             patch.object(app, "_action_save", return_value=False), \
+             patch("core.diagrams.editor.filedialog.askopenfilename") as mock_open:
+            app._action_open()
+        mock_open.assert_not_called()
+    finally:
+        root.destroy()
+
+
 def run_all():
     print("=== STARTING DIAGRAM EDITOR TEST SUITE ===")
     test_diagram_state_basics()
@@ -298,8 +382,9 @@ def run_all():
     test_file_save_and_reload()
     test_canvas_headless_instantiation()
     test_interactive_drag_and_edge_selection()
+    test_click_without_drag_preserves_redo_and_open_cancel_aborts()
     test_png_export_pipeline()
-    print("=== ALL 7 TEST SUITES PASSED PERFECTLY ===")
+    print("=== ALL 8 TEST SUITES PASSED PERFECTLY ===")
 
 
 if __name__ == "__main__":

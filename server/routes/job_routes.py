@@ -125,8 +125,21 @@ def handle_jobs_submit(handler: Any) -> None:
     execution_mode = str(payload.get("execution_mode", "thread")).lower()
 
     if hasattr(handler, "_dispatch_job_submission"):
-        # Support both signature variants (in case tests monkeypatch _dispatch_job_submission)
-        job_id = handler._dispatch_job_submission(action, job_payload)
+        # Forward execution_mode when supported while remaining compatible with 2-arg test stubs
+        import inspect
+
+        dispatch_fn = handler._dispatch_job_submission
+        try:
+            sig = inspect.signature(dispatch_fn)
+            accepts_mode = "execution_mode" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_mode = False
+        if accepts_mode:
+            job_id = dispatch_fn(action, job_payload, execution_mode=execution_mode)
+        else:
+            job_id = dispatch_fn(action, job_payload)
     else:
         job_id = dispatch_job_submission(action, job_payload, execution_mode=execution_mode)
 

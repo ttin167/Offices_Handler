@@ -83,7 +83,32 @@ def parse_markdown_to_slides_spec(
     """
     if theme_name:
         default_theme = theme_name
-    raw_slides = re.split(r'\n(?:\-{3,}|\={3,})\n', md_text.strip())
+
+    # Normalize CRLF/CR line endings and split only outside fenced code blocks
+    normalized_md = (md_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    raw_slides: List[str] = []
+    cur_buf: List[str] = []
+    in_split_fence = False
+    split_fence_char = ""
+    for raw_line in normalized_md.split("\n"):
+        s_line = raw_line.strip()
+        if s_line.startswith("```") or s_line.startswith("~~~"):
+            ch = s_line[0]
+            if not in_split_fence:
+                in_split_fence = True
+                split_fence_char = ch
+            elif ch == split_fence_char:
+                in_split_fence = False
+                split_fence_char = ""
+            cur_buf.append(raw_line)
+        elif not in_split_fence and re.match(r"^(?:-{3,}|={3,})$", s_line):
+            raw_slides.append("\n".join(cur_buf))
+            cur_buf = []
+        else:
+            cur_buf.append(raw_line)
+    if cur_buf or not raw_slides:
+        raw_slides.append("\n".join(cur_buf))
+
     slides_data: List[Dict[str, Any]] = []
 
     for idx, raw_slide in enumerate(raw_slides):
@@ -372,15 +397,19 @@ def insert_diagram_into_pptx(
     prs = Presentation(pptx_path)
 
     if slide_index is not None and 1 <= slide_index <= len(prs.slides):
-        # Insert picture into existing slide
+        # Insert aspect-ratio-locked & centered picture into existing slide per PPTX_INV_02
         slide = prs.slides[slide_index - 1]
-        theme = get_theme(theme_name)
-        # Position in lower half or main body
+        from .themes import _resolve_asset_path
+        from .openxml_text import _calculate_image_fit
+
+        resolved_path = _resolve_asset_path(image_path)
+        fit_x, fit_y, fit_w, fit_h = _calculate_image_fit(resolved_path, 0.8, 1.85, 11.733, 5.1)
         slide.shapes.add_picture(
-            image_path,
-            Inches(1.0),
-            Inches(2.0),
-            width=Inches(11.333),
+            resolved_path,
+            Inches(fit_x),
+            Inches(fit_y),
+            width=Inches(fit_w),
+            height=Inches(fit_h),
         )
     else:
         # Append a new diagram slide

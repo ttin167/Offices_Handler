@@ -122,7 +122,12 @@ def update_markdown_toc_in_file(md_path: str, max_level: int = 3) -> bool:
 
     toc_block = f"<!-- TOC_START -->\n{new_toc}\n<!-- TOC_END -->"
     if "<!-- TOC_START -->" in content and "<!-- TOC_END -->" in content:
-        updated = re.sub(r"<!-- TOC_START -->.*?<!-- TOC_END -->", toc_block, content, flags=re.DOTALL)
+        updated = re.sub(
+            r"<!-- TOC_START -->.*?<!-- TOC_END -->",
+            lambda _m: toc_block,
+            content,
+            flags=re.DOTALL,
+        )
     else:
         # Check if there is already a ## MỤC LỤC section
         m_toc_sec = re.search(r"(##\s+MỤC LỤC[^\n]*\n)(.*?)(?=\n##|\n---|\Z)", content, flags=re.DOTALL | re.IGNORECASE)

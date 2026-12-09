@@ -185,6 +185,8 @@ def handle_session_purge(handler: Any) -> None:
                 os.makedirs(dpath, exist_ok=True)
                 continue
             for entry in os.listdir(dpath):
+                if entry.lower().endswith((".db", ".db-wal", ".db-shm", ".db-journal")):
+                    continue
                 full_p = os.path.join(dpath, entry)
                 try:
                     if os.path.isfile(full_p) or os.path.islink(full_p):

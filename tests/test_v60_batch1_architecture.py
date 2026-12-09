@@ -262,3 +262,111 @@ def test_pades_ltv_dss_and_rfc3161_timestamp_req(tmp_path: Path) -> None:
     assert ver["is_signed"] is True
     assert ver["integrity_verified"] is True
     assert ver["ltv_dss_present"] is True
+
+
+def test_standalone_mcp_http_security_guards(monkeypatch) -> None:
+    import server.mcp.transport_http as mcp_http
+
+    class _MockMcpHttpHandler(mcp_http._StandaloneMcpHttpHandler):
+        max_payload_bytes = 256
+
+        def __init__(self, headers, path="/api/mcp", method="GET", body_bytes=b""):
+            self.rfile = io.BytesIO(body_bytes)
+            self.wfile = io.BytesIO()
+            self.path = path
+            self.command = method
+            self.requestline = f"{method} {path} HTTP/1.1"
+            self.headers = headers
+            self.client_address = ("127.0.0.1", 55555)
+            self._headers_buffer = []
+            self.status_code = 0
+
+        def send_response(self, code, message=None):
+            self.status_code = code
+
+        def send_header(self, keyword, value):
+            self._headers_buffer.append((keyword, value))
+
+        def end_headers(self):
+            pass
+
+    monkeypatch.setenv("ANTIGRAVITY_DISABLE_LOCAL_TOKEN", "0")
+    monkeypatch.delenv("ANTIGRAVITY_MCP_TOKEN", raising=False)
+    monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.delenv("OFFICE_API_KEY", raising=False)
+    tok = mcp_http.init_mcp_http_token(force_new=True, bind_host="127.0.0.1")
+    assert len(tok) >= 32
+
+    # 1. Wrong path -> 404
+    h_404 = _MockMcpHttpHandler({"Host": "127.0.0.1:8765", "Authorization": f"Bearer {tok}"}, path="/other")
+    h_404.do_GET()
+    assert h_404.status_code == 404
+
+    # 2. Unauthenticated -> 401
+    h_unauth = _MockMcpHttpHandler({"Host": "127.0.0.1:8765"}, path="/api/mcp")
+    h_unauth.do_GET()
+    assert h_unauth.status_code == 401
+
+    # 3. Spoofed Host (DNS rebinding) -> 403
+    h_host = _MockMcpHttpHandler({"Host": "evil.attacker:8765", "Authorization": f"Bearer {tok}"}, path="/api/mcp")
+    h_host.do_GET()
+    assert h_host.status_code == 403
+
+    # 4. Cross-origin Origin -> 403
+    h_orig = _MockMcpHttpHandler(
+        {"Host": "127.0.0.1:8765", "Origin": "https://evil.example", "Authorization": f"Bearer {tok}"},
+        path="/api/mcp",
+    )
+    h_orig.do_GET()
+    assert h_orig.status_code == 403
+
+    # 5. Oversized payload -> 413
+    h_big = _MockMcpHttpHandler(
+        {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {tok}", "Content-Length": "1024"},
+        path="/api/mcp",
+        method="POST",
+        body_bytes=b"x" * 1024,
+    )
+    h_big.do_POST()
+    assert h_big.status_code == 413
+
+    # 6. Malformed JSON -> 400 (-32700)
+    bad_json = b"{not-json"
+    h_bad = _MockMcpHttpHandler(
+        {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {tok}", "Content-Length": str(len(bad_json))},
+        path="/api/mcp",
+        method="POST",
+        body_bytes=bad_json,
+    )
+    h_bad.do_POST()
+    assert h_bad.status_code == 400
+    assert json.loads(h_bad.wfile.getvalue().decode("utf-8"))["error"]["code"] == -32700
+
+    # 7. Non-dict primitive JSON -> 400 (-32600)
+    prim_json = b"123"
+    h_prim = _MockMcpHttpHandler(
+        {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {tok}", "Content-Length": str(len(prim_json))},
+        path="/api/mcp",
+        method="POST",
+        body_bytes=prim_json,
+    )
+    h_prim.do_POST()
+    assert h_prim.status_code == 400
+    assert json.loads(h_prim.wfile.getvalue().decode("utf-8"))["error"]["code"] == -32600
+
+    # 8. Valid authenticated manifest + initialize -> 200
+    h_ok_get = _MockMcpHttpHandler({"Host": "127.0.0.1:8765", "Authorization": f"Bearer {tok}"}, path="/api/mcp")
+    h_ok_get.do_GET()
+    assert h_ok_get.status_code == 200
+    assert json.loads(h_ok_get.wfile.getvalue().decode("utf-8"))["transport"] == "streamable-http"
+
+    init_body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": {}}).encode("utf-8")
+    h_ok_post = _MockMcpHttpHandler(
+        {"Host": "127.0.0.1:8765", "X-Session-Token": tok, "Content-Length": str(len(init_body))},
+        path="/api/mcp",
+        method="POST",
+        body_bytes=init_body,
+    )
+    h_ok_post.do_POST()
+    assert h_ok_post.status_code == 200
+    assert json.loads(h_ok_post.wfile.getvalue().decode("utf-8"))["id"] == 9

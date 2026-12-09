@@ -262,11 +262,16 @@ def create_drawingml_run(
     elif is_superscript:
         baseline_attr = ' baseline="30000"'
 
+    clean_color = str(color or "000000").strip().lstrip("#").upper()
+    if not re.fullmatch(r"[0-9A-F]{6}", clean_color):
+        clean_color = "000000"
+    safe_typeface = _escape_xml(str(typeface or "Arial"))
+
     run_xml = (
         f'<a:r {nsdecls("a")}>'
         f'<a:rPr sz="{final_sz}" b="{b_val}" i="{i_val}"{baseline_attr} dirty="0">'
-        f'<a:solidFill><a:srgbClr val="{color}"/></a:solidFill>'
-        f'<a:latin typeface="{typeface}"/>'
+        f'<a:solidFill><a:srgbClr val="{clean_color}"/></a:solidFill>'
+        f'<a:latin typeface="{safe_typeface}"/>'
         f'</a:rPr>'
         f'<a:t>{_escape_xml(text)}</a:t>'
         f'</a:r>'

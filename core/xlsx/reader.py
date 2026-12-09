@@ -13,11 +13,115 @@ Captures per-cell:
 
 from __future__ import annotations
 
+import colorsys
 import json
 import os
+import xml.etree.ElementTree as ET
 from typing import Any, Optional
 
 from .streaming import estimate_xlsx_metrics
+
+
+_DEFAULT_THEME_PALETTE: dict[int, str] = {
+    0: "FFFFFF",  # lt1
+    1: "000000",  # dk1
+    2: "E7E6E6",  # lt2
+    3: "44546A",  # dk2
+    4: "4472C4",  # accent1
+    5: "ED7D31",  # accent2
+    6: "A5A5A5",  # accent3
+    7: "FFC000",  # accent4
+    8: "5B9BD5",  # accent5
+    9: "70AD47",  # accent6
+    10: "0563C1", # hlink
+    11: "954F72", # folHlink
+}
+
+
+def _extract_workbook_theme_palette(wb: Any) -> dict[int, str]:
+    """Parse Office theme1.xml `<a:clrScheme>` from openpyxl workbook if present."""
+    palette = dict(_DEFAULT_THEME_PALETTE)
+    raw_theme = getattr(wb, "loaded_theme", None)
+    if not raw_theme:
+        return palette
+    try:
+        root = ET.fromstring(raw_theme if isinstance(raw_theme, (bytes, str)) else bytes(raw_theme))
+        a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
+        slot_to_idx = {
+            f"{{{a_ns}}}lt1": 0,
+            f"{{{a_ns}}}dk1": 1,
+            f"{{{a_ns}}}lt2": 2,
+            f"{{{a_ns}}}dk2": 3,
+            f"{{{a_ns}}}accent1": 4,
+            f"{{{a_ns}}}accent2": 5,
+            f"{{{a_ns}}}accent3": 6,
+            f"{{{a_ns}}}accent4": 7,
+            f"{{{a_ns}}}accent5": 8,
+            f"{{{a_ns}}}accent6": 9,
+            f"{{{a_ns}}}hlink": 10,
+            f"{{{a_ns}}}folHlink": 11,
+        }
+        clr_scheme = root.find(f".//{{{a_ns}}}clrScheme")
+        if clr_scheme is None:
+            return palette
+        for child in clr_scheme:
+            idx = slot_to_idx.get(child.tag)
+            if idx is None:
+                continue
+            srgb = child.find(f"{{{a_ns}}}srgbClr")
+            if srgb is not None and srgb.attrib.get("val"):
+                palette[idx] = srgb.attrib["val"][-6:].upper()
+            else:
+                sysc = child.find(f"{{{a_ns}}}sysClr")
+                if sysc is not None and sysc.attrib.get("lastClr"):
+                    palette[idx] = sysc.attrib["lastClr"][-6:].upper()
+    except Exception:
+        pass
+    return palette
+
+
+def _apply_theme_tint(hex6: str, tint: float) -> str:
+    if not tint:
+        return hex6.upper()
+    r = int(hex6[0:2], 16) / 255.0
+    g = int(hex6[2:4], 16) / 255.0
+    b = int(hex6[4:6], 16) / 255.0
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    if tint < 0:
+        l = max(0.0, l * (1.0 + tint))
+    else:
+        l = min(1.0, l * (1.0 - tint) + tint)
+    r2, g2, b2 = colorsys.hls_to_rgb(h, l, s)
+    return f"{int(round(r2 * 255)):02X}{int(round(g2 * 255)):02X}{int(round(b2 * 255)):02X}"
+
+
+def _extract_openpyxl_color_hex(color_obj: Any, theme_palette: dict[int, str]) -> str | None:
+    """Resolve explicit RGB, Office theme+tint, or indexed OpenPyXL color without turning themes into #000000."""
+    if color_obj is None:
+        return None
+    ctype = getattr(color_obj, "type", None)
+    if ctype == "theme":
+        theme_idx = getattr(color_obj, "theme", None)
+        if isinstance(theme_idx, int) and theme_idx in theme_palette:
+            base_hex = theme_palette[theme_idx]
+            tint = float(getattr(color_obj, "tint", 0.0) or 0.0)
+            return f"#{_apply_theme_tint(base_hex, tint)}"
+        return None
+    if ctype == "indexed":
+        try:
+            from openpyxl.styles.colors import COLOR_INDEX
+
+            idx = getattr(color_obj, "indexed", None)
+            if isinstance(idx, int) and 0 <= idx < len(COLOR_INDEX):
+                val = str(COLOR_INDEX[idx])
+                return f"#{val[-6:]}"
+        except Exception:
+            pass
+        return None
+    rgb_val = getattr(color_obj, "rgb", None)
+    if ctype == "rgb" and isinstance(rgb_val, str) and len(rgb_val) >= 6:
+        return f"#{rgb_val[-6:]}"
+    return None
 
 
 def _get_color_hex(xw_color) -> str | None:
@@ -183,6 +287,8 @@ def _read_xlsx_openpyxl(
 
     wb_form = openpyxl.load_workbook(xlsx_path, data_only=False)
     wb_val = None
+    ast_eval = None
+    theme_palette = _extract_workbook_theme_palette(wb_form)
     try:
         target_sheets = [sheet_name] if sheet_name else wb_form.sheetnames
         sheets_data = []
@@ -266,7 +372,24 @@ def _read_xlsx_openpyxl(
                         val = ws_val.cell(row=c.row, column=c.column).value
                     except Exception:
                         pass
-                if val is None:
+                if val is None and isinstance(c.value, str) and c.value.startswith("="):
+                    if ast_eval is None:
+                        try:
+                            from .formula_evaluator import ASTFormulaEvaluator
+                            from .formula_lexer import _scalar_value
+
+                            ast_eval = ASTFormulaEvaluator(wb_form)
+                        except Exception:
+                            ast_eval = False
+                    if ast_eval:
+                        try:
+                            ev = ast_eval.get_cell_value(sname, addr)
+                            if isinstance(ev, list):
+                                ev = _scalar_value(ev)
+                            val = ev
+                        except Exception:
+                            pass
+                if val is None and not (isinstance(c.value, str) and c.value.startswith("=")):
                     val = c.value
 
                 formula_str = None
@@ -292,12 +415,14 @@ def _read_xlsx_openpyxl(
                     fmt["bold"] = bool(c.font.bold)
                     fmt["italic"] = bool(c.font.italic)
                     fmt["underline"] = bool(c.font.underline)
-                    if c.font.color and c.font.color.rgb and isinstance(c.font.color.rgb, str):
-                        fmt["font_color"] = f"#{c.font.color.rgb[-6:]}"
+                    fc_hex = _extract_openpyxl_color_hex(c.font.color, theme_palette)
+                    if fc_hex:
+                        fmt["font_color"] = fc_hex
                 if c.fill and getattr(c.fill, "fill_type", None) == "solid":
                     fc = getattr(c.fill, "fgColor", None) or getattr(c.fill, "start_color", None)
-                    if fc and getattr(fc, "rgb", None) and isinstance(fc.rgb, str):
-                        fmt["fill_color"] = f"#{fc.rgb[-6:]}"
+                    bg_hex = _extract_openpyxl_color_hex(fc, theme_palette)
+                    if bg_hex:
+                        fmt["fill_color"] = bg_hex
                 if c.number_format:
                     fmt["number_format"] = c.number_format
 

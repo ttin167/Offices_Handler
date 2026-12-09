@@ -61,6 +61,8 @@ from .formula_lexer import (
     _safe_mult_scalar,
     _safe_neg,
     _safe_pos,
+    _safe_pow,
+    _safe_pow_scalar,
     _safe_sub,
     _safe_sub_scalar,
     _scalar_value,
@@ -100,6 +102,8 @@ __all__ = [
     "_safe_sub",
     "_safe_mult",
     "_safe_div",
+    "_safe_pow",
+    "_safe_pow_scalar",
     "_concat_scalar_str",
     "_safe_concat",
     "_safe_neg",
@@ -118,24 +122,56 @@ __all__ = [
 ]
 
 
+_MAX_RANGE_CELLS = 250_000
+
+
 def _normalize_coord(coord: str) -> str:
     return coord.replace("$", "").strip().upper()
 
 
-def _parse_a1_bounds(range_ref: str) -> Optional[Tuple[int, int, int, int]]:
-    """Parse `'A1:D10'` or `'A1'` into `(min_col, min_row, max_col, max_row)`."""
+def _parse_a1_bounds(
+    range_ref: str,
+    *,
+    max_row_bound: int = 1,
+    max_col_bound: int = 1,
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Parse `'A1:D10'`, `'A1'`, full-column `'A:D'`, or full-row `'1:10'`
+    into `(min_col, min_row, max_col, max_row)`.
+    """
     clean = range_ref.replace("$", "").strip()
     if ":" in clean:
-        start_c, end_c = clean.split(":", 1)
+        start_c, end_c = [p.strip() for p in clean.split(":", 1)]
+        m1 = re.match(r"^([A-Za-z]+)(\d+)$", start_c)
+        m2 = re.match(r"^([A-Za-z]+)(\d+)$", end_c)
+        if m1 and m2:
+            c1, r1 = _col_to_index(m1.group(1)), int(m1.group(2))
+            c2, r2 = _col_to_index(m2.group(1)), int(m2.group(2))
+        else:
+            mc1 = re.match(r"^([A-Za-z]{1,3})$", start_c)
+            mc2 = re.match(r"^([A-Za-z]{1,3})$", end_c)
+            if mc1 and mc2:
+                c1, c2 = _col_to_index(mc1.group(1)), _col_to_index(mc2.group(1))
+                r1, r2 = 1, max(1, int(max_row_bound))
+            else:
+                mr1 = re.match(r"^(\d+)$", start_c)
+                mr2 = re.match(r"^(\d+)$", end_c)
+                if not (mr1 and mr2):
+                    return None
+                r1, r2 = int(mr1.group(1)), int(mr2.group(1))
+                c1, c2 = 1, max(1, int(max_col_bound))
     else:
-        start_c = end_c = clean
-    m1 = re.match(r"^([A-Za-z]+)(\d+)$", start_c.strip())
-    m2 = re.match(r"^([A-Za-z]+)(\d+)$", end_c.strip())
-    if not m1 or not m2:
+        m = re.match(r"^([A-Za-z]+)(\d+)$", clean)
+        if not m:
+            return None
+        c1 = c2 = _col_to_index(m.group(1))
+        r1 = r2 = int(m.group(2))
+
+    min_c, max_c = min(c1, c2), max(c1, c2)
+    min_r, max_r = min(r1, r2), max(r1, r2)
+    if min_c < 1 or max_c > 16384 or min_r < 1 or max_r > 1048576:
         return None
-    c1, r1 = _col_to_index(m1.group(1)), int(m1.group(2))
-    c2, r2 = _col_to_index(m2.group(1)), int(m2.group(2))
-    return min(c1, c2), min(r1, r2), max(c1, c2), max(r1, r2)
+    return min_c, min_r, max_c, max_r
 
 
 class ASTFormulaEvaluator:
@@ -148,6 +184,7 @@ class ASTFormulaEvaluator:
     def __init__(self, workbook: Optional[Union[openpyxl.Workbook, str, os.PathLike]] = None) -> None:
         self.workbook: Optional[openpyxl.Workbook] = None
         self._sheet_order: List[str] = []
+        self._sheet_max_bounds: Dict[str, Tuple[int, int]] = {}
         self._cell_cache: Dict[str, Dict[str, Any]] = {}
         self._raw_formulas: Dict[Tuple[str, str], str] = {}
         self._dependents: Dict[Tuple[str, str], Set[Tuple[str, str]]] = {}
@@ -201,6 +238,7 @@ class ASTFormulaEvaluator:
         self._func_registry["_XL_SUB"] = _safe_sub
         self._func_registry["_XL_MULT"] = _safe_mult
         self._func_registry["_XL_DIV"] = _safe_div
+        self._func_registry["_XL_POW"] = _safe_pow
         self._func_registry["_XL_CONCAT"] = _safe_concat
         self._func_registry["_XL_NEG"] = _safe_neg
         self._func_registry["_XL_POS"] = _safe_pos
@@ -210,19 +248,36 @@ class ASTFormulaEvaluator:
     def _ensure_sheet_registered(self, sheet: str) -> None:
         if sheet not in self._cell_cache:
             self._cell_cache[sheet] = {}
+        if sheet not in self._sheet_max_bounds:
+            self._sheet_max_bounds[sheet] = (0, 0)
         if sheet not in self._sheet_order:
             self._sheet_order.append(sheet)
+
+    def _update_sheet_bounds(self, sheet: str, coord: str) -> None:
+        m = re.match(r"^([A-Za-z]+)(\d+)$", coord)
+        if not m:
+            return
+        c_idx = _col_to_index(m.group(1))
+        r_idx = int(m.group(2))
+        prev_r, prev_c = self._sheet_max_bounds.get(sheet, (0, 0))
+        if r_idx > prev_r or c_idx > prev_c:
+            self._sheet_max_bounds[sheet] = (max(prev_r, r_idx), max(prev_c, c_idx))
 
     def _build_cache_from_workbook(self, wb: openpyxl.Workbook) -> None:
         """Loads cells, defined names, and worksheet tables into memory cache."""
         for sheet_name in wb.sheetnames:
             self._ensure_sheet_registered(sheet_name)
             ws = wb[sheet_name]
+            self._sheet_max_bounds[sheet_name] = (
+                int(getattr(ws, "max_row", 0) or 0),
+                int(getattr(ws, "max_column", 0) or 0),
+            )
             for row in ws.iter_rows(values_only=False):
                 for cell in row:
                     coord = _normalize_coord(cell.coordinate)
                     val = cell.value
                     self._cell_cache[sheet_name][coord] = val
+                    self._update_sheet_bounds(sheet_name, coord)
                     if isinstance(val, str) and val.startswith("="):
                         self._raw_formulas[(sheet_name, coord)] = val
 
@@ -361,6 +416,7 @@ class ASTFormulaEvaluator:
             self._raw_formulas.pop(key, None)
 
         self._cell_cache[canon_sheet][clean_coord] = val
+        self._update_sheet_bounds(canon_sheet, clean_coord)
 
         # Propagate dirty state to transitive dependents
         for dep_sheet, dep_coord in self.get_dependents(canon_sheet, clean_coord, transitive=True):
@@ -426,6 +482,7 @@ class ASTFormulaEvaluator:
                 self._visiting.discard(key)
             self._ensure_sheet_registered(canon_sheet)
             self._cell_cache[canon_sheet][clean_coord] = val
+        self._update_sheet_bounds(canon_sheet, clean_coord)
         return val
 
     def evaluate_cell(self, sheet: str, coord: str) -> Any:
@@ -441,10 +498,18 @@ class ASTFormulaEvaluator:
 
     def _get_single_sheet_range(self, sheet: str, range_str: str) -> List[List[Any]]:
         canon_sheet = self._resolve_canonical_sheet(sheet)
-        bounds = _parse_a1_bounds(range_str)
+        used_r, used_c = self._sheet_max_bounds.get(canon_sheet, (1, 1))
+        bounds = _parse_a1_bounds(
+            range_str,
+            max_row_bound=max(1, used_r),
+            max_col_bound=max(1, used_c),
+        )
         if bounds is None:
             return [[]]
         min_col, min_row, max_col, max_row = bounds
+        total_cells = (max_row - min_row + 1) * (max_col - min_col + 1)
+        if total_cells > _MAX_RANGE_CELLS:
+            raise ValueError(f"Range {range_str!r} ({total_cells} cells) exceeds evaluator limit.")
         grid: List[List[Any]] = []
         for r in range(min_row, max_row + 1):
             row_vals = [

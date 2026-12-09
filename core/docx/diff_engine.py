@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import datetime
 import difflib
+import html
 import io
 import os
 import re
@@ -123,7 +124,9 @@ def create_ins_element(
     """
     Build an OpenXML <w:ins> element containing inserted text (ERR_DOCX_008 compliant).
     """
-    ins_xml = f'<w:ins {nsdecls("w")} w:id="{change_id}" w:author="{author}" w:date="{date_str}">'
+    safe_author = html.escape(str(author or ""), quote=True)
+    safe_date = html.escape(str(date_str or ""), quote=True)
+    ins_xml = f'<w:ins {nsdecls("w")} w:id="{change_id}" w:author="{safe_author}" w:date="{safe_date}">'
     ins_xml += "<w:r>" + _build_rpr_xml(font_name, font_size_pt)
 
     safe_text = (
@@ -147,7 +150,9 @@ def create_del_element(
     """
     Build an OpenXML <w:del> element containing deleted text using <w:delText> (ERR_DOCX_008 compliant).
     """
-    del_xml = f'<w:del {nsdecls("w")} w:id="{change_id}" w:author="{author}" w:date="{date_str}">'
+    safe_author = html.escape(str(author or ""), quote=True)
+    safe_date = html.escape(str(date_str or ""), quote=True)
+    del_xml = f'<w:del {nsdecls("w")} w:id="{change_id}" w:author="{safe_author}" w:date="{safe_date}">'
     del_xml += "<w:r>" + _build_rpr_xml(font_name, font_size_pt)
 
     safe_text = (
@@ -674,35 +679,35 @@ def _inject_comments_to_package(
                 content = zin.read(item.filename)
 
                 if item.filename == "[Content_Types].xml":
-                    ct_root = ET.fromstring(content)
-                    has_override = False
-                    for child in ct_root:
-                        if child.attrib.get("PartName") == "/word/comments.xml":
-                            has_override = True
-                            break
+                    from lxml import etree as LET
+
+                    ct_root = LET.fromstring(content)
+                    has_override = any(
+                        child.attrib.get("PartName") == "/word/comments.xml"
+                        for child in ct_root
+                    )
                     if not has_override:
-                        ET.SubElement(
+                        LET.SubElement(
                             ct_root,
-                            "Override",
+                            f"{{{CONTENT_TYPES_NS}}}Override",
                             attrib={
                                 "PartName": "/word/comments.xml",
                                 "ContentType": COMMENTS_CONTENT_TYPE,
                             },
                         )
-                    content = ET.tostring(
+                    content = LET.tostring(
                         ct_root, encoding="utf-8", xml_declaration=True
                     )
 
                 elif item.filename == "word/_rels/document.xml.rels":
-                    rels_root = ET.fromstring(content)
-                    has_comments_rel = False
-                    for child in rels_root:
-                        if (
-                            child.attrib.get("Type") == COMMENTS_REL_TYPE
-                            or child.attrib.get("Target") == "comments.xml"
-                        ):
-                            has_comments_rel = True
-                            break
+                    from lxml import etree as LET
+
+                    rels_root = LET.fromstring(content)
+                    has_comments_rel = any(
+                        child.attrib.get("Type") == COMMENTS_REL_TYPE
+                        or child.attrib.get("Target") == "comments.xml"
+                        for child in rels_root
+                    )
                     if not has_comments_rel:
                         max_rid = 10
                         for child in rels_root:
@@ -715,16 +720,16 @@ def _inject_comments_to_package(
                                 except ValueError:
                                     pass
                         new_rid = f"rId{max_rid + 1}"
-                        ET.SubElement(
+                        LET.SubElement(
                             rels_root,
-                            "Relationship",
+                            f"{{{PKG_REL_NS}}}Relationship",
                             attrib={
                                 "Id": new_rid,
                                 "Type": COMMENTS_REL_TYPE,
                                 "Target": "comments.xml",
                             },
                         )
-                    content = ET.tostring(
+                    content = LET.tostring(
                         rels_root, encoding="utf-8", xml_declaration=True
                     )
 

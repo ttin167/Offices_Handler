@@ -75,8 +75,10 @@ def cell_sig(cell: Any) -> Dict[str, Any]:
 
 
 def first_o_cell(ws: Any) -> Optional[Any]:
-    for r in range(10, min(ws.max_row + 1, 60)):
-        for c in range(6, min(ws.max_column + 1, 30)):
+    max_r = ws.max_row or 0
+    max_c = ws.max_column or 0
+    for r in range(10, max_r + 1):
+        for c in range(6, max_c + 1):
             if ws.cell(r, c).value == "O":
                 return ws.cell(r, c)
     return None
@@ -85,8 +87,10 @@ def first_o_cell(ws: Any) -> Optional[Any]:
 def detect_section_boundaries(ws_ref: Any) -> Tuple[int, int, int, int, int, int]:
     cond_start = conf_start = res_start = type_row = defect_row = None
     max_tc_col = 6
+    max_r = ws_ref.max_row or 0
+    max_c = ws_ref.max_column or 0
 
-    for r in range(9, min(ws_ref.max_row + 1, 65)):
+    for r in range(9, max_r + 1):
         va = ws_ref.cell(r, 1).value
         vb = ws_ref.cell(r, 2).value
         if va:
@@ -103,7 +107,7 @@ def detect_section_boundaries(ws_ref: Any) -> Tuple[int, int, int, int, int, int
                 type_row = r
             elif "defect" in vbs:
                 defect_row = r
-        for c in range(6, min(ws_ref.max_column + 1, 40)):
+        for c in range(6, max_c + 1):
             if ws_ref.cell(r, c).value is not None:
                 max_tc_col = max(max_tc_col, c)
 
@@ -160,192 +164,183 @@ def validate_excel_sheet(
     else:
         wb = workbook_or_path
 
-    # Auto-default target sheet if None, empty, or string "None"/"null"
-    resolved_target = _resolve_sheet_name(wb, target_sheet)
-    if not resolved_target:
-        if not target_sheet or str(target_sheet).strip().lower() in ("none", "null", ""):
-            resolved_target = wb.sheetnames[0]
-        else:
-            if is_path:
-                try:
-                    wb.close()
-                except Exception:
-                    pass
-            raise ValueError(f"Target sheet '{target_sheet}' not found. Available: {wb.sheetnames}")
-    target_sheet = resolved_target
+    try:
+        # Auto-default target sheet if None, empty, or string "None"/"null"
+        resolved_target = _resolve_sheet_name(wb, target_sheet)
+        if not resolved_target:
+            if not target_sheet or str(target_sheet).strip().lower() in ("none", "null", ""):
+                resolved_target = wb.sheetnames[0]
+            else:
+                raise ValueError(f"Target sheet '{target_sheet}' not found. Available: {wb.sheetnames}")
+        target_sheet = resolved_target
 
-    # Discover reference sheet if not specified
-    resolved_ref = _resolve_sheet_name(wb, ref_sheet)
-    if not resolved_ref:
-        if not ref_sheet or str(ref_sheet).strip().lower() in ("none", "null", ""):
-            ref_candidates = ["Example", "Template", "Sample", "Pattern", "Ref", "Reference"]
-            for cand in ref_candidates:
-                matched = next((s for s in wb.sheetnames if s.strip().lower() == cand.lower()), None)
-                if matched and matched != target_sheet:
-                    resolved_ref = matched
-                    break
-            if not resolved_ref:
-                # Fallback to first available sheet that isn't the target sheet
-                resolved_ref = next((s for s in wb.sheetnames if s != target_sheet), target_sheet)
-        else:
-            if is_path:
-                try:
-                    wb.close()
-                except Exception:
-                    pass
-            raise ValueError(f"Reference sheet '{ref_sheet}' not found. Available: {wb.sheetnames}")
-    ref_sheet = resolved_ref
+        # Discover reference sheet if not specified
+        resolved_ref = _resolve_sheet_name(wb, ref_sheet)
+        if not resolved_ref:
+            if not ref_sheet or str(ref_sheet).strip().lower() in ("none", "null", ""):
+                ref_candidates = ["Example", "Template", "Sample", "Pattern", "Ref", "Reference"]
+                for cand in ref_candidates:
+                    matched = next((s for s in wb.sheetnames if s.strip().lower() == cand.lower()), None)
+                    if matched and matched != target_sheet:
+                        resolved_ref = matched
+                        break
+                if not resolved_ref:
+                    # Fallback to first available sheet that isn't the target sheet
+                    resolved_ref = next((s for s in wb.sheetnames if s != target_sheet), target_sheet)
+            else:
+                raise ValueError(f"Reference sheet '{ref_sheet}' not found. Available: {wb.sheetnames}")
+        ref_sheet = resolved_ref
 
-    ws_tgt = wb[target_sheet]
-    ws_ref = wb[ref_sheet]
+        ws_tgt = wb[target_sheet]
+        ws_ref = wb[ref_sheet]
 
-    diffs: List[str] = []
-    failed_gates = set()
+        diffs: List[str] = []
+        failed_gates = set()
 
-    def cmp_cell(r_t: int, c: int, r_r: Optional[int] = None, label: Optional[str] = None, gate_idx: int = 1) -> None:
-        r_r = r_r or r_t
-        sig_r = cell_sig(ws_ref.cell(r_r, c))
-        sig_t = cell_sig(ws_tgt.cell(r_t, c))
-        ref_label = label or f"{get_column_letter(c)}{r_t}(vs{r_r})"
-        for k in sig_r:
-            if sig_r[k] != sig_t[k]:
-                diffs.append(f"  [Gate {gate_idx} - {ref_label}] {k}: expected={sig_r[k]!r} got={sig_t[k]!r}")
-                failed_gates.add(gate_idx)
+        def cmp_cell(r_t: int, c: int, r_r: Optional[int] = None, label: Optional[str] = None, gate_idx: int = 1) -> None:
+            r_r = r_r or r_t
+            sig_r = cell_sig(ws_ref.cell(r_r, c))
+            sig_t = cell_sig(ws_tgt.cell(r_t, c))
+            ref_label = label or f"{get_column_letter(c)}{r_t}(vs{r_r})"
+            for k in sig_r:
+                if sig_r[k] != sig_t[k]:
+                    diffs.append(f"  [Gate {gate_idx} - {ref_label}] {k}: expected={sig_r[k]!r} got={sig_t[k]!r}")
+                    failed_gates.add(gate_idx)
 
-    cr, cfr, rr, tr, dr, max_tc_ref = detect_section_boundaries(ws_ref)
-    ct, cft, rt, tt, dt, max_tc_tgt = detect_section_boundaries(ws_tgt)
+        cr, cfr, rr, tr, dr, max_tc_ref = detect_section_boundaries(ws_ref)
+        ct, cft, rt, tt, dt, max_tc_tgt = detect_section_boundaries(ws_tgt)
 
-    # 1. Header Block (rows 2-8)
-    for r in range(2, 9):
-        for c in range(1, min(ws_ref.max_column + 1, 20)):
-            cmp_cell(r, c, gate_idx=1)
+        # 1. Header Block (rows 2-8)
+        for r in range(2, 9):
+            for c in range(1, min(ws_ref.max_column + 1, 20)):
+                cmp_cell(r, c, gate_idx=1)
 
-    # 2. Row 7 KPI Formulas
-    kpi_cols = [1, 3, 6, 12, 13, 14, 15]
-    for c in kpi_cols:
-        col_letter = get_column_letter(c)
-        val = ws_tgt.cell(7, c).value
-        if not val or not str(val).startswith("="):
-            diffs.append(f"  [Gate 2 - Row7-Formula] {col_letter}7 should be a live formula, got: {val!r}")
-            failed_gates.add(2)
+        # 2. Row 7 KPI Formulas
+        kpi_cols = [1, 3, 6, 12, 13, 14, 15]
+        for c in kpi_cols:
+            col_letter = get_column_letter(c)
+            val = ws_tgt.cell(7, c).value
+            if not val or not str(val).startswith("="):
+                diffs.append(f"  [Gate 2 - Row7-Formula] {col_letter}7 should be a live formula, got: {val!r}")
+                failed_gates.add(2)
 
-    # 3. Row 9 Headers
-    for c in range(1, max_tc_tgt + 1):
-        cmp_cell(9, c, gate_idx=3)
+        # 3. Row 9 Headers
+        for c in range(1, max_tc_tgt + 1):
+            cmp_cell(9, c, gate_idx=3)
 
-    # 4. Col A Continuous Navy Fill
-    for r in range(ct, dt + 1):
-        cell = ws_tgt.cell(r, 1)
-        fg = cell.fill.fgColor.rgb if cell.fill and cell.fill.fgColor and cell.fill.fgColor.type == "rgb" else None
-        if not cell.fill or not cell.fill.patternType or cell.fill.patternType == "none" or fg == "00000000":
-            diffs.append(f"  [Gate 4 - ColA-fill] Row {r}: no navy fill")
-            failed_gates.add(4)
-        b_left = cell.border.left.style if cell.border and cell.border.left else None
-        if b_left != "double":
-            diffs.append(f"  [Gate 4 - ColA-border] Row {r} Col A left border expected='double', got={b_left!r}")
-            failed_gates.add(4)
+        # 4. Col A Continuous Navy Fill
+        for r in range(ct, dt + 1):
+            cell = ws_tgt.cell(r, 1)
+            fg = cell.fill.fgColor.rgb if cell.fill and cell.fill.fgColor and cell.fill.fgColor.type == "rgb" else None
+            if not cell.fill or not cell.fill.patternType or cell.fill.patternType == "none" or fg == "00000000":
+                diffs.append(f"  [Gate 4 - ColA-fill] Row {r}: no navy fill")
+                failed_gates.add(4)
+            b_left = cell.border.left.style if cell.border and cell.border.left else None
+            if b_left != "double":
+                diffs.append(f"  [Gate 4 - ColA-border] Row {r} Col A left border expected='double', got={b_left!r}")
+                failed_gates.add(4)
 
-    # 5. Col B-C-D Unified Box
-    for r in range(ct, rt):
-        b_cell = ws_tgt.cell(r, 2)
-        b_left = b_cell.border.left.style if b_cell.border and b_cell.border.left else None
-        b_right = b_cell.border.right.style if b_cell.border and b_cell.border.right else None
-        if b_left != "thin":
-            diffs.append(f"  [Gate 5 - B-border-L] Row {r} Col B left border expected='thin', got={b_left!r}")
-            failed_gates.add(5)
-        if b_right is not None:
-            diffs.append(f"  [Gate 5 - B-border-R] Row {r} Col B right border should be None, got={b_right!r}")
-            failed_gates.add(5)
+        # 5. Col B-C-D Unified Box
+        for r in range(ct, rt):
+            b_cell = ws_tgt.cell(r, 2)
+            b_left = b_cell.border.left.style if b_cell.border and b_cell.border.left else None
+            b_right = b_cell.border.right.style if b_cell.border and b_cell.border.right else None
+            if b_left != "thin":
+                diffs.append(f"  [Gate 5 - B-border-L] Row {r} Col B left border expected='thin', got={b_left!r}")
+                failed_gates.add(5)
+            if b_right is not None:
+                diffs.append(f"  [Gate 5 - B-border-R] Row {r} Col B right border should be None, got={b_right!r}")
+                failed_gates.add(5)
 
-        c_cell = ws_tgt.cell(r, 3)
-        c_left = c_cell.border.left.style if c_cell.border and c_cell.border.left else None
-        c_right = c_cell.border.right.style if c_cell.border and c_cell.border.right else None
-        if c_left is not None or c_right is not None:
-            diffs.append(f"  [Gate 5 - C-border-vert] Row {r} Col C should have no vertical borders")
-            failed_gates.add(5)
+            c_cell = ws_tgt.cell(r, 3)
+            c_left = c_cell.border.left.style if c_cell.border and c_cell.border.left else None
+            c_right = c_cell.border.right.style if c_cell.border and c_cell.border.right else None
+            if c_left is not None or c_right is not None:
+                diffs.append(f"  [Gate 5 - C-border-vert] Row {r} Col C should have no vertical borders")
+                failed_gates.add(5)
 
-        d_cell = ws_tgt.cell(r, 4)
-        d_left = d_cell.border.left.style if d_cell.border and d_cell.border.left else None
-        d_right = d_cell.border.right.style if d_cell.border and d_cell.border.right else None
-        if d_left is not None:
-            diffs.append(f"  [Gate 5 - D-border-L] Row {r} Col D left border should be None")
-            failed_gates.add(5)
-        if d_right != "thin":
-            diffs.append(f"  [Gate 5 - D-border-R] Row {r} Col D right border expected='thin', got={d_right!r}")
-            failed_gates.add(5)
+            d_cell = ws_tgt.cell(r, 4)
+            d_left = d_cell.border.left.style if d_cell.border and d_cell.border.left else None
+            d_right = d_cell.border.right.style if d_cell.border and d_cell.border.right else None
+            if d_left is not None:
+                diffs.append(f"  [Gate 5 - D-border-L] Row {r} Col D left border should be None")
+                failed_gates.add(5)
+            if d_right != "thin":
+                diffs.append(f"  [Gate 5 - D-border-R] Row {r} Col D right border expected='thin', got={d_right!r}")
+                failed_gates.add(5)
 
-    # 6. Duplicate Header Check (Col B)
-    for r in range(ct + 1, rt):
-        prev_b = ws_tgt.cell(r - 1, 2).value
-        curr_b = ws_tgt.cell(r, 2).value
-        if curr_b and prev_b and str(curr_b).strip() == str(prev_b).strip():
-            diffs.append(f"  [Gate 6 - Duplicate-Header] Row {r} Col B duplicates previous row: {curr_b!r}")
-            failed_gates.add(6)
+        # 6. Duplicate Header Check (Col B)
+        for r in range(ct + 1, rt):
+            prev_b = ws_tgt.cell(r - 1, 2).value
+            curr_b = ws_tgt.cell(r, 2).value
+            if curr_b and prev_b and str(curr_b).strip() == str(prev_b).strip():
+                diffs.append(f"  [Gate 6 - Duplicate-Header] Row {r} Col B duplicates previous row: {curr_b!r}")
+                failed_gates.add(6)
 
-    # 7. Matrix Grid & O-Marks
-    o_r = first_o_cell(ws_ref)
-    o_t = first_o_cell(ws_tgt)
-    if o_r and o_t:
-        sig_r = cell_sig(o_r)
-        sig_t = cell_sig(o_t)
-        for k in ["font_name", "font_size", "font_bold", "align_h", "border_l", "border_r"]:
-            if sig_r[k] != sig_t[k]:
-                diffs.append(f"  [Gate 7 - O-mark] {k}: expected={sig_r[k]!r} got={sig_t[k]!r}")
-                failed_gates.add(7)
+        # 7. Matrix Grid & O-Marks
+        o_r = first_o_cell(ws_ref)
+        o_t = first_o_cell(ws_tgt)
+        if o_r and o_t:
+            sig_r = cell_sig(o_r)
+            sig_t = cell_sig(o_t)
+            for k in ["font_name", "font_size", "font_bold", "align_h", "border_l", "border_r"]:
+                if sig_r[k] != sig_t[k]:
+                    diffs.append(f"  [Gate 7 - O-mark] {k}: expected={sig_r[k]!r} got={sig_t[k]!r}")
+                    failed_gates.add(7)
 
-    # 8. Result Rows (Type/PF/Date/Defect)
-    for r_t, r_r in [(tt, tr), (tt + 1, tr + 1), (tt + 2, tr + 2), (dt, dr)]:
-        cmp_cell(r_t, 2, r_r=r_r, label=f"Result-Label-B{r_t}", gate_idx=8)
+        # 8. Result Rows (Type/PF/Date/Defect)
+        for r_t, r_r in [(tt, tr), (tt + 1, tr + 1), (tt + 2, tr + 2), (dt, dr)]:
+            cmp_cell(r_t, 2, r_r=r_r, label=f"Result-Label-B{r_t}", gate_idx=8)
 
-    # 9. Merged Cells Validation
-    tgt_merges = {str(m) for m in ws_tgt.merged_cells.ranges}
-    for r in range(tt, dt + 1):
-        expected_merge = f"B{r}:D{r}"
-        if expected_merge not in tgt_merges:
-            diffs.append(f"  [Gate 9 - Merges] Missing result footer merge: {expected_merge}")
-            failed_gates.add(9)
+        # 9. Merged Cells Validation
+        tgt_merges = {str(m) for m in ws_tgt.merged_cells.ranges}
+        for r in range(tt, dt + 1):
+            expected_merge = f"B{r}:D{r}"
+            if expected_merge not in tgt_merges:
+                diffs.append(f"  [Gate 9 - Merges] Missing result footer merge: {expected_merge}")
+                failed_gates.add(9)
 
-    # 10. Section Outer Closing Borders
-    r_last_cond = cft - 1
-    for c in range(1, 5):
-        bot = ws_tgt.cell(r_last_cond, c).border.bottom
-        if not bot or bot.style != "double":
-            diffs.append(f"  [Gate 10 - Double-Bottom] Condition closing border at {get_column_letter(c)}{r_last_cond} not 'double'")
-            failed_gates.add(10)
+        # 10. Section Outer Closing Borders
+        r_last_cond = cft - 1
+        for c in range(1, 5):
+            bot = ws_tgt.cell(r_last_cond, c).border.bottom
+            if not bot or bot.style != "double":
+                diffs.append(f"  [Gate 10 - Double-Bottom] Condition closing border at {get_column_letter(c)}{r_last_cond} not 'double'")
+                failed_gates.add(10)
 
-    # 11. Data Validations
-    if ws_ref.data_validations.dataValidation and not ws_tgt.data_validations.dataValidation:
-        diffs.append("  [Gate 11 - Validations] Target sheet is missing Data Validations defined in reference sheet")
-        failed_gates.add(11)
+        # 11. Data Validations
+        if ws_ref.data_validations.dataValidation and not ws_tgt.data_validations.dataValidation:
+            diffs.append("  [Gate 11 - Validations] Target sheet is missing Data Validations defined in reference sheet")
+            failed_gates.add(11)
 
-    # 12. Geometry
-    for c in range(1, 6):
-        col_letter = get_column_letter(c)
-        w_r = ws_ref.column_dimensions[col_letter].width
-        w_t = ws_tgt.column_dimensions[col_letter].width
-        if w_r and w_t and abs(w_r - w_t) > 1.5:
-            diffs.append(f"  [Gate 12 - ColWidth] Col {col_letter} width mismatch: ref={w_r} tgt={w_t}")
-            failed_gates.add(12)
+        # 12. Geometry
+        for c in range(1, 6):
+            col_letter = get_column_letter(c)
+            w_r = ws_ref.column_dimensions[col_letter].width
+            w_t = ws_tgt.column_dimensions[col_letter].width
+            if w_r and w_t and abs(w_r - w_t) > 1.5:
+                diffs.append(f"  [Gate 12 - ColWidth] Col {col_letter} width mismatch: ref={w_r} tgt={w_t}")
+                failed_gates.add(12)
 
-    passed = len(diffs) == 0
-    res = ValidationResult(
-        target_sheet=target_sheet,
-        ref_sheet=ref_sheet,
-        passed=passed,
-        diffs=diffs,
-        gates_evaluated=12,
-        gates_failed=len(failed_gates),
-    )
+        passed = len(diffs) == 0
+        res = ValidationResult(
+            target_sheet=target_sheet,
+            ref_sheet=ref_sheet,
+            passed=passed,
+            diffs=diffs,
+            gates_evaluated=12,
+            gates_failed=len(failed_gates),
+        )
 
-    if verbose or not passed:
-        res.print_report()
+        if verbose or not passed:
+            res.print_report()
 
-    if is_path:
-        try:
-            wb.close()
-        except Exception:
-            pass
-
-    return res
+        return res
+    finally:
+        if is_path:
+            try:
+                wb.close()
+            except Exception:
+                pass
 
 

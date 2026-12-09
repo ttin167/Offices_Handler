@@ -332,6 +332,7 @@ def fill_pdf_form_fields(
 
     lookup = {str(k).strip().lower(): v for k, v in form_data.items()}
 
+    staged_out: Optional[str] = None
     try:
         for page_idx in range(len(doc)):
             page = doc[page_idx]
@@ -359,9 +360,22 @@ def fill_pdf_form_fields(
                     filled_count += 1
                     updated_fields.append({"name": w_name, "value": match_val, "page": page_idx + 1})
 
-        doc.save(dest, garbage=3, deflate=True)
+        fd_st, staged_out = tempfile.mkstemp(prefix=".fill_form_", suffix=".pdf", dir=out_dir or ".")
+        os.close(fd_st)
+        doc.save(staged_out, garbage=3, deflate=True)
     finally:
         doc.close()
+
+    try:
+        if staged_out and os.path.isfile(staged_out):
+            os.replace(staged_out, dest)
+            staged_out = None
+    finally:
+        if staged_out and os.path.exists(staged_out):
+            try:
+                os.remove(staged_out)
+            except OSError:
+                pass
 
     if flatten:
         from core.converter.pdf_security import flatten_and_sanitize_pdf

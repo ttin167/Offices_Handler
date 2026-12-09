@@ -261,16 +261,39 @@ def _get_cell_span(tc_element) -> tuple[int, int]:
 
 
 def _serialise_table(table, element_index: int) -> dict[str, Any]:
-    rows_data = []
+    from docx.table import _Cell
+
+    rows_data: list[list[dict[str, Any]]] = []
+    # Track active vertically merged start cell per column index across rows
+    active_vmerge: dict[int, dict[str, Any]] = {}
+
     for r_idx, row in enumerate(table.rows):
-        cells_data = []
-        # Check if row has tblHeader flag
+        cells_data: list[dict[str, Any]] = []
         trPr = row._tr.find(qn("w:trPr"))
         is_tbl_header = (trPr is not None and trPr.find(qn("w:tblHeader")) is not None) or (r_idx == 0)
 
-        for c_idx, cell in enumerate(row.cells):
-            tc = cell._tc
-            colspan, rowspan = _get_cell_span(tc)
+        col_cursor = 0
+        seen_vmerge_ids: set[int] = set()
+        for tc in row._tr.findall(qn("w:tc")):
+            colspan, vmerge_flag = _get_cell_span(tc)
+            tcPr = tc.find(qn("w:tcPr"))
+            has_vmerge_el = tcPr is not None and tcPr.find(qn("w:vMerge")) is not None
+            v_val = tcPr.find(qn("w:vMerge")).get(qn("w:val"), "continue") if has_vmerge_el else None
+
+            if has_vmerge_el and v_val != "restart":
+                # Continuation slot: accumulate rowspan onto the originating restart cell once
+                origin = active_vmerge.get(col_cursor)
+                if origin is not None and id(origin) not in seen_vmerge_ids:
+                    origin["rowspan"] = origin.get("rowspan", 1) + 1
+                    seen_vmerge_ids.add(id(origin))
+                col_cursor += colspan
+                continue
+
+            # Clear stale vmerge entries under this horizontal span
+            for offset in range(colspan):
+                active_vmerge.pop(col_cursor + offset, None)
+
+            cell = _Cell(tc, table)
             shading = _get_cell_shading(tc)
             paras = []
             for p_idx, p in enumerate(cell.paragraphs):
@@ -278,16 +301,23 @@ def _serialise_table(table, element_index: int) -> dict[str, Any]:
                 pd.pop("element_index", None)
                 paras.append(pd)
 
-            cells_data.append({
+            cell_dict: dict[str, Any] = {
                 "row": r_idx,
-                "col": c_idx,
+                "col": col_cursor,
                 "colspan": colspan,
-                "rowspan": rowspan,
+                "rowspan": 1 if (not has_vmerge_el or v_val == "restart") else vmerge_flag,
                 "fill_color": shading,
                 "is_header": is_tbl_header,
                 "text": cell.text,
                 "paragraphs": paras,
-            })
+            }
+            if has_vmerge_el and v_val == "restart":
+                for offset in range(colspan):
+                    active_vmerge[col_cursor + offset] = cell_dict
+
+            cells_data.append(cell_dict)
+            col_cursor += colspan
+
         rows_data.append(cells_data)
 
     return {
@@ -419,13 +449,15 @@ def _iter_body_elements(doc: Document) -> list[dict[str, Any]]:
         if tag == qn("w:p"):
             para = Paragraph(child, doc)
             drawings = child.findall(f".//{qn('w:drawing')}")
+            emitted_image = False
             if drawings:
                 for drawing in drawings:
                     img = _serialise_image(drawing, element_index, doc=doc)
                     if img:
                         result.append(img)
                         element_index += 1
-            else:
+                        emitted_image = True
+            if (not emitted_image) or (para.text or "").strip():
                 result.append(_serialise_paragraph(para, element_index))
                 element_index += 1
 

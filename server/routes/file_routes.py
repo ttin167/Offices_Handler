@@ -15,7 +15,14 @@ import time
 import urllib.parse
 from typing import Any, Dict
 
-from .base import get_output_dir, get_upload_dir, read_json_body, router, send_json
+from .base import (
+    _is_sensitive_workspace_path,
+    get_output_dir,
+    get_upload_dir,
+    read_json_body,
+    router,
+    send_json,
+)
 
 _LAST_TEMP_CLEANUP_TS = 0.0
 _TEMP_CLEANUP_LOCK = threading.Lock()
@@ -104,7 +111,15 @@ def handle_file_upload(handler: Any, content_type: str = "") -> None:
     _maybe_cleanup_temp_files(300)
     if not content_type:
         content_type = handler.headers.get("Content-Type", "")
-    content_length = int(handler.headers.get("Content-Length", 0))
+    try:
+        content_length = int(handler.headers.get("Content-Length", 0))
+    except (TypeError, ValueError):
+        send_json(handler, {"success": False, "error": "Invalid Content-Length header"}, status=400)
+        return
+
+    if content_length < 0:
+        send_json(handler, {"success": False, "error": "Content-Length must be non-negative"}, status=400)
+        return
 
     if content_length > MAX_UPLOAD_SIZE_BYTES:
         send_json(
@@ -118,8 +133,12 @@ def handle_file_upload(handler: Any, content_type: str = "") -> None:
         return
 
     os.makedirs(UPLOAD_DIR, exist_ok=True)
-    if "multipart/form-data" in content_type:
-        boundary = content_type.split("boundary=")[-1].strip().strip('"')
+    if "multipart/form-data" in content_type.lower():
+        m_boundary = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type, re.IGNORECASE)
+        boundary = (m_boundary.group(1) or m_boundary.group(2) or "").strip() if m_boundary else ""
+        if not boundary:
+            send_json(handler, {"success": False, "error": "Missing or invalid multipart boundary"}, status=400)
+            return
         saved_files = []
 
         with tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024, mode="w+b") as spool:
@@ -191,9 +210,27 @@ def handle_file_upload(handler: Any, content_type: str = "") -> None:
         )
         return
 
-    payload = read_json_body(handler)
-    fname = os.path.basename(payload.get("filename", f"upload_{int(time.time())}.bin"))
-    file_bytes = base64.b64decode(payload.get("data", ""))
+    try:
+        payload = read_json_body(handler)
+    except ValueError as exc:
+        send_json(handler, {"success": False, "error": str(exc)}, status=400)
+        return
+
+    raw_fname = payload.get("filename")
+    if raw_fname is not None and not isinstance(raw_fname, str):
+        send_json(handler, {"success": False, "error": "Field 'filename' must be a string"}, status=400)
+        return
+    fname = os.path.basename((raw_fname or "").strip()) or f"upload_{int(time.time())}.bin"
+
+    raw_data = payload.get("data", "")
+    if not isinstance(raw_data, str):
+        send_json(handler, {"success": False, "error": "Field 'data' must be a base64 string"}, status=400)
+        return
+    try:
+        file_bytes = base64.b64decode(raw_data, validate=True)
+    except Exception:
+        send_json(handler, {"success": False, "error": "Field 'data' is not valid base64"}, status=400)
+        return
     saved_path = os.path.join(UPLOAD_DIR, fname)
     try:
         with open(saved_path, "wb") as f:
@@ -221,12 +258,19 @@ def handle_file_upload(handler: Any, content_type: str = "") -> None:
 
 
 def serve_workspace_file(handler: Any, filename: str, as_attachment: bool = False) -> None:
-    """Stream a file strictly from `OUTPUT_DIR` or `UPLOAD_DIR`, blocking path traversal."""
+    """Stream a file strictly from `OUTPUT_DIR` or `UPLOAD_DIR`, blocking path traversal, sensitive DBs, and preview XSS."""
     from server.app import OUTPUT_DIR, UPLOAD_DIR
 
-    safe_fname = os.path.basename(filename)
-    if not safe_fname or safe_fname in (".", ".."):
+    if not filename or "\x00" in filename or ".." in [p for p in re.split(r"[\\/]+", filename) if p]:
         send_json(handler, {"error": "Invalid file path"}, status=400)
+        return
+
+    safe_fname = os.path.basename(filename)
+    if not safe_fname or safe_fname in (".", "..") or safe_fname.startswith("."):
+        send_json(handler, {"error": "Invalid file path"}, status=400)
+        return
+    if _is_sensitive_workspace_path(safe_fname):
+        send_json(handler, {"error": "Forbidden: Access to sensitive file is prohibited"}, status=403)
         return
 
     candidates = [
@@ -239,13 +283,21 @@ def serve_workspace_file(handler: Any, filename: str, as_attachment: bool = Fals
         send_json(handler, {"error": f"File not found: {safe_fname}"}, status=404)
         return
 
+    if _is_sensitive_workspace_path(target_file):
+        send_json(handler, {"error": "Forbidden: Access to sensitive file is prohibited"}, status=403)
+        return
+
     allowed_dirs = [
-        os.path.abspath(OUTPUT_DIR),
-        os.path.abspath(UPLOAD_DIR),
-        os.path.abspath(os.path.join(OUTPUT_DIR, "pdf_previews")),
+        os.path.realpath(OUTPUT_DIR),
+        os.path.realpath(UPLOAD_DIR),
+        os.path.realpath(os.path.join(OUTPUT_DIR, "pdf_previews")),
     ]
-    target_abs = os.path.abspath(target_file)
-    if not any(os.path.commonpath([d, target_abs]) == d for d in allowed_dirs):
+    target_real = os.path.realpath(target_file)
+    norm_target = os.path.normcase(target_real)
+    if not any(
+        os.path.commonpath([os.path.normcase(d), norm_target]) == os.path.normcase(d)
+        for d in allowed_dirs
+    ):
         send_json(handler, {"error": "Forbidden path access"}, status=403)
         return
 
@@ -263,6 +315,7 @@ def serve_workspace_file(handler: Any, filename: str, as_attachment: bool = Fals
         ".md": "text/markdown; charset=utf-8",
         ".txt": "text/plain; charset=utf-8",
         ".html": "text/html; charset=utf-8",
+        ".htm": "text/html; charset=utf-8",
         ".zip": "application/zip",
     }
     mime = mime_types.get(ext, "application/octet-stream")
@@ -273,6 +326,12 @@ def serve_workspace_file(handler: Any, filename: str, as_attachment: bool = Fals
         handler._send_cors_headers()
     handler.send_header("Content-Type", mime)
     handler.send_header("Content-Length", str(file_size))
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    if not as_attachment and ext in (".html", ".htm", ".svg"):
+        handler.send_header(
+            "Content-Security-Policy",
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:;",
+        )
     if as_attachment:
         safe_ascii = re.sub(r"[^\x20-\x7E]", "_", safe_fname).replace('"', "")
         encoded_fn = urllib.parse.quote(safe_fname, encoding="utf-8")

@@ -22,27 +22,30 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional
 
+from .vector_store import _VEC_SCHEMA_LOCK
+
 _WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_RAG_DB_PATH = os.path.join(_WORKSPACE_ROOT, ".web_outputs", "universal_rag_fts.db")
 _LEGACY_ROOT_RAG_DB_PATH = os.path.join(_WORKSPACE_ROOT, ".universal_rag_fts.db")
-_RAG_SCHEMA_LOCK = threading.Lock()
+_RAG_SCHEMA_LOCK = _VEC_SCHEMA_LOCK
 
 
 def _migrate_legacy_rag_db_if_needed(target_db_path: str) -> None:
     """Auto-migrate legacy root `.universal_rag_fts.db` into `.web_outputs/` on first access."""
     if os.path.abspath(target_db_path) != os.path.abspath(DEFAULT_RAG_DB_PATH):
         return
-    if os.path.exists(target_db_path) or not os.path.isfile(_LEGACY_ROOT_RAG_DB_PATH):
-        return
-    os.makedirs(os.path.dirname(target_db_path), exist_ok=True)
-    for suffix in ("", "-wal", "-shm"):
-        src = _LEGACY_ROOT_RAG_DB_PATH + suffix
-        dst = target_db_path + suffix
-        if os.path.isfile(src) and not os.path.exists(dst):
-            try:
-                os.replace(src, dst)
-            except OSError:
-                pass
+    with _RAG_SCHEMA_LOCK:
+        if os.path.exists(target_db_path) or not os.path.isfile(_LEGACY_ROOT_RAG_DB_PATH):
+            return
+        os.makedirs(os.path.dirname(target_db_path), exist_ok=True)
+        for suffix in ("", "-wal", "-shm"):
+            src = _LEGACY_ROOT_RAG_DB_PATH + suffix
+            dst = target_db_path + suffix
+            if os.path.isfile(src) and not os.path.exists(dst):
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    pass
 
 
 @dataclass
@@ -148,6 +151,10 @@ class UniversalRAGEngine:
         if not text or not text.strip():
             return []
 
+        if max_chars <= 0:
+            raise ValueError("max_chars phải lớn hơn 0.")
+        effective_overlap = max(0, min(overlap, max_chars - 1))
+
         lines = text.splitlines()
         sections: List[tuple[str, List[str]]] = []
         current_sec = default_section
@@ -207,7 +214,7 @@ class UniversalRAGEngine:
                     chunk_idx += 1
                 if end >= length:
                     break
-                start = max(start + 1, end - overlap)
+                start = max(start + 1, end - effective_overlap)
 
         return chunks
 
@@ -346,9 +353,17 @@ class UniversalRAGEngine:
 
         raise ValueError(f"Unsupported file type for Universal RAG indexing: .{ext}")
 
-    def index_chunks(self, chunks: List[DocumentChunk], *, embed_vectors: bool = False) -> int:
+    def index_chunks(
+        self,
+        chunks: List[DocumentChunk],
+        *,
+        embed_vectors: bool = False,
+        doc_id: Optional[str] = None,
+    ) -> int:
         """Persists a list of DocumentChunks into SQLite FTS5 (and optional Ollama vector store)."""
         if not chunks:
+            if doc_id:
+                self.delete_document(doc_id)
             return 0
 
         doc_id = chunks[0].doc_id
@@ -388,33 +403,43 @@ class UniversalRAGEngine:
             finally:
                 conn.close()
 
-        if embed_vectors and inserted_count > 0:
-            self.vector_store.delete_document(doc_id)
-            for c in chunks:
-                emb = self.vector_store.embed_client.embed_text(f"{c.section_title}\n{c.content}")
-                if emb is None:
-                    break
-                self.vector_store.upsert_embedding(
-                    doc_id=c.doc_id,
-                    filename=c.filename,
-                    file_type=c.file_type,
-                    section_title=c.section_title,
-                    chunk_index=c.chunk_index,
-                    content=c.content,
-                    embedding=emb,
-                )
+        if inserted_count > 0:
+            if not embed_vectors:
+                # Purge stale dense vectors left from an earlier embedded version of this doc
+                self.vector_store.delete_document(doc_id)
+            else:
+                # Probe / compute embeddings before wiping existing vectors so offline Ollama preserves old index
+                computed_pairs: List[tuple[DocumentChunk, List[float]]] = []
+                for c in chunks:
+                    emb = self.vector_store.embed_client.embed_text(f"{c.section_title}\n{c.content}")
+                    if emb is None:
+                        break
+                    computed_pairs.append((c, emb))
+                if computed_pairs:
+                    self.vector_store.delete_document(doc_id)
+                    for c, emb in computed_pairs:
+                        self.vector_store.upsert_embedding(
+                            doc_id=c.doc_id,
+                            filename=c.filename,
+                            file_type=c.file_type,
+                            section_title=c.section_title,
+                            chunk_index=c.chunk_index,
+                            content=c.content,
+                            embedding=emb,
+                        )
 
         return inserted_count
 
     def index_file(self, file_path: str, max_chars: int = 900, *, embed_vectors: bool = False) -> Dict[str, Any]:
         """Extracts and indexes a single document into FTS5 (and optionally vector store)."""
         t0 = time.perf_counter()
+        computed_doc_id = self._compute_doc_id(file_path)
         chunks = self.extract_chunks_from_file(file_path, max_chars=max_chars)
-        count = self.index_chunks(chunks, embed_vectors=embed_vectors)
+        count = self.index_chunks(chunks, embed_vectors=embed_vectors, doc_id=computed_doc_id)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return {
             "success": True,
-            "doc_id": chunks[0].doc_id if chunks else self._compute_doc_id(file_path),
+            "doc_id": chunks[0].doc_id if chunks else computed_doc_id,
             "filename": os.path.basename(file_path),
             "chunks_indexed": count,
             "elapsed_ms": round(elapsed_ms, 2),
@@ -436,7 +461,7 @@ class UniversalRAGEngine:
             file_type=file_type,
             default_section=section_title,
         )
-        count = self.index_chunks(chunks)
+        count = self.index_chunks(chunks, doc_id=doc_id)
         return {
             "success": True,
             "doc_id": doc_id,
@@ -447,7 +472,10 @@ class UniversalRAGEngine:
     @staticmethod
     def _build_fts_query(raw_query: str) -> str:
         tokens = re.findall(r"\w+", (raw_query or "").lower(), flags=re.UNICODE)
-        stop_words = {"la", "va", "cua", "cho", "trong", "voi", "nhu", "the", "nao", "gi", "co"}
+        stop_words = {
+            "là", "và", "của", "cho", "trong", "với", "như", "thế", "nào", "gì", "có",
+            "la", "va", "cua", "voi", "nhu", "nao", "gi",
+        }
         filtered = [t for t in tokens if len(t) > 1 and t not in stop_words]
         if not filtered:
             filtered = tokens
@@ -466,21 +494,26 @@ class UniversalRAGEngine:
         Search indexed chunks via SQLite FTS5 BM25, dense Ollama embeddings (`mode='vector'`),
         or Reciprocal Rank Fusion (`mode='hybrid'`, falling back cleanly to FTS5 if Ollama offline).
         """
+        if top_k <= 0:
+            return []
+        eff_top_k = int(top_k)
+
         if mode in ("hybrid", "vector") and self.vector_store.count_vectors() > 0:
             query_vec = self.vector_store.embed_client.embed_text(query)
             if query_vec:
                 vec_hits = self.vector_store.search_by_vector(
-                    query_vec, top_k=top_k, file_type=file_type
+                    query_vec, top_k=eff_top_k, file_type=file_type
                 )
                 if mode == "vector":
                     return vec_hits
-                fts_hits = self._search_fts_only(query, top_k=top_k * 2, file_type=file_type)
+                fts_hits = self._search_fts_only(query, top_k=eff_top_k * 2, file_type=file_type)
                 if vec_hits:
                     from .vector_store import rrf_merge
 
-                    return rrf_merge(fts_hits, vec_hits, top_k=top_k)
+                    return rrf_merge(fts_hits, vec_hits, top_k=eff_top_k)
+                return fts_hits[:eff_top_k]
 
-        return self._search_fts_only(query, top_k=top_k, file_type=file_type)
+        return self._search_fts_only(query, top_k=eff_top_k, file_type=file_type)
 
     def _search_fts_only(
         self,
@@ -551,8 +584,11 @@ class UniversalRAGEngine:
                     }
                 )
             return results
-        except sqlite3.OperationalError:
-            return []
+        except sqlite3.OperationalError as exc:
+            err_lower = str(exc).lower()
+            if "fts5" in err_lower or "syntax" in err_lower:
+                return []
+            raise
         finally:
             conn.close()
 

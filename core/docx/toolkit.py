@@ -142,6 +142,23 @@ def _merge_numbering_definitions(
 
     try:
         master_num_part = master.part.numbering_part
+    except NotImplementedError:
+        try:
+            from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
+            from docx.opc.packuri import PackURI
+            from docx.parts.numbering import NumberingPart
+
+            master_num_part = NumberingPart(
+                PackURI("/word/numbering.xml"),
+                CT.WML_NUMBERING,
+                parse_xml(f"<w:numbering {nsdecls('w')}/>"),
+                master.part.package,
+            )
+            master.part.relate_to(master_num_part, RT.NUMBERING)
+            if hasattr(master.part, "__dict__"):
+                master.part.__dict__["numbering_part"] = master_num_part
+        except Exception:
+            return {}
     except Exception:
         return {}
     if master_num_part is None:
@@ -757,6 +774,13 @@ def apply_docx_watermark_and_hf(
     base_font = resolve_document_font(doc, fallback="Times New Roman")
     for sec in doc.sections:
         sec.different_first_page_header_footer = False
+        sec.header.is_linked_to_previous = False
+        sec.footer.is_linked_to_previous = False
+
+    if add_page_numbers:
+        inject_dynamic_page_numbers(doc, font_name=base_font)
+
+    for sec in doc.sections:
         hdr = sec.header
         if header_text and header_text.strip():
             first_hp = hdr.paragraphs[0] if hdr.paragraphs else None
@@ -784,9 +808,6 @@ def apply_docx_watermark_and_hf(
             fp.paragraph_format.first_line_indent = Pt(0)
             fr = fp.add_run(footer_text.strip())
             apply_run_font(fr, base_font, 9.5, color_rgb=RGBColor(100, 116, 139))
-
-    if add_page_numbers:
-        inject_dynamic_page_numbers(doc, font_name=base_font)
 
     saved_path = safe_save_docx(doc, str(dst))
     return {

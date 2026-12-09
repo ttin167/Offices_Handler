@@ -15,6 +15,7 @@ Follows OpenXML invariants ERR_XLSX_001..007 & E1..E14 strictly without COM depe
 from __future__ import annotations
 
 import datetime
+import itertools
 import os
 import re
 import shutil
@@ -154,21 +155,82 @@ def _get_header_map(ws: Worksheet, header_row: int) -> Tuple[List[str], Dict[str
     return headers, lookup
 
 
-def _resolve_column_index(col_spec: str, ws: Worksheet, header_row: int) -> int:
-    """Resolve a column header name, 1-based letter ('B'), or numeric string into 1-based index."""
+def _resolve_column_index_from_headers(
+    col_spec: str,
+    headers: Sequence[Any],
+    max_col: Optional[int] = None,
+    sheet_title: str = "",
+) -> int:
+    """Resolve column header name, 1-based letter ('B'), or numeric string within 1..max_col."""
     if not col_spec or not str(col_spec).strip():
         raise ValueError("Column specifier cannot be empty.")
     spec = str(col_spec).strip()
-    _, lookup = _get_header_map(ws, header_row)
+    eff_max = max(1, int(max_col or len(headers) or 1))
+    lookup: Dict[str, int] = {}
+    for c in range(1, eff_max + 1):
+        raw = headers[c - 1] if c - 1 < len(headers) else None
+        name = str(raw).strip() if raw is not None and str(raw).strip() else ""
+        if name:
+            lookup.setdefault(name.lower(), c)
+        lookup.setdefault(get_column_letter(c).lower(), c)
+
     if spec.lower() in lookup:
         return lookup[spec.lower()]
     if spec.isdigit():
         idx = int(spec)
-        if 1 <= idx <= max(ws.max_column or 1, idx):
+        if 1 <= idx <= eff_max:
             return idx
+        raise ValueError(
+            f"Column index '{col_spec}' out of range 1..{eff_max} in sheet '{sheet_title}'."
+        )
     if re.fullmatch(r"[A-Za-z]{1,3}", spec):
-        return column_index_from_string(spec.upper())
-    raise ValueError(f"Column '{col_spec}' not found in sheet '{ws.title}'.")
+        idx = column_index_from_string(spec.upper())
+        if 1 <= idx <= min(eff_max, 16384):
+            return idx
+    raise ValueError(f"Column '{col_spec}' not found in sheet '{sheet_title}'.")
+
+
+def _resolve_column_index(col_spec: str, ws: Worksheet, header_row: int) -> int:
+    """Resolve a column header name, 1-based letter ('B'), or numeric string into 1-based index."""
+    max_col = max(1, ws.max_column or 1)
+    headers = [ws.cell(header_row, c).value for c in range(1, max_col + 1)]
+    return _resolve_column_index_from_headers(col_spec, headers, max_col=max_col, sheet_title=ws.title)
+
+
+def _scan_streaming_header(
+    row_iter: Any, scan_limit: int = 15
+) -> Tuple[int, List[Any], List[Tuple[int, List[Any]]]]:
+    """
+    Scan initial streaming rows to detect header without discarding sparse/single-column rows (xlsx-2-3).
+    Returns `(header_row_idx, header_vals, scanned_rows)`.
+    """
+    scanned_rows: List[Tuple[int, List[Any]]] = []
+    header_row_idx = 0
+    header_vals: List[Any] = []
+    first_non_empty: Optional[Tuple[int, List[Any]]] = None
+
+    for r_idx, row in enumerate(row_iter, start=1):
+        r_list = list(row)
+        scanned_rows.append((r_idx, r_list))
+        non_empty = sum(1 for v in r_list if v is not None and str(v).strip() != "")
+        if non_empty >= 1 and first_non_empty is None:
+            first_non_empty = (r_idx, r_list)
+        if non_empty >= 2:
+            header_row_idx = r_idx
+            header_vals = r_list
+            break
+        if r_idx >= scan_limit:
+            break
+
+    if not header_vals:
+        if first_non_empty is not None:
+            header_row_idx, header_vals = first_non_empty
+        elif scanned_rows:
+            header_row_idx, header_vals = scanned_rows[0]
+        else:
+            header_row_idx = 1
+
+    return header_row_idx, header_vals, scanned_rows
 
 
 def _clone_cell_style(src_cell: Any, dst_cell: Any) -> None:
@@ -372,6 +434,9 @@ def _clean_workbook_streaming(
     """Low-RAM read_only + write_only cleaning path for >10MB / >30,000-row workbooks."""
     wb_in = openpyxl.load_workbook(str(src), read_only=True, data_only=False)
     wb_out = openpyxl.Workbook(write_only=True)
+    tmp_fd, tmp_save_path = tempfile.mkstemp(prefix=".ag_clean_", suffix=".xlsx", dir=str(dst.parent))
+    os.close(tmp_fd)
+    clean_result: Dict[str, Any] = {}
     try:
         if sheet_name:
             if sheet_name not in wb_in.sheetnames:
@@ -382,27 +447,10 @@ def _clean_workbook_streaming(
 
         ws_out = wb_out.create_sheet(title=ws_in.title[:31])
         row_iter = ws_in.iter_rows(values_only=True)
-        scanned_rows: List[Tuple[int, List[Any]]] = []
-        header_row_idx = 1
-        header_vals: List[Any] = []
-
-        # Scan top rows for header
-        for r_idx, row in enumerate(row_iter, start=1):
-            r_list = list(row)
-            scanned_rows.append((r_idx, r_list))
-            non_empty = sum(1 for v in r_list if v is not None and str(v).strip() != "")
-            if non_empty >= 2:
-                header_row_idx = r_idx
-                header_vals = r_list
-                break
-            if r_idx >= 15:
-                break
-
-        if not header_vals and scanned_rows:
-            header_row_idx, header_vals = scanned_rows[0]
+        header_row_idx, header_vals, scanned_rows = _scan_streaming_header(row_iter, scan_limit=15)
 
         headers = [str(v).strip() if v is not None else "" for v in header_vals]
-        max_col = max(1, len(headers))
+        max_col = max([len(headers), *(len(r) for _, r in scanned_rows), 1])
         col_flags: Dict[int, Tuple[bool, bool]] = {
             c: _is_id_or_phone_header(headers[c - 1] if c - 1 < len(headers) else "")
             for c in range(1, max_col + 1)
@@ -413,14 +461,10 @@ def _clean_workbook_streaming(
             if len(dedup_columns) == 1 and dedup_columns[0].strip() == "*":
                 dedup_indices = list(range(1, max_col + 1))
             else:
-                norm_hdrs = {h.lower(): idx + 1 for idx, h in enumerate(headers) if h}
-                dedup_indices = []
-                for col in dedup_columns:
-                    c_low = col.strip().lower()
-                    if c_low in norm_hdrs:
-                        dedup_indices.append(norm_hdrs[c_low])
-                    else:
-                        dedup_indices.append(column_index_from_string(col.strip().upper()))
+                dedup_indices = [
+                    _resolve_column_index_from_headers(col, headers, max_col=max_col, sheet_title=ws_in.title)
+                    for col in dedup_columns
+                ]
 
         for r_idx, r_list in scanned_rows:
             if r_idx <= header_row_idx:
@@ -433,7 +477,11 @@ def _clean_workbook_streaming(
         duplicates_removed = 0
         seen_keys: set[Tuple[str, ...]] = set()
 
-        for row in row_iter:
+        data_row_stream = itertools.chain(
+            (r_list for r_idx, r_list in scanned_rows if r_idx > header_row_idx),
+            row_iter,
+        )
+        for row in data_row_stream:
             r_list = list(row)
             if len(r_list) < max_col:
                 r_list.extend([None] * (max_col - len(r_list)))
@@ -498,8 +546,8 @@ def _clean_workbook_streaming(
 
             ws_out.append(out_cells)
 
-        wb_out.save(str(dst))
-        return {
+        wb_out.save(tmp_save_path)
+        clean_result = {
             "ok": True,
             "input_path": str(src),
             "output_path": str(dst),
@@ -521,6 +569,17 @@ def _clean_workbook_streaming(
             wb_out.close()
         except Exception:
             pass
+
+    try:
+        os.replace(tmp_save_path, str(dst))
+    except Exception:
+        if os.path.exists(tmp_save_path):
+            try:
+                os.remove(tmp_save_path)
+            except OSError:
+                pass
+        raise
+    return clean_result
 
 
 def clean_and_standardize_workbook(
@@ -699,100 +758,106 @@ def transform_workbook_columns(
     dst = _resolve_output_path(src, output_path, f"col_{norm_mode}")
 
     wb = openpyxl.load_workbook(str(src))
-    ws = _select_worksheet(wb, sheet_name)
-    header_row = _detect_header_row(ws)
-    max_row = ws.max_row or header_row
-    max_col = ws.max_column or 1
+    try:
+        ws = _select_worksheet(wb, sheet_name)
+        header_row = _detect_header_row(ws)
+        max_row = ws.max_row or header_row
+        max_col = ws.max_column or 1
 
-    src_indices = [_resolve_column_index(col, ws, header_row) for col in source_columns]
-    proto_header = ws.cell(header_row, src_indices[0])
-    proto_data = ws.cell(min(header_row + 1, max_row), src_indices[0])
+        src_indices = [_resolve_column_index(col, ws, header_row) for col in source_columns]
+        proto_header = ws.cell(header_row, src_indices[0])
+        proto_data = ws.cell(min(header_row + 1, max_row), src_indices[0])
 
-    created_columns: List[str] = []
-    rows_transformed = 0
+        created_columns: List[str] = []
+        rows_transformed = 0
 
-    if norm_mode == "merge_columns":
-        col_title = (new_column_name or "Merged_Column").strip()
-        target_col_idx = max_col + 1
-        hdr_cell = ws.cell(header_row, target_col_idx, value=sanitize_xml_string(col_title))
-        _clone_cell_style(proto_header, hdr_cell)
-        created_columns.append(col_title)
-
-        for r in range(header_row + 1, max_row + 1):
-            parts = []
-            for idx in src_indices:
-                v = ws.cell(r, idx).value
-                if v is not None and str(v).strip() != "":
-                    parts.append(str(v).strip())
-            if not parts:
-                continue
-            merged_val = sanitize_xml_string(joiner.join(parts))
-            dst_cell = ws.cell(r, target_col_idx, value=merged_val)
-            _clone_cell_style(proto_data, dst_cell)
-            dst_cell.number_format = "@" if merged_val.startswith("0") and merged_val.isdigit() else "General"
-            rows_transformed += 1
-
-    else:
-        src_col_idx = src_indices[0]
-        src_header_val = str(ws.cell(header_row, src_col_idx).value or "Col").strip()
-
-        # Determine target headers and per-row split arrays
-        row_splits: Dict[int, List[str]] = {}
-        max_parts = 1
-        for r in range(header_row + 1, max_row + 1):
-            raw = ws.cell(r, src_col_idx).value
-            if raw is None or str(raw).strip() == "":
-                continue
-            text = str(raw).strip()
-            if norm_mode == "split_vn_fullname":
-                n_parts = 2 if (target_columns and len(target_columns) == 2) else 3
-                parts = _split_vietnamese_fullname(text, num_parts=n_parts)
-            else:
-                sep = delimiter if delimiter != "" else " "
-                parts = [p.strip() for p in text.split(sep)]
-            max_parts = max(max_parts, len(parts))
-            row_splits[r] = parts
-
-        if norm_mode == "split_vn_fullname":
-            default_names = ["Họ và tên đệm", "Tên"] if (target_columns and len(target_columns) == 2) else ["Họ", "Tên đệm", "Tên"]
-            col_names = list(target_columns) if target_columns else default_names
-        else:
-            count = len(target_columns) if target_columns else max_parts
-            col_names = (
-                list(target_columns)
-                if target_columns
-                else [f"{src_header_val}_{i + 1}" for i in range(count)]
-            )
-
-        start_col = max_col + 1
-        for offset, cname in enumerate(col_names):
-            hdr_cell = ws.cell(header_row, start_col + offset, value=sanitize_xml_string(cname))
+        if norm_mode == "merge_columns":
+            col_title = (new_column_name or "Merged_Column").strip()
+            target_col_idx = max_col + 1
+            hdr_cell = ws.cell(header_row, target_col_idx, value=sanitize_xml_string(col_title))
             _clone_cell_style(proto_header, hdr_cell)
-            created_columns.append(cname)
+            created_columns.append(col_title)
 
-        for r, parts in row_splits.items():
-            rows_transformed += 1
-            for offset in range(len(col_names)):
-                val = parts[offset] if offset < len(parts) else ""
-                dst_cell = ws.cell(r, start_col + offset, value=sanitize_xml_string(val))
+            for r in range(header_row + 1, max_row + 1):
+                parts = []
+                for idx in src_indices:
+                    v = ws.cell(r, idx).value
+                    if v is not None and str(v).strip() != "":
+                        parts.append(str(v).strip())
+                if not parts:
+                    continue
+                merged_val = sanitize_xml_string(joiner.join(parts))
+                dst_cell = ws.cell(r, target_col_idx, value=merged_val)
                 _clone_cell_style(proto_data, dst_cell)
-                if val.isdigit() and val.startswith("0") and len(val) > 1:
-                    dst_cell.data_type = "s"
-                    dst_cell.number_format = "@"
+                dst_cell.number_format = "@" if merged_val.startswith("0") and merged_val.isdigit() else "General"
+                rows_transformed += 1
 
-    _auto_fit_worksheet_columns(ws, header_row=header_row)
-    apply_worksheet_print_setup(ws, print_title_header_row=header_row)
-    wb.save(str(dst))
+        else:
+            src_col_idx = src_indices[0]
+            src_header_val = str(ws.cell(header_row, src_col_idx).value or "Col").strip()
 
-    return {
-        "ok": True,
-        "mode": norm_mode,
-        "input_path": str(src),
-        "output_path": str(dst),
-        "sheet_name": ws.title,
-        "rows_transformed": rows_transformed,
-        "created_columns": created_columns,
-    }
+            # Determine target headers and per-row split arrays
+            row_splits: Dict[int, List[str]] = {}
+            max_parts = 1
+            for r in range(header_row + 1, max_row + 1):
+                raw = ws.cell(r, src_col_idx).value
+                if raw is None or str(raw).strip() == "":
+                    continue
+                text = str(raw).strip()
+                if norm_mode == "split_vn_fullname":
+                    n_parts = 2 if (target_columns and len(target_columns) == 2) else 3
+                    parts = _split_vietnamese_fullname(text, num_parts=n_parts)
+                else:
+                    sep = delimiter if delimiter != "" else " "
+                    parts = [p.strip() for p in text.split(sep)]
+                max_parts = max(max_parts, len(parts))
+                row_splits[r] = parts
+
+            if norm_mode == "split_vn_fullname":
+                default_names = ["Họ và tên đệm", "Tên"] if (target_columns and len(target_columns) == 2) else ["Họ", "Tên đệm", "Tên"]
+                col_names = list(target_columns) if target_columns else default_names
+            else:
+                count = len(target_columns) if target_columns else max_parts
+                col_names = (
+                    list(target_columns)
+                    if target_columns
+                    else [f"{src_header_val}_{i + 1}" for i in range(count)]
+                )
+
+            start_col = max_col + 1
+            for offset, cname in enumerate(col_names):
+                hdr_cell = ws.cell(header_row, start_col + offset, value=sanitize_xml_string(cname))
+                _clone_cell_style(proto_header, hdr_cell)
+                created_columns.append(cname)
+
+            for r, parts in row_splits.items():
+                rows_transformed += 1
+                for offset in range(len(col_names)):
+                    val = parts[offset] if offset < len(parts) else ""
+                    dst_cell = ws.cell(r, start_col + offset, value=sanitize_xml_string(val))
+                    _clone_cell_style(proto_data, dst_cell)
+                    if val.isdigit() and val.startswith("0") and len(val) > 1:
+                        dst_cell.data_type = "s"
+                        dst_cell.number_format = "@"
+
+        _auto_fit_worksheet_columns(ws, header_row=header_row)
+        apply_worksheet_print_setup(ws, print_title_header_row=header_row)
+        wb.save(str(dst))
+
+        return {
+            "ok": True,
+            "mode": norm_mode,
+            "input_path": str(src),
+            "output_path": str(dst),
+            "sheet_name": ws.title,
+            "rows_transformed": rows_transformed,
+            "created_columns": created_columns,
+        }
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -840,187 +905,207 @@ def build_pivot_summary_and_chart(
         )
 
     wb = openpyxl.load_workbook(str(src))
-    src_ws = _select_worksheet(wb, source_sheet)
-    src_header_row = _detect_header_row(src_ws)
-    headers, _ = _get_header_map(src_ws, src_header_row)
-    src_max_row = src_ws.max_row or src_header_row
-    group_idx = _resolve_column_index(group_by_col, src_ws, src_header_row)
-    group_header = headers[group_idx - 1] if group_idx - 1 < len(headers) else group_by_col
+    try:
+        src_ws = _select_worksheet(wb, source_sheet)
+        src_header_row = _detect_header_row(src_ws)
+        headers, _ = _get_header_map(src_ws, src_header_row)
+        src_max_row = src_ws.max_row or src_header_row
+        group_idx = _resolve_column_index(group_by_col, src_ws, src_header_row)
+        group_header = headers[group_idx - 1] if group_idx - 1 < len(headers) else group_by_col
 
-    # Auto-pick first numeric column if value_cols omitted for SUM/AVERAGE
-    val_indices: List[int] = []
-    if value_cols:
-        val_indices = [_resolve_column_index(vc, src_ws, src_header_row) for vc in value_cols]
-    elif norm_agg != "COUNT":
-        sample_row = min(src_header_row + 1, src_max_row)
-        for c in range(1, (src_ws.max_column or 1) + 1):
-            if c == group_idx:
+        # Auto-pick first numeric column if value_cols omitted for SUM/AVERAGE
+        val_indices: List[int] = []
+        if value_cols:
+            val_indices = [_resolve_column_index(vc, src_ws, src_header_row) for vc in value_cols]
+        elif norm_agg != "COUNT":
+            sample_row = min(src_header_row + 1, src_max_row)
+            for c in range(1, (src_ws.max_column or 1) + 1):
+                if c == group_idx:
+                    continue
+                v = src_ws.cell(sample_row, c).value
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    val_indices.append(c)
+                    break
+            if not val_indices:
+                norm_agg = "COUNT"
+
+        # Extract distinct ordered groups
+        seen_groups: Dict[str, Any] = {}
+        for r in range(src_header_row + 1, src_max_row + 1):
+            raw = src_ws.cell(r, group_idx).value
+            if raw is None or str(raw).strip() == "":
                 continue
-            v = src_ws.cell(sample_row, c).value
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                val_indices.append(c)
-                break
-        if not val_indices:
-            norm_agg = "COUNT"
+            key = _normalize_key_for_join(raw)
+            if key not in seen_groups:
+                seen_groups[key] = raw
 
-    # Extract distinct ordered groups
-    seen_groups: Dict[str, Any] = {}
-    for r in range(src_header_row + 1, src_max_row + 1):
-        raw = src_ws.cell(r, group_idx).value
-        if raw is None or str(raw).strip() == "":
-            continue
-        key = _normalize_key_for_join(raw)
-        if key not in seen_groups:
-            seen_groups[key] = raw
+        if not seen_groups:
+            raise ValueError(f"No non-empty group values found in column '{group_header}'.")
 
-    if not seen_groups:
-        raise ValueError(f"No non-empty group values found in column '{group_header}'.")
+        # Recreate summary sheet cleanly while preserving source workbook sheets
+        safe_sheet = sanitize_xml_string(summary_sheet_name)[:31] or "Pivot_Summary"
+        if safe_sheet in wb.sheetnames:
+            del wb[safe_sheet]
+        piv_ws = wb.create_sheet(title=safe_sheet)
+        piv_ws.views.sheetView[0].showGridLines = True
 
-    # Recreate summary sheet cleanly while preserving source workbook sheets
-    safe_sheet = sanitize_xml_string(summary_sheet_name)[:31] or "Pivot_Summary"
-    if safe_sheet in wb.sheetnames:
-        del wb[safe_sheet]
-    piv_ws = wb.create_sheet(title=safe_sheet)
-    piv_ws.views.sheetView[0].showGridLines = True
+        # Title banner (Row 1) + metadata subtitle (Row 2)
+        piv_ws["A1"] = f"TỔNG HỢP PIVOT THEO {group_header.upper()} ({norm_agg})"
+        piv_ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="1E3A5F")
+        piv_ws["A2"] = f"Nguồn: '{src_ws.title}' | Dòng dữ liệu: {src_header_row + 1}..{src_max_row}"
+        piv_ws["A2"].font = Font(name="Calibri", size=10, italic=True, color="475569")
 
-    # Title banner (Row 1) + metadata subtitle (Row 2)
-    piv_ws["A1"] = f"TỔNG HỢP PIVOT THEO {group_header.upper()} ({norm_agg})"
-    piv_ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="1E3A5F")
-    piv_ws["A2"] = f"Nguồn: '{src_ws.title}' | Dòng dữ liệu: {src_header_row + 1}..{src_max_row}"
-    piv_ws["A2"].font = Font(name="Calibri", size=10, italic=True, color="475569")
-
-    # Header row at Row 4
-    tbl_hdr_row = 4
-    metric_headers: List[str] = []
-    if norm_agg == "COUNT":
-        metric_headers = ["Số lượng (COUNT)"]
-    else:
-        for idx in val_indices:
-            vh = headers[idx - 1] if idx - 1 < len(headers) else get_column_letter(idx)
-            metric_headers.append(f"{norm_agg}({vh})")
-
-    all_headers = [group_header, *metric_headers, "Tỷ trọng (%)"]
-    for col_pos, title in enumerate(all_headers, start=1):
-        cell = piv_ws.cell(tbl_hdr_row, col_pos, value=sanitize_xml_string(title))
-        cell.fill = _HEADER_FILL
-        cell.font = _HEADER_FONT
-        cell.border = _HEADER_BORDER
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-
-    escaped_src = src_ws.title.replace("'", "''")
-    group_col_letter = get_column_letter(group_idx)
-    crit_range = f"'{escaped_src}'!${group_col_letter}${src_header_row + 1}:${group_col_letter}${src_max_row}"
-
-    data_start_row = tbl_hdr_row + 1
-    total_groups = len(seen_groups)
-    total_row = data_start_row + total_groups
-
-    for offset, (norm_key, orig_val) in enumerate(seen_groups.items()):
-        r = data_start_row + offset
-        key_cell = piv_ws.cell(r, 1, value=orig_val)
-        key_cell.font = Font(name="Calibri", size=11, color="0F172A")
-        key_cell.border = _CELL_BORDER
-        if isinstance(orig_val, str) and orig_val.isdigit() and orig_val.startswith("0"):
-            key_cell.number_format = "@"
-
-        crit_ref = f"$A{r}"
+        # Header row at Row 4; Share (%) only valid for additive SUM/COUNT aggregations (xlsx-2-7)
+        tbl_hdr_row = 4
+        metric_headers: List[str] = []
         if norm_agg == "COUNT":
-            formula = f"=COUNTIFS({crit_range},{crit_ref})"
-            c_metric = piv_ws.cell(r, 2, value=formula)
-            c_metric.number_format = "#,##0"
-            c_metric.border = _CELL_BORDER
-            c_metric.alignment = Alignment(horizontal="right", vertical="center")
+            metric_headers = ["Số lượng (COUNT)"]
         else:
-            fn_map = {
-                "SUM": "SUMIFS",
-                "AVERAGE": "AVERAGEIFS",
-                "MAX": "_xlfn.MAXIFS",
-                "MIN": "_xlfn.MINIFS",
-            }
-            fn = fn_map.get(norm_agg, "SUMIFS")
-            for m_idx, src_v_idx in enumerate(val_indices, start=2):
-                v_letter = get_column_letter(src_v_idx)
-                sum_range = f"'{escaped_src}'!${v_letter}${src_header_row + 1}:${v_letter}${src_max_row}"
-                formula = f"={fn}({sum_range},{crit_range},{crit_ref})"
-                c_metric = piv_ws.cell(r, m_idx, value=formula)
-                c_metric.number_format = "#,##0.##"
+            for idx in val_indices:
+                vh = headers[idx - 1] if idx - 1 < len(headers) else get_column_letter(idx)
+                metric_headers.append(f"{norm_agg}({vh})")
+
+        include_share = norm_agg in {"SUM", "COUNT"}
+        all_headers = (
+            [group_header, *metric_headers, "Tỷ trọng (%)"]
+            if include_share
+            else [group_header, *metric_headers]
+        )
+        for col_pos, title in enumerate(all_headers, start=1):
+            cell = piv_ws.cell(tbl_hdr_row, col_pos, value=sanitize_xml_string(title))
+            cell.fill = _HEADER_FILL
+            cell.font = _HEADER_FONT
+            cell.border = _HEADER_BORDER
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+        escaped_src = src_ws.title.replace("'", "''")
+        group_col_letter = get_column_letter(group_idx)
+        crit_range = f"'{escaped_src}'!${group_col_letter}${src_header_row + 1}:${group_col_letter}${src_max_row}"
+
+        data_start_row = tbl_hdr_row + 1
+        total_groups = len(seen_groups)
+        total_row = data_start_row + total_groups
+
+        for offset, (norm_key, orig_val) in enumerate(seen_groups.items()):
+            r = data_start_row + offset
+            key_cell = piv_ws.cell(r, 1, value=orig_val)
+            key_cell.font = Font(name="Calibri", size=11, color="0F172A")
+            key_cell.border = _CELL_BORDER
+            if isinstance(orig_val, str) and orig_val.isdigit() and orig_val.startswith("0"):
+                key_cell.number_format = "@"
+
+            crit_ref = f"$A{r}"
+            if norm_agg == "COUNT":
+                formula = f"=COUNTIFS({crit_range},{crit_ref})"
+                c_metric = piv_ws.cell(r, 2, value=formula)
+                c_metric.number_format = "#,##0"
                 c_metric.border = _CELL_BORDER
                 c_metric.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                fn_map = {
+                    "SUM": "SUMIFS",
+                    "AVERAGE": "AVERAGEIFS",
+                    "MAX": "_xlfn.MAXIFS",
+                    "MIN": "_xlfn.MINIFS",
+                }
+                fn = fn_map.get(norm_agg, "SUMIFS")
+                for m_idx, src_v_idx in enumerate(val_indices, start=2):
+                    v_letter = get_column_letter(src_v_idx)
+                    sum_range = f"'{escaped_src}'!${v_letter}${src_header_row + 1}:${v_letter}${src_max_row}"
+                    formula = f"={fn}({sum_range},{crit_range},{crit_ref})"
+                    c_metric = piv_ws.cell(r, m_idx, value=formula)
+                    c_metric.number_format = "#,##0.##"
+                    c_metric.border = _CELL_BORDER
+                    c_metric.alignment = Alignment(horizontal="right", vertical="center")
 
-        # Share percentage column based on first metric column (Col B)
-        share_col_idx = len(all_headers)
-        share_cell = piv_ws.cell(r, share_col_idx, value=f"=IFERROR(B{r}/$B${total_row},0)")
-        share_cell.number_format = "0.0%"
-        share_cell.border = _CELL_BORDER
-        share_cell.alignment = Alignment(horizontal="right", vertical="center")
+            if include_share:
+                share_col_idx = len(all_headers)
+                share_cell = piv_ws.cell(r, share_col_idx, value=f"=IFERROR(B{r}/$B${total_row},0)")
+                share_cell.number_format = "0.0%"
+                share_cell.border = _CELL_BORDER
+                share_cell.alignment = Alignment(horizontal="right", vertical="center")
 
-        if offset % 2 == 1:
-            for c_idx in range(1, len(all_headers) + 1):
-                piv_ws.cell(r, c_idx).fill = _ZEBRA_FILL
+            if offset % 2 == 1:
+                for c_idx in range(1, len(all_headers) + 1):
+                    piv_ws.cell(r, c_idx).fill = _ZEBRA_FILL
 
-    # Total row (E3 + E14)
-    lbl_total = piv_ws.cell(total_row, 1, value="Tổng cộng")
-    lbl_total.fill = _SUBTOTAL_FILL
-    lbl_total.font = _SUBTOTAL_FONT
-    lbl_total.border = _CELL_BORDER
-    for c_idx in range(2, len(all_headers)):
-        col_l = get_column_letter(c_idx)
-        agg_fn_total = norm_agg if norm_agg in {"AVERAGE", "MAX", "MIN"} else "SUM"
-        agg_formula = f"={agg_fn_total}({col_l}{data_start_row}:{col_l}{total_row - 1})"
-        t_cell = piv_ws.cell(total_row, c_idx, value=agg_formula)
-        t_cell.fill = _SUBTOTAL_FILL
-        t_cell.font = _SUBTOTAL_FONT
-        t_cell.border = _CELL_BORDER
-        t_cell.number_format = "#,##0" if norm_agg == "COUNT" else "#,##0.##"
-        t_cell.alignment = Alignment(horizontal="right", vertical="center")
+        # Total row (E3 + E14)
+        lbl_total = piv_ws.cell(total_row, 1, value="Tổng cộng")
+        lbl_total.fill = _SUBTOTAL_FILL
+        lbl_total.font = _SUBTOTAL_FONT
+        lbl_total.border = _CELL_BORDER
+        metric_end_col = 2 + len(metric_headers)
+        for c_idx in range(2, metric_end_col):
+            col_l = get_column_letter(c_idx)
+            agg_fn_total = norm_agg if norm_agg in {"AVERAGE", "MAX", "MIN"} else "SUM"
+            agg_formula = f"={agg_fn_total}({col_l}{data_start_row}:{col_l}{total_row - 1})"
+            t_cell = piv_ws.cell(total_row, c_idx, value=agg_formula)
+            t_cell.fill = _SUBTOTAL_FILL
+            t_cell.font = _SUBTOTAL_FONT
+            t_cell.border = _CELL_BORDER
+            t_cell.number_format = "#,##0" if norm_agg == "COUNT" else "#,##0.##"
+            t_cell.alignment = Alignment(horizontal="right", vertical="center")
 
-    share_tot = piv_ws.cell(total_row, len(all_headers), value=f"=SUM({get_column_letter(len(all_headers))}{data_start_row}:{get_column_letter(len(all_headers))}{total_row - 1})")
-    share_tot.fill = _SUBTOTAL_FILL
-    share_tot.font = _SUBTOTAL_FONT
-    share_tot.border = _CELL_BORDER
-    share_tot.number_format = "0.0%"
-    share_tot.alignment = Alignment(horizontal="right", vertical="center")
+        if include_share:
+            share_col_l = get_column_letter(len(all_headers))
+            share_tot = piv_ws.cell(
+                total_row,
+                len(all_headers),
+                value=f"=SUM({share_col_l}{data_start_row}:{share_col_l}{total_row - 1})",
+            )
+            share_tot.fill = _SUBTOTAL_FILL
+            share_tot.font = _SUBTOTAL_FONT
+            share_tot.border = _CELL_BORDER
+            share_tot.number_format = "0.0%"
+            share_tot.alignment = Alignment(horizontal="right", vertical="center")
 
-    # Embedded Native Chart referencing live Pivot range (E12)
-    chart: Union[BarChart, LineChart, PieChart]
-    if norm_chart == "pie":
-        chart = PieChart()
-        data_ref = Reference(piv_ws, min_col=2, min_row=tbl_hdr_row, max_row=total_row - 1)
-    elif norm_chart == "line":
-        chart = LineChart()
-        data_ref = Reference(
-            piv_ws, min_col=2, max_col=1 + len(metric_headers), min_row=tbl_hdr_row, max_row=total_row - 1
-        )
-    else:
-        chart = BarChart()
-        chart.type = "col"
-        chart.grouping = "clustered"
-        data_ref = Reference(
-            piv_ws, min_col=2, max_col=1 + len(metric_headers), min_row=tbl_hdr_row, max_row=total_row - 1
-        )
+        # Embedded Native Chart referencing live Pivot range (E12)
+        chart: Union[BarChart, LineChart, PieChart]
+        if norm_chart == "pie":
+            chart = PieChart()
+            data_ref = Reference(piv_ws, min_col=2, min_row=tbl_hdr_row, max_row=total_row - 1)
+        elif norm_chart == "line":
+            chart = LineChart()
+            data_ref = Reference(
+                piv_ws, min_col=2, max_col=1 + len(metric_headers), min_row=tbl_hdr_row, max_row=total_row - 1
+            )
+        else:
+            chart = BarChart()
+            chart.type = "col"
+            chart.grouping = "clustered"
+            data_ref = Reference(
+                piv_ws, min_col=2, max_col=1 + len(metric_headers), min_row=tbl_hdr_row, max_row=total_row - 1
+            )
 
-    cats_ref = Reference(piv_ws, min_col=1, min_row=data_start_row, max_row=total_row - 1)
-    chart.title = f"{group_header} ({norm_agg})"
-    chart.style = 10
-    chart.width = 18
-    chart.height = 10
-    chart.add_data(data_ref, titles_from_data=True)
-    chart.set_categories(cats_ref)
+        cats_ref = Reference(piv_ws, min_col=1, min_row=data_start_row, max_row=total_row - 1)
+        chart.title = f"{group_header} ({norm_agg})"
+        chart.style = 10
+        chart.width = 18
+        chart.height = 10
+        chart.add_data(data_ref, titles_from_data=True)
+        chart.set_categories(cats_ref)
 
-    anchor_col = get_column_letter(len(all_headers) + 2)
-    piv_ws.add_chart(chart, f"{anchor_col}{tbl_hdr_row}")
+        anchor_col = get_column_letter(len(all_headers) + 2)
+        piv_ws.add_chart(chart, f"{anchor_col}{tbl_hdr_row}")
 
-    _auto_fit_worksheet_columns(piv_ws, header_row=tbl_hdr_row)
-    piv_ws.freeze_panes = f"A{data_start_row}"
-    apply_worksheet_print_setup(piv_ws, orientation="landscape", print_title_header_row=tbl_hdr_row)
-    wb.save(str(dst))
+        _auto_fit_worksheet_columns(piv_ws, header_row=tbl_hdr_row)
+        piv_ws.freeze_panes = f"A{data_start_row}"
+        apply_worksheet_print_setup(piv_ws, orientation="landscape", print_title_header_row=tbl_hdr_row)
+        wb.save(str(dst))
+        src_title = src_ws.title
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+
     safe_populate_cached_values(str(dst))
 
     return {
         "ok": True,
         "input_path": str(src),
         "output_path": str(dst),
-        "source_sheet": src_ws.title,
+        "source_sheet": src_title,
         "summary_sheet": safe_sheet,
         "groups_count": total_groups,
         "agg_func": norm_agg,
@@ -1072,31 +1157,34 @@ def xlookup_join_workbooks(
         right_ws = _select_worksheet(right_wb, right_sheet)
 
         l_hdr_row = _detect_header_row(left_ws)
+        ret_col_formats: Dict[int, Optional[str]] = {}
+        right_evaluator: Optional[Any] = None
+        right_form_wb: Optional[Any] = None
+
         if stream_right:
-            r_hdr_row = 1
-            header_vals: List[Any] = []
             row_iter = right_ws.iter_rows(values_only=True)
-            for idx, r_row in enumerate(row_iter, start=1):
-                vals = list(r_row)
-                if sum(1 for v in vals if v is not None and str(v).strip() != "") >= 2 or idx >= 15:
-                    r_hdr_row = idx
-                    header_vals = vals
-                    break
+            r_hdr_row, header_vals, r_scanned = _scan_streaming_header(row_iter, scan_limit=15)
             r_headers = [str(v).strip() if v is not None else "" for v in header_vals]
-            r_hdr_map = {h.lower(): i + 1 for i, h in enumerate(r_headers) if h}
-            def _resolve_r(spec: str) -> int:
-                s = spec.strip().lower()
-                if s in r_hdr_map:
-                    return r_hdr_map[s]
-                return column_index_from_string(spec.strip().upper())
+            r_max_col = max([len(r_headers), *(len(r) for _, r in r_scanned), 1])
 
             l_key_idx = _resolve_column_index(left_key, left_ws, l_hdr_row)
-            r_key_idx = _resolve_r(right_key)
-            r_ret_indices = [_resolve_r(col) for col in return_cols]
+            r_key_idx = _resolve_column_index_from_headers(
+                right_key, r_headers, max_col=r_max_col, sheet_title=right_ws.title
+            )
+            r_ret_indices = [
+                _resolve_column_index_from_headers(
+                    col, r_headers, max_col=r_max_col, sheet_title=right_ws.title
+                )
+                for col in return_cols
+            ]
             r_max_row = r_hdr_row
 
             lookup_index: Dict[str, Dict[int, Any]] = {}
-            for r_row in row_iter:
+            r_data_stream = itertools.chain(
+                (r_list for r_i, r_list in r_scanned if r_i > r_hdr_row),
+                row_iter,
+            )
+            for r_row in r_data_stream:
                 r_max_row += 1
                 vals = list(r_row)
                 raw_k = vals[r_key_idx - 1] if r_key_idx - 1 < len(vals) else None
@@ -1115,31 +1203,102 @@ def xlookup_join_workbooks(
             r_key_idx = _resolve_column_index(right_key, right_ws, r_hdr_row)
             r_ret_indices = [_resolve_column_index(col, right_ws, r_hdr_row) for col in return_cols]
 
-            # Build lookup index from right sheet (first-match semantics like XLOOKUP)
             r_max_row = right_ws.max_row or r_hdr_row
+            if not same_workbook:
+                right_form_wb = openpyxl.load_workbook(str(right_src), data_only=False)
+                right_form_ws = right_form_wb[right_ws.title]
+            else:
+                right_form_ws = right_ws
+
+            for c_idx in r_ret_indices:
+                for rr in range(r_hdr_row + 1, r_max_row + 1):
+                    src_c = right_form_ws.cell(rr, c_idx)
+                    if src_c.value is not None and src_c.number_format and src_c.number_format != "General":
+                        ret_col_formats[c_idx] = src_c.number_format
+                        break
+
+            def _read_right_eval(r_i: int, c_i: int) -> Any:
+                nonlocal right_evaluator
+                v = right_ws.cell(r_i, c_i).value
+                raw_f = right_form_ws.cell(r_i, c_i).value
+                if v is None and isinstance(raw_f, str) and raw_f.startswith("="):
+                    if right_evaluator is None:
+                        from .formula_evaluator import ASTFormulaEvaluator
+
+                        right_evaluator = ASTFormulaEvaluator(right_form_wb if not same_workbook else left_wb)
+                    v = right_evaluator.get_cell_value(right_ws.title, right_form_ws.cell(r_i, c_i).coordinate)
+                    if isinstance(v, list):
+                        v = v[0][0] if v and isinstance(v[0], list) and v[0] else (v[0] if v else None)
+                elif isinstance(v, str) and v.startswith("=") and same_workbook:
+                    if right_evaluator is None:
+                        from .formula_evaluator import ASTFormulaEvaluator
+
+                        right_evaluator = ASTFormulaEvaluator(left_wb)
+                    ev_v = right_evaluator.get_cell_value(right_ws.title, right_form_ws.cell(r_i, c_i).coordinate)
+                    if not (isinstance(ev_v, str) and ev_v.startswith("=")):
+                        v = ev_v[0][0] if isinstance(ev_v, list) and ev_v and isinstance(ev_v[0], list) and ev_v[0] else ev_v
+                return v
+
+            # Build lookup index from right sheet (first-match semantics like XLOOKUP)
             lookup_index = {}
             for r in range(r_hdr_row + 1, r_max_row + 1):
-                key_val = _normalize_key_for_join(right_ws.cell(r, r_key_idx).value)
+                key_val = _normalize_key_for_join(_read_right_eval(r, r_key_idx))
                 if not key_val or key_val in lookup_index:
                     continue
-                lookup_index[key_val] = {c_idx: right_ws.cell(r, c_idx).value for c_idx in r_ret_indices}
+                lookup_index[key_val] = {c_idx: _read_right_eval(r, c_idx) for c_idx in r_ret_indices}
+
+        l_max_col = left_ws.max_column or 1
+        l_max_row = left_ws.max_row or l_hdr_row
 
         if use_live_formula and not same_workbook:
-            # Copy right table into a clean internal lookup sheet so formulas have 0 external links
+            # Copy right table into a clean internal lookup sheet preserving number_format, evaluated values & key types (xlsx-2-8)
+            left_has_str_key = any(
+                isinstance(left_ws.cell(rr, l_key_idx).value, str)
+                for rr in range(l_hdr_row + 1, min(l_max_row + 1, l_hdr_row + 25))
+                if left_ws.cell(rr, l_key_idx).value is not None
+            )
             ref_sheet_name = "_Lookup_Ref"
             if ref_sheet_name in left_wb.sheetnames:
                 del left_wb[ref_sheet_name]
             ref_ws = left_wb.create_sheet(title=ref_sheet_name)
+            r_src_form_ws = right_form_wb[right_ws.title] if right_form_wb is not None else right_ws
             for r in range(1, r_max_row + 1):
                 for c in range(1, (right_ws.max_column or 1) + 1):
-                    ref_ws.cell(r, c, value=right_ws.cell(r, c).value)
+                    src_c = r_src_form_ws.cell(r, c)
+                    val_to_write = (
+                        _read_right_eval(r, c)
+                        if (r > r_hdr_row and right_form_wb is not None)
+                        else right_ws.cell(r, c).value
+                    )
+                    dst_ref_c = ref_ws.cell(r, c)
+                    if r > r_hdr_row and c == r_key_idx and left_has_str_key and val_to_write is not None:
+                        dst_ref_c.value = _normalize_key_for_join(val_to_write)
+                        dst_ref_c.number_format = "@"
+                        dst_ref_c.data_type = "s"
+                    else:
+                        dst_ref_c.value = val_to_write
+                        if src_c.number_format:
+                            dst_ref_c.number_format = src_c.number_format
             right_ws = ref_ws
 
-        # Append joined columns cleanly preserving left sheet prototype header/cell styles
-        l_max_col = left_ws.max_column or 1
-        l_max_row = left_ws.max_row or l_hdr_row
+        if right_form_wb is not None:
+            try:
+                right_form_wb.close()
+            except Exception:
+                pass
+
+        # Pick a non-'@' prototype cell for non-ID joined/formula columns (xlsx-2-8)
         proto_hdr = left_ws.cell(l_hdr_row, l_key_idx)
-        proto_data = left_ws.cell(min(l_hdr_row + 1, l_max_row), l_key_idx)
+        proto_key_data = left_ws.cell(min(l_hdr_row + 1, l_max_row), l_key_idx)
+        proto_data = proto_key_data
+        sample_row_idx = min(l_hdr_row + 1, l_max_row)
+        for cand_c in range(1, l_max_col + 1):
+            if cand_c == l_key_idx:
+                continue
+            cand_cell = left_ws.cell(sample_row_idx, cand_c)
+            if cand_cell.number_format != "@":
+                proto_data = cand_cell
+                break
 
         added_columns: List[str] = []
         escaped_right = right_ws.title.replace("'", "''")
@@ -1170,6 +1329,9 @@ def xlookup_join_workbooks(
             for offset, r_col_idx in enumerate(r_ret_indices, start=1):
                 dest_col = l_max_col + offset
                 is_id, _ = _is_id_or_phone_header(added_columns[offset - 1])
+                ret_nf = ret_col_formats.get(r_col_idx)
+                is_ret_text_id = is_id or (ret_nf == "@")
+
                 if use_live_formula:
                     ret_letter = get_column_letter(r_col_idx)
                     r_key_rng = f"'{escaped_right}'!${r_key_letter}${r_hdr_row + 1}:${r_key_letter}${r_max_row}"
@@ -1179,16 +1341,29 @@ def xlookup_join_workbooks(
                     )
                     dst_cell = left_ws.cell(r, dest_col, value=formula)
                     _clone_cell_style(proto_data, dst_cell)
+                    if is_ret_text_id:
+                        dst_cell.number_format = "@"
+                    elif ret_nf and ret_nf != "@":
+                        dst_cell.number_format = ret_nf
+                    elif dst_cell.number_format == "@":
+                        dst_cell.number_format = "General"
                 else:
                     val = match_record[r_col_idx] if match_record is not None else not_found_value
                     dst_cell = left_ws.cell(r, dest_col)
                     _clone_cell_style(proto_data, dst_cell)
-                    if is_id and val is not None and val != not_found_value:
+                    if is_ret_text_id and val is not None and val != not_found_value:
                         dst_cell.value = sanitize_xml_string(_normalize_identifier_value(val, is_phone=False))
                         dst_cell.data_type = "s"
                         dst_cell.number_format = "@"
                     else:
                         dst_cell.value = sanitize_xml_string(val) if isinstance(val, str) else val
+                        if isinstance(val, str) and val.startswith("0") and len(val) > 1 and val.isdigit():
+                            dst_cell.data_type = "s"
+                            dst_cell.number_format = "@"
+                        elif ret_nf and ret_nf != "@":
+                            dst_cell.number_format = ret_nf
+                        elif dst_cell.number_format == "@":
+                            dst_cell.number_format = "General"
 
         _auto_fit_worksheet_columns(left_ws, header_row=l_hdr_row)
         apply_worksheet_print_setup(left_ws, print_title_header_row=l_hdr_row)
@@ -1262,23 +1437,20 @@ def split_workbook_by_column(
 
         if use_streaming:
             row_iter = src_ws.iter_rows(values_only=True)
-            prefix_rows: List[List[Any]] = []
-            header_vals: List[Any] = []
-            for idx, raw_row in enumerate(row_iter, start=1):
-                vals = list(raw_row)
-                prefix_rows.append(vals)
-                if sum(1 for v in vals if v is not None and str(v).strip() != "") >= 2 or idx >= 15:
-                    header_vals = vals
-                    break
-            if not header_vals and prefix_rows:
-                header_vals = prefix_rows[-1]
+            hdr_idx, header_vals, scanned_rows = _scan_streaming_header(row_iter, scan_limit=15)
+            prefix_rows: List[List[Any]] = [r_list for r_i, r_list in scanned_rows if r_i <= hdr_idx]
             headers = [str(v).strip() if v is not None else "" for v in header_vals]
-            hdr_map = {h.lower(): i + 1 for i, h in enumerate(headers) if h}
-            sc_low = split_col.strip().lower()
-            split_idx = hdr_map[sc_low] if sc_low in hdr_map else column_index_from_string(split_col.strip().upper())
+            max_col = max([len(headers), *(len(r) for _, r in scanned_rows), 1])
+            split_idx = _resolve_column_index_from_headers(
+                split_col, headers, max_col=max_col, sheet_title=src_ws.title
+            )
 
             grouped_rows: Dict[str, List[List[Any]]] = {}
-            for raw_row in row_iter:
+            data_row_stream = itertools.chain(
+                (r_list for r_i, r_list in scanned_rows if r_i > hdr_idx),
+                row_iter,
+            )
+            for raw_row in data_row_stream:
                 vals = list(raw_row)
                 if all(v is None or str(v).strip() == "" for v in vals):
                     continue
@@ -1444,142 +1616,151 @@ def diff_workbooks_visual(
 
     wb1 = openpyxl.load_workbook(str(src_v1), data_only=False)
     wb2 = openpyxl.load_workbook(str(src_v2), data_only=False)
+    try:
+        target_sheets = list(sheets) if sheets else list(wb2.sheetnames)
+        changes: List[Dict[str, Any]] = []
+        sheet_summaries: List[Dict[str, int]] = []
+        modified_cells = 0
+        added_cells = 0
+        removed_cells = 0
 
-    target_sheets = list(sheets) if sheets else list(wb2.sheetnames)
-    changes: List[Dict[str, Any]] = []
-    sheet_summaries: List[Dict[str, int]] = []
-    modified_cells = 0
-    added_cells = 0
-    removed_cells = 0
+        for s_name in target_sheets:
+            if s_name == "_Diff_Summary":
+                continue
+            if s_name not in wb2.sheetnames:
+                continue
+            ws2 = wb2[s_name]
+            ws1 = wb1[s_name] if s_name in wb1.sheetnames else None
 
-    for s_name in target_sheets:
-        if s_name == "_Diff_Summary":
-            continue
-        if s_name not in wb2.sheetnames:
-            continue
-        ws2 = wb2[s_name]
-        ws1 = wb1[s_name] if s_name in wb1.sheetnames else None
+            s_mod = 0
+            s_add = 0
+            s_rem = 0
+            max_r = max(ws2.max_row or 1, (ws1.max_row or 1) if ws1 else 1)
+            max_c = max(ws2.max_column or 1, (ws1.max_column or 1) if ws1 else 1)
 
-        s_mod = 0
-        s_add = 0
-        s_rem = 0
-        max_r = max(ws2.max_row or 1, (ws1.max_row or 1) if ws1 else 1)
-        max_c = max(ws2.max_column or 1, (ws1.max_column or 1) if ws1 else 1)
+            for r in range(1, max_r + 1):
+                for c in range(1, max_c + 1):
+                    val1 = ws1.cell(r, c).value if ws1 else None
+                    val2 = ws2.cell(r, c).value
+                    if _values_equal(val1, val2):
+                        continue
 
-        for r in range(1, max_r + 1):
-            for c in range(1, max_c + 1):
-                val1 = ws1.cell(r, c).value if ws1 else None
-                val2 = ws2.cell(r, c).value
-                if _values_equal(val1, val2):
-                    continue
+                    coord = f"{get_column_letter(c)}{r}"
+                    cell2 = ws2.cell(r, c)
+                    if val1 is None or str(val1).strip() == "":
+                        kind = "ADDED"
+                        cell2.fill = _DIFF_ADDED_FILL
+                        cell2.font = _DIFF_ADDED_FONT
+                        cell2.comment = Comment("Added in v2 (was empty in v1)", "Antigravity Diff")
+                        added_cells += 1
+                        s_add += 1
+                    elif val2 is None or str(val2).strip() == "":
+                        kind = "REMOVED"
+                        cell2.fill = _DIFF_REMOVED_FILL
+                        cell2.font = _DIFF_REMOVED_FONT
+                        cell2.comment = Comment(f"Removed in v2 (v1 was: {val1})", "Antigravity Diff")
+                        removed_cells += 1
+                        s_rem += 1
+                    else:
+                        kind = "MODIFIED"
+                        cell2.fill = _DIFF_MODIFIED_FILL
+                        cell2.font = _DIFF_MODIFIED_FONT
+                        cell2.comment = Comment(f"v1: {val1}\nv2: {val2}", "Antigravity Diff")
+                        modified_cells += 1
+                        s_mod += 1
 
-                coord = f"{get_column_letter(c)}{r}"
-                cell2 = ws2.cell(r, c)
-                if val1 is None or str(val1).strip() == "":
-                    kind = "ADDED"
-                    cell2.fill = _DIFF_ADDED_FILL
-                    cell2.font = _DIFF_ADDED_FONT
-                    cell2.comment = Comment("Added in v2 (was empty in v1)", "Antigravity Diff")
-                    added_cells += 1
-                    s_add += 1
-                elif val2 is None or str(val2).strip() == "":
-                    kind = "REMOVED"
-                    cell2.fill = _DIFF_REMOVED_FILL
-                    cell2.font = _DIFF_REMOVED_FONT
-                    cell2.comment = Comment(f"Removed in v2 (v1 was: {val1})", "Antigravity Diff")
-                    removed_cells += 1
-                    s_rem += 1
-                else:
-                    kind = "MODIFIED"
-                    cell2.fill = _DIFF_MODIFIED_FILL
-                    cell2.font = _DIFF_MODIFIED_FONT
-                    cell2.comment = Comment(f"v1: {val1}\nv2: {val2}", "Antigravity Diff")
-                    modified_cells += 1
-                    s_mod += 1
+                    changes.append(
+                        {
+                            "sheet": s_name,
+                            "cell": coord,
+                            "type": kind,
+                            "v1": "" if val1 is None else str(val1),
+                            "v2": "" if val2 is None else str(val2),
+                        }
+                    )
 
+            sheet_summaries.append(
+                {"sheet": s_name, "modified": s_mod, "added": s_add, "removed": s_rem}
+            )
+
+        # Check sheets completely deleted from v1
+        for s_name in wb1.sheetnames:
+            if s_name not in wb2.sheetnames and (not sheets or s_name in sheets):
                 changes.append(
                     {
                         "sheet": s_name,
-                        "cell": coord,
-                        "type": kind,
-                        "v1": "" if val1 is None else str(val1),
-                        "v2": "" if val2 is None else str(val2),
+                        "cell": "ALL",
+                        "type": "REMOVED_SHEET",
+                        "v1": f"Sheet '{s_name}' existed",
+                        "v2": "(Deleted in v2)",
                     }
                 )
 
-        sheet_summaries.append(
-            {"sheet": s_name, "modified": s_mod, "added": s_add, "removed": s_rem}
+        # Build _Diff_Summary sheet at index 0
+        if "_Diff_Summary" in wb2.sheetnames:
+            del wb2["_Diff_Summary"]
+        sum_ws = wb2.create_sheet(title="_Diff_Summary", index=0)
+        sum_ws["A1"] = "BÁO CÁO ĐỐI CHIẾU EXCEL DIFF (v1 -> v2)"
+        sum_ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="1E3A5F")
+        sum_ws["A2"] = (
+            f"Modified: {modified_cells} | Added: {added_cells} | Removed: {removed_cells} | "
+            f"Total Diffs: {len(changes)}"
         )
+        sum_ws["A2"].font = Font(name="Calibri", size=10, bold=True, color="334155")
 
-    # Check sheets completely deleted from v1
-    for s_name in wb1.sheetnames:
-        if s_name not in wb2.sheetnames and (not sheets or s_name in sheets):
-            changes.append(
-                {
-                    "sheet": s_name,
-                    "cell": "ALL",
-                    "type": "REMOVED_SHEET",
-                    "v1": f"Sheet '{s_name}' existed",
-                    "v2": "(Deleted in v2)",
-                }
-            )
+        hdr_row = 4
+        headers = ["Sheet", "Cell", "Loại thay đổi", "Giá trị cũ (v1)", "Giá trị mới (v2)"]
+        for idx, h in enumerate(headers, start=1):
+            hc = sum_ws.cell(hdr_row, idx, value=h)
+            hc.fill = _HEADER_FILL
+            hc.font = _HEADER_FONT
+            hc.border = _HEADER_BORDER
+            hc.alignment = Alignment(horizontal="center", vertical="center")
 
-    # Build _Diff_Summary sheet at index 0
-    if "_Diff_Summary" in wb2.sheetnames:
-        del wb2["_Diff_Summary"]
-    sum_ws = wb2.create_sheet(title="_Diff_Summary", index=0)
-    sum_ws["A1"] = "BÁO CÁO ĐỐI CHIẾU EXCEL DIFF (v1 -> v2)"
-    sum_ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="1E3A5F")
-    sum_ws["A2"] = (
-        f"Modified: {modified_cells} | Added: {added_cells} | Removed: {removed_cells} | "
-        f"Total Diffs: {len(changes)}"
-    )
-    sum_ws["A2"].font = Font(name="Calibri", size=10, bold=True, color="334155")
+        for offset, item in enumerate(changes[:2000], start=1):
+            r = hdr_row + offset
+            sum_ws.cell(r, 1, value=item["sheet"]).border = _CELL_BORDER
+            cell_ref = sum_ws.cell(r, 2)
+            if item["cell"] != "ALL" and item["sheet"] in wb2.sheetnames:
+                esc = item["sheet"].replace("'", "''")
+                cell_ref.value = f'=HYPERLINK("#\'{esc}\'!{item["cell"]}", "{item["cell"]}")'
+                cell_ref.font = Font(name="Calibri", size=11, underline="single", color="1D4ED8")
+            else:
+                cell_ref.value = item["cell"]
+            cell_ref.border = _CELL_BORDER
 
-    hdr_row = 4
-    headers = ["Sheet", "Cell", "Loại thay đổi", "Giá trị cũ (v1)", "Giá trị mới (v2)"]
-    for idx, h in enumerate(headers, start=1):
-        hc = sum_ws.cell(hdr_row, idx, value=h)
-        hc.fill = _HEADER_FILL
-        hc.font = _HEADER_FONT
-        hc.border = _HEADER_BORDER
-        hc.alignment = Alignment(horizontal="center", vertical="center")
+            kind_cell = sum_ws.cell(r, 3, value=item["type"])
+            kind_cell.border = _CELL_BORDER
+            if item["type"] == "MODIFIED":
+                kind_cell.fill = _DIFF_MODIFIED_FILL
+                kind_cell.font = _DIFF_MODIFIED_FONT
+            elif item["type"] == "ADDED":
+                kind_cell.fill = _DIFF_ADDED_FILL
+                kind_cell.font = _DIFF_ADDED_FONT
+            else:
+                kind_cell.fill = _DIFF_REMOVED_FILL
+                kind_cell.font = _DIFF_REMOVED_FONT
 
-    for offset, item in enumerate(changes[:2000], start=1):
-        r = hdr_row + offset
-        sum_ws.cell(r, 1, value=item["sheet"]).border = _CELL_BORDER
-        cell_ref = sum_ws.cell(r, 2)
-        if item["cell"] != "ALL" and item["sheet"] in wb2.sheetnames:
-            esc = item["sheet"].replace("'", "''")
-            cell_ref.value = f'=HYPERLINK("#\'{esc}\'!{item["cell"]}", "{item["cell"]}")'
-            cell_ref.font = Font(name="Calibri", size=11, underline="single", color="1D4ED8")
-        else:
-            cell_ref.value = item["cell"]
-        cell_ref.border = _CELL_BORDER
+            v1_c = sum_ws.cell(r, 4, value=sanitize_xml_string(item["v1"]))
+            v1_c.border = _CELL_BORDER
+            v1_c.number_format = "@"
+            v2_c = sum_ws.cell(r, 5, value=sanitize_xml_string(item["v2"]))
+            v2_c.border = _CELL_BORDER
+            v2_c.number_format = "@"
 
-        kind_cell = sum_ws.cell(r, 3, value=item["type"])
-        kind_cell.border = _CELL_BORDER
-        if item["type"] == "MODIFIED":
-            kind_cell.fill = _DIFF_MODIFIED_FILL
-            kind_cell.font = _DIFF_MODIFIED_FONT
-        elif item["type"] == "ADDED":
-            kind_cell.fill = _DIFF_ADDED_FILL
-            kind_cell.font = _DIFF_ADDED_FONT
-        else:
-            kind_cell.fill = _DIFF_REMOVED_FILL
-            kind_cell.font = _DIFF_REMOVED_FONT
-
-        v1_c = sum_ws.cell(r, 4, value=sanitize_xml_string(item["v1"]))
-        v1_c.border = _CELL_BORDER
-        v1_c.number_format = "@"
-        v2_c = sum_ws.cell(r, 5, value=sanitize_xml_string(item["v2"]))
-        v2_c.border = _CELL_BORDER
-        v2_c.number_format = "@"
-
-    _auto_fit_worksheet_columns(sum_ws, header_row=hdr_row)
-    sum_ws.freeze_panes = "A5"
-    apply_worksheet_print_setup(sum_ws, orientation="landscape", print_title_header_row=hdr_row)
-    wb2.save(str(dst))
+        _auto_fit_worksheet_columns(sum_ws, header_row=hdr_row)
+        sum_ws.freeze_panes = "A5"
+        apply_worksheet_print_setup(sum_ws, orientation="landscape", print_title_header_row=hdr_row)
+        wb2.save(str(dst))
+    finally:
+        try:
+            wb1.close()
+        except Exception:
+            pass
+        try:
+            wb2.close()
+        except Exception:
+            pass
 
     return {
         "ok": True,

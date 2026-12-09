@@ -22,19 +22,44 @@ import datetime
 import os
 import re
 import zipfile
-import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+try:
+    from lxml import etree as _LET  # type: ignore
+
+    _SECURE_XML_PARSER = _LET.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        dtd_validation=False,
+        load_dtd=False,
+    )
+except ImportError:
+    _LET = None  # type: ignore
+    _SECURE_XML_PARSER = None
+
+import xml.etree.ElementTree as _STD_ET
 
 
 DANGEROUS_FORMULA_RE = re.compile(
     r"^[=+\-@].*?(cmd|powershell|mshta|cscript|wscript|rundll32|certutil|bitsadmin|"
     r"regsvr32|curl|wget|bash|sh|calc|iex|invoke-|webservice|hyperlink\s*\(.*?://)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.DOTALL,
 )
 
 PE_HEADER = b"MZ"
 DTD_ENTITY_RE = re.compile(r"<!ENTITY|<!DOCTYPE[^>]+SYSTEM|<!DOCTYPE[^>]+PUBLIC", re.IGNORECASE)
+_ZIP_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _safe_parse_xml(xml_bytes: bytes) -> Any:
+    """Parse XML bytes safely without resolving DTD/external entities."""
+    if _LET is not None and _SECURE_XML_PARSER is not None:
+        return _LET.fromstring(xml_bytes, parser=_SECURE_XML_PARSER)
+    raw_text = xml_bytes.decode("utf-8", errors="ignore")
+    if DTD_ENTITY_RE.search(raw_text) or "<!DOCTYPE" in raw_text.upper():
+        raise ValueError("Unsafe DTD/ENTITY declaration rejected prior to XML parsing.")
+    return _STD_ET.fromstring(xml_bytes)
 
 
 @dataclass
@@ -142,9 +167,16 @@ class DocumentSecurityAuditor:
                 namelist = zf.namelist()
                 report.metrics["total_zip_entries"] = len(namelist)
 
-                # 1. ERR_SEC_005: Zip Slip Detection
+                # 1. ERR_SEC_005: Zip Slip Detection (including Windows drive prefixes)
                 for name in namelist:
-                    if ".." in name or name.startswith("/") or name.startswith("\\"):
+                    norm_zip_name = name.replace("\\", "/")
+                    parts = [p for p in norm_zip_name.split("/") if p]
+                    if (
+                        ".." in parts
+                        or name.startswith("/")
+                        or name.startswith("\\")
+                        or bool(_ZIP_DRIVE_RE.match(name))
+                    ):
                         report.findings["confirmed"].append(
                             SecurityFinding(
                                 id=self._next_id(),
@@ -160,7 +192,29 @@ class DocumentSecurityAuditor:
                             ).to_dict()
                         )
 
-                # 2. ERR_SEC_001: Macro & Executable Detection
+                # 2. ERR_SEC_005: XXE / DTD Detection BEFORE any XML parsing
+                xxe_entries: Set[str] = set()
+                for n in namelist:
+                    if n.endswith(".xml") or n.endswith(".rels"):
+                        raw_xml = zf.read(n)
+                        if DTD_ENTITY_RE.search(raw_xml.decode("utf-8", errors="ignore")):
+                            xxe_entries.add(n)
+                            report.findings["confirmed"].append(
+                                SecurityFinding(
+                                    id=self._next_id(),
+                                    title="XML External Entity (XXE) / DTD Declaration Detected",
+                                    severity="CRITICAL",
+                                    invariant_code="ERR_SEC_005",
+                                    attack_class="XML External Entity Injection",
+                                    file=file_path,
+                                    location=n,
+                                    evidence=f"XML entry '{n}' declares custom DTD or external entities.",
+                                    fix_proposal="Strip DTD declarations and use defused XML parser.",
+                                    status="confirmed",
+                                ).to_dict()
+                            )
+
+                # 3. ERR_SEC_001: Macro & Executable Detection
                 macro_files = [n for n in namelist if re.search(r"vbaProject\.bin|vbaData\.xml|macrosheet", n, re.I)]
                 if macro_files:
                     is_macro_ext = ext in (".docm", ".xlsm", ".pptm")
@@ -197,12 +251,16 @@ class DocumentSecurityAuditor:
                         ).to_dict()
                     )
 
-                # 3. ERR_SEC_003: Dangerous OLE Packages / Binary Embeddings
+                # 4. ERR_SEC_003: Dangerous OLE Packages / Binary Embeddings
                 ole_files = [n for n in namelist if re.search(r"embeddings/oleObject|embeddings/.*?\.(bin|exe|bat|vbs|ps1|dll)", n, re.I)]
                 for ole_name in ole_files:
                     try:
-                        header = zf.read(ole_name)[:256]
-                        if header.startswith(PE_HEADER) or b"This program cannot be run in DOS mode" in header:
+                        ole_bytes = zf.read(ole_name)
+                        if (
+                            ole_bytes.startswith(PE_HEADER)
+                            or b"MZ" in ole_bytes[:2048]
+                            or b"This program cannot be run in DOS mode" in ole_bytes
+                        ):
                             report.findings["confirmed"].append(
                                 SecurityFinding(
                                     id=self._next_id(),
@@ -227,42 +285,37 @@ class DocumentSecurityAuditor:
                                     attack_class="Untrusted Embedded Object",
                                     file=file_path,
                                     location=ole_name,
-                                    evidence=f"Document contains embedded OLE object ({len(header)} bytes examined).",
+                                    evidence=f"Document contains embedded OLE object ({len(ole_bytes)} bytes examined).",
                                     fix_proposal="",
                                     status="needs_validation",
                                     unresolved_fact="Whether the embedded OLE object serves a valid business purpose or contains encapsulated active content.",
                                     validation_plan="Extract and inspect OLE object with olevba or binary disassembler.",
                                 ).to_dict()
                             )
-                    except Exception:
-                        pass
+                    except Exception as ole_exc:
+                        report.findings["needs_validation"].append(
+                            SecurityFinding(
+                                id=self._next_id(),
+                                title="OLE Stream Read Error During Security Scan",
+                                severity="INFO",
+                                invariant_code="ERR_SEC_003",
+                                attack_class="Untrusted Embedded Object",
+                                file=file_path,
+                                location=ole_name,
+                                evidence=str(ole_exc),
+                                fix_proposal="",
+                                status="needs_validation",
+                                unresolved_fact="Unable to read OLE entry to rule out embedded executable content.",
+                                validation_plan="Inspect archive member integrity.",
+                            ).to_dict()
+                        )
 
-                # 4. ERR_SEC_002: Formula Injection in Excel
+                # 5. ERR_SEC_002: Formula Injection in Excel
                 if ext in (".xlsx", ".xlsm"):
-                    self._check_excel_formulas_in_zip(zf, namelist, file_path, report)
+                    self._check_excel_formulas_in_zip(zf, namelist, file_path, report, skip_entries=xxe_entries)
 
-                # 5. ERR_SEC_004: PII & Hidden Metadata
-                self._check_openxml_metadata_in_zip(zf, namelist, file_path, report)
-
-                # 6. ERR_SEC_005: XXE in internal XML streams
-                for n in namelist:
-                    if n.endswith(".xml") or n.endswith(".rels"):
-                        raw_xml = zf.read(n)
-                        if DTD_ENTITY_RE.search(raw_xml.decode("utf-8", errors="ignore")):
-                            report.findings["confirmed"].append(
-                                SecurityFinding(
-                                    id=self._next_id(),
-                                    title="XML External Entity (XXE) / DTD Declaration Detected",
-                                    severity="CRITICAL",
-                                    invariant_code="ERR_SEC_005",
-                                    attack_class="XML External Entity Injection",
-                                    file=file_path,
-                                    location=n,
-                                    evidence=f"XML entry '{n}' declares custom DTD or external entities.",
-                                    fix_proposal="Strip DTD declarations and use defusedxml parser.",
-                                    status="confirmed",
-                                ).to_dict()
-                            )
+                # 6. ERR_SEC_004: PII & Hidden Metadata
+                self._check_openxml_metadata_in_zip(zf, namelist, file_path, report, skip_entries=xxe_entries)
 
         except zipfile.BadZipFile:
             report.findings["confirmed"].append(
@@ -281,25 +334,51 @@ class DocumentSecurityAuditor:
             )
 
     def _check_excel_formulas_in_zip(
-        self, zf: zipfile.ZipFile, namelist: List[str], file_path: str, report: SecurityAuditReport
+        self,
+        zf: zipfile.ZipFile,
+        namelist: List[str],
+        file_path: str,
+        report: SecurityAuditReport,
+        *,
+        skip_entries: Optional[Set[str]] = None,
     ) -> None:
         """Scan worksheet XML for active DDE / formula injection."""
         sheet_files = [n for n in namelist if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
         formula_vulns = []
+        skipped = skip_entries or set()
 
         for sname in sheet_files:
+            if sname in skipped:
+                continue
             try:
                 xml_data = zf.read(sname)
-                root = ET.fromstring(xml_data)
+                root = _safe_parse_xml(xml_data)
                 # Look for <f> tags (formulas)
                 for f_elem in root.iter():
-                    if f_elem.tag.endswith("f") and f_elem.text:
+                    if isinstance(f_elem.tag, str) and f_elem.tag.endswith("f") and f_elem.text:
                         f_text = f_elem.text.strip()
+                        if f_text.startswith("'"):
+                            continue
                         norm_f = f_text if f_text.startswith(("=", "+", "-", "@")) else ("=" + f_text)
                         if DANGEROUS_FORMULA_RE.search(norm_f):
                             formula_vulns.append((sname, f_text))
-            except Exception:
-                pass
+            except Exception as xml_exc:
+                report.findings["needs_validation"].append(
+                    SecurityFinding(
+                        id=self._next_id(),
+                        title="Worksheet XML Parse Error During Formula Scan",
+                        severity="INFO",
+                        invariant_code="ERR_SEC_002",
+                        attack_class="Formula Injection (CSV/Excel DDE)",
+                        file=file_path,
+                        location=sname,
+                        evidence=str(xml_exc),
+                        fix_proposal="",
+                        status="needs_validation",
+                        unresolved_fact="Whether malformed worksheet XML conceals formula injection.",
+                        validation_plan="Inspect worksheet XML directly.",
+                    ).to_dict()
+                )
 
         if formula_vulns:
             evidence_str = "; ".join([f"{loc}: {formula}" for loc, formula in formula_vulns[:5]])
@@ -335,17 +414,26 @@ class DocumentSecurityAuditor:
             )
 
     def _check_openxml_metadata_in_zip(
-        self, zf: zipfile.ZipFile, namelist: List[str], file_path: str, report: SecurityAuditReport
+        self,
+        zf: zipfile.ZipFile,
+        namelist: List[str],
+        file_path: str,
+        report: SecurityAuditReport,
+        *,
+        skip_entries: Optional[Set[str]] = None,
     ) -> None:
         """Scan OpenXML properties for PII and hidden worksheets."""
         pii_elements = []
+        skipped = skip_entries or set()
 
         # 1. docProps/core.xml (Author / Creator)
-        if "docProps/core.xml" in namelist:
+        if "docProps/core.xml" in namelist and "docProps/core.xml" not in skipped:
             try:
                 core_xml = zf.read("docProps/core.xml")
-                root = ET.fromstring(core_xml)
+                root = _safe_parse_xml(core_xml)
                 for elem in root.iter():
+                    if not isinstance(elem.tag, str):
+                        continue
                     tag = elem.tag.lower()
                     if ("creator" in tag or "lastmodifiedby" in tag) and elem.text:
                         val = elem.text.strip()
@@ -355,12 +443,12 @@ class DocumentSecurityAuditor:
                 pass
 
         # 2. xl/workbook.xml (Hidden & veryHidden sheets)
-        if "xl/workbook.xml" in namelist:
+        if "xl/workbook.xml" in namelist and "xl/workbook.xml" not in skipped:
             try:
                 wb_xml = zf.read("xl/workbook.xml")
-                root = ET.fromstring(wb_xml)
+                root = _safe_parse_xml(wb_xml)
                 for elem in root.iter():
-                    if elem.tag.endswith("sheet"):
+                    if isinstance(elem.tag, str) and elem.tag.endswith("sheet"):
                         state = elem.attrib.get("state", "").lower()
                         name = elem.attrib.get("name", "Unknown")
                         if state in ("hidden", "veryhidden"):
@@ -457,18 +545,44 @@ class DocumentSecurityAuditor:
             )
 
     def _audit_pdf(self, file_path: str, report: SecurityAuditReport) -> None:
-        """Scan PDF streams for /Launch actions, embedded JS, and uninspected attachments."""
+        """Scan PDF raw bytes and decompressed /ObjStm xrefs for /Launch, /JS, and /EmbeddedFiles."""
         try:
             with open(file_path, "rb") as f:
                 content = f.read()
 
-            suspicious_actions = []
-            if b"/Launch" in content:
-                suspicious_actions.append("/Launch (Command Execution Action)")
-            if b"/JavaScript" in content or b"/JS " in content:
-                suspicious_actions.append("/JavaScript Action")
-            if b"/EmbeddedFiles" in content:
-                suspicious_actions.append("/EmbeddedFiles (Embedded Attachment)")
+            hits: Set[str] = set()
+            if re.search(rb"/Launch(?![A-Za-z0-9_])", content):
+                hits.add("/Launch (Command Execution Action)")
+            if re.search(rb"/JavaScript(?![A-Za-z0-9_])", content) or re.search(rb"/JS(?![A-Za-z0-9_])", content):
+                hits.add("/JavaScript Action")
+            if re.search(rb"/EmbeddedFiles(?![A-Za-z0-9_])", content):
+                hits.add("/EmbeddedFiles (Embedded Attachment)")
+
+            # Decompress /ObjStm and inspect all xref dictionaries via PyMuPDF
+            try:
+                import pymupdf as fitz  # type: ignore
+
+                doc = fitz.open(file_path)
+                try:
+                    if doc.embfile_count() > 0:
+                        hits.add("/EmbeddedFiles (Embedded Attachment)")
+                    for xref in range(1, doc.xref_length()):
+                        try:
+                            obj_str = doc.xref_object(xref, compressed=False)
+                        except Exception:
+                            continue
+                        if re.search(r"/Launch(?![A-Za-z0-9_])", obj_str):
+                            hits.add("/Launch (Command Execution Action)")
+                        if re.search(r"/(?:JavaScript|JS)(?![A-Za-z0-9_])", obj_str):
+                            hits.add("/JavaScript Action")
+                        if re.search(r"/EmbeddedFiles(?![A-Za-z0-9_])", obj_str):
+                            hits.add("/EmbeddedFiles (Embedded Attachment)")
+                finally:
+                    doc.close()
+            except Exception:
+                pass
+
+            suspicious_actions = sorted(hits)
 
             if suspicious_actions:
                 severity = "CRITICAL" if "/Launch" in str(suspicious_actions) else "HIGH"
@@ -558,7 +672,22 @@ class DocumentSecurityAuditor:
                     ).to_dict()
                 )
         except Exception as e:
-            pass
+            report.findings["needs_validation"].append(
+                SecurityFinding(
+                    id=self._next_id(),
+                    title="XML Read Error During XXE Scan",
+                    severity="INFO",
+                    invariant_code="ERR_SEC_005",
+                    attack_class="XML External Entity Injection",
+                    file=file_path,
+                    location="xml_reader",
+                    evidence=str(e),
+                    fix_proposal="",
+                    status="needs_validation",
+                    unresolved_fact="Unable to read XML/Draw.io file for DTD inspection.",
+                    validation_plan="Verify file permissions and encoding.",
+                ).to_dict()
+            )
 
     def _audit_generic(self, file_path: str, report: SecurityAuditReport) -> None:
         report.findings["rejected"].append(

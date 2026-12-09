@@ -97,36 +97,39 @@ def is_scanned_pdf(
         stats["reasons"].append(f"Failed to open PDF: {ex}")
         return False, stats
 
-    num_pages = min(len(doc), max_pages)
-    if num_pages == 0:
-        return False, stats
+    try:
+        num_pages = min(len(doc), max_pages)
+        if num_pages == 0:
+            stats["reasons"].append("PDF contains 0 pages")
+            return False, stats
 
-    total_chars = 0
-    total_raster_ratio = 0.0
+        total_chars = 0
+        total_raster_ratio = 0.0
 
-    for page_idx in range(num_pages):
-        page = doc[page_idx]
-        text = page.get_text().strip()
-        total_chars += len(text)
+        for page_idx in range(num_pages):
+            page = doc[page_idx]
+            text = page.get_text().strip()
+            total_chars += len(text)
 
-        p_rect = page.rect
-        page_area = max(1.0, p_rect.width * p_rect.height)
+            p_rect = page.rect
+            page_area = max(1.0, p_rect.width * p_rect.height)
 
-        # Calculate bounding area of raster images
-        img_info_list = page.get_images(full=True)
-        raster_area = 0.0
-        for img in img_info_list:
-            xref = img[0]
-            try:
-                # Get rects where this image is placed on the page
-                rects = page.get_image_rects(xref)
-                for r in rects:
-                    raster_area += r.width * r.height
-            except Exception:
-                pass
+            # Calculate bounding area of raster images
+            img_info_list = page.get_images(full=True)
+            raster_area = 0.0
+            for img in img_info_list:
+                xref = img[0]
+                try:
+                    rects = page.get_image_rects(xref)
+                    for r in rects:
+                        raster_area += r.width * r.height
+                except Exception:
+                    pass
 
-        ratio = min(1.0, raster_area / page_area)
-        total_raster_ratio += ratio
+            ratio = min(1.0, raster_area / page_area)
+            total_raster_ratio += ratio
+    finally:
+        doc.close()
 
     avg_chars = total_chars / num_pages
     avg_ratio = total_raster_ratio / num_pages
@@ -217,15 +220,24 @@ def detect_skew_angle(image: Any) -> float:
         gray = gray.resize((int(w * scale), int(h * scale)), Image.Resampling.BILINEAR)
 
     arr = np.array(gray)
+    if arr.size == 0 or float(np.ptp(arr)) == 0.0:
+        return 0.0
+
     # Binarize with Otsu or median threshold
     thresh = np.median(arr)
     bin_arr = (arr < thresh).astype(np.uint8)
+    if not np.any(bin_arr) or np.all(bin_arr):
+        return 0.0
 
-    best_score = -1.0
+    # Baseline score at 0.0 degrees prevents returning -5.0 on ties
+    base_row_sums = np.sum(bin_arr * 255, axis=1)
+    best_score = float(np.var(base_row_sums))
     best_angle = 0.0
 
-    # Search in range [-10, +10] degrees in 0.5 steps
+    # Search in range [-5.0, +5.0] degrees in 0.5 steps
     for angle in np.arange(-5.0, 5.5, 0.5):
+        if abs(float(angle)) < 1e-6:
+            continue
         # Rotate binary array
         rot_img = Image.fromarray(bin_arr * 255).rotate(
             angle, resample=Image.Resampling.NEAREST, expand=False
@@ -233,7 +245,7 @@ def detect_skew_angle(image: Any) -> float:
         rot_arr = np.array(rot_img)
         # Profile variance along rows
         row_sums = np.sum(rot_arr, axis=1)
-        variance = np.var(row_sums)
+        variance = float(np.var(row_sums))
         if variance > best_score:
             best_score = variance
             best_angle = float(angle)
@@ -422,6 +434,9 @@ def _build_searchable_pdf(
     fontfile = _find_system_font(prefer_serif=False)
     fontname = "vnocr" if fontfile else "helv"
     scale = 72.0 / float(max(72, dpi))
+
+    if not page_images:
+        raise ValueError("Không thể tạo searchable PDF từ tài liệu 0 trang.")
 
     out_doc = pymupdf.open()
     total_text_items = 0
@@ -772,6 +787,8 @@ class VietnameseOcrPipeline:
             doc = pymupdf.open(input_path)
             try:
                 num_pages = len(doc)
+                if num_pages == 0:
+                    raise ValueError(f"Tệp PDF rỗng (0 trang), không thể thực hiện OCR: {input_path}")
                 if max_pages:
                     num_pages = min(num_pages, max_pages)
 
@@ -873,10 +890,10 @@ class VietnameseOcrPipeline:
                             p = out_doc.add_paragraph()
                             r = p.add_run(line_s)
                             apply_run_font(r, th.font_primary, th.body_size_pt)
-                    safe_save_docx(out_doc, output_path)
-                except Exception:
-                    with open(output_path, "w", encoding="utf-8") as f:
-                        f.write(combined_text)
+                    saved_docx = safe_save_docx(out_doc, output_path)
+                    result_summary["output_path"] = saved_docx
+                except Exception as exc:
+                    raise RuntimeError(f"Không thể xuất kết quả OCR sang DOCX ({output_path}): {exc}") from exc
             else:
                 with open(output_path, "w", encoding="utf-8") as f:
                     f.write(combined_text)

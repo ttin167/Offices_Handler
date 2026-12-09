@@ -14,12 +14,15 @@ import zipfile
 from typing import Any, Dict, List, Optional
 
 from .base import (
+    ALLOWED_CONVERT_EXTS,
     download_url_for,
     get_output_dir,
     read_json_body,
     resolve_body_file,
+    resolve_safe_output_path,
     resolve_workspace_file,
     router,
+    sanitize_target_ext,
     send_error,
     send_json,
 )
@@ -47,7 +50,15 @@ def handle_convert(handler: Any) -> None:
         send_json(handler, {"success": False, "error": f"Source file not found: {raw_src}"}, status=400)
         return
 
-    dest_ext = body.get("target_ext", ".docx")
+    try:
+        dest_ext = sanitize_target_ext(
+            body.get("target_ext"),
+            default_ext=".docx",
+            allowed_exts=ALLOWED_CONVERT_EXTS,
+        )
+    except ValueError as ex:
+        send_json(handler, {"success": False, "error": str(ex)}, status=400)
+        return
     pages = body.get("page_range")
     conv_theme = body.get("theme")
     conv_page_size = body.get("page_size")
@@ -110,16 +121,24 @@ def handle_batch_convert(handler: Any) -> None:
         send_error(handler, "Không tìm thấy tệp hợp lệ nào trong danh sách đầu vào.", status=400)
         return
 
-    dest_ext = str(body.get("target_ext") or ".docx").strip()
-    if not dest_ext.startswith("."):
-        dest_ext = f".{dest_ext}"
+    out_dir = get_output_dir()
+    try:
+        dest_ext = sanitize_target_ext(
+            body.get("target_ext"),
+            default_ext=".docx",
+            allowed_exts=ALLOWED_CONVERT_EXTS,
+        )
+        zip_name, zip_path = resolve_safe_output_path(
+            out_dir,
+            body.get("output_name"),
+            f"batch_converted_{int(time.time())}.zip",
+            required_ext=".zip",
+        )
+    except ValueError as ex:
+        send_error(handler, str(ex), status=400)
+        return
 
     t0 = time.time()
-    out_dir = get_output_dir()
-    zip_name = str(body.get("output_name") or f"batch_converted_{int(time.time())}.zip")
-    if not zip_name.lower().endswith(".zip"):
-        zip_name += ".zip"
-    zip_path = os.path.join(out_dir, zip_name)
 
     results: List[Dict[str, Any]] = []
     succeeded_paths: List[str] = []
@@ -332,10 +351,16 @@ def handle_pipeline_run_batch(handler: Any) -> None:
 
     t0 = time.time()
     out_dir = get_output_dir()
-    zip_name = str(body.get("output_name") or f"pipeline_batch_{int(time.time())}.zip")
-    if not zip_name.lower().endswith(".zip"):
-        zip_name += ".zip"
-    zip_path = os.path.join(out_dir, zip_name)
+    try:
+        zip_name, zip_path = resolve_safe_output_path(
+            out_dir,
+            body.get("output_name"),
+            f"pipeline_batch_{int(time.time())}.zip",
+            required_ext=".zip",
+        )
+    except ValueError as ex:
+        send_json(handler, {"success": False, "error": str(ex)}, status=400)
+        return
 
     results: List[Dict[str, Any]] = []
     produced_files: List[str] = []

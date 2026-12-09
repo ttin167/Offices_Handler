@@ -113,3 +113,34 @@ def test_stamp_business_badge_pdf(tmp_path: Path) -> None:
         assert "THANH" in txt or "Ngày" in txt
     finally:
         doc.close()
+
+
+def test_parse_page_ranges_malformed_and_non_monotonic_bookmarks(tmp_path: Path) -> None:
+    """Verifies converter-2-15."""
+    import pytest
+    from core.converter.pdf_toolkit import _parse_page_ranges
+
+    with pytest.raises(ValueError):
+        _parse_page_ranges("1-bad", total_pages=5)
+    with pytest.raises(ValueError):
+        _parse_page_ranges("2-", total_pages=5)
+
+    # Non-monotonic TOC pages [page 4, page 1, page 3] should partition cleanly without overlap
+    src = tmp_path / "non_mono.pdf"
+    _create_sample_pdf(src, pages=5, with_toc=False)
+    doc = fitz.open(str(src))
+    doc.set_toc([[1, "Phu Luc", 4], [1, "Mo Dau", 1], [1, "Noi Dung", 3]])
+    src_toc = tmp_path / "non_mono_toc.pdf"
+    doc.save(str(src_toc))
+    doc.close()
+
+    out_zip = tmp_path / "non_mono_split.zip"
+    res = split_pdf_by_bookmarks(str(src_toc), str(out_zip), level=1)
+    assert res["success"] is True
+    assert res["parts_count"] == 3
+    assert [(p["title"], p["pages"]) for p in res["parts"]] == [
+        ("Mo Dau", "1-2"),
+        ("Noi Dung", "3-3"),
+        ("Phu Luc", "4-5"),
+    ]
+

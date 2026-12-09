@@ -371,3 +371,109 @@ def test_p2_power_suite_streaming_and_split_temp_cleanup(tmp_path: Path, monkeyp
     assert res_split["total_files"] == 2
     assert list(staging_root.glob("antigravity_split_*")) == []
 
+
+def test_batch_d_xlsx_power_tools_streaming_pivot_xlookup_and_handles(tmp_path: Path, monkeypatch) -> None:
+    """Regression tests for xlsx-2-3, xlsx-2-7, xlsx-2-8, xlsx-2-11, and xlsx-2-13."""
+    # 1. xlsx-2-3 & xlsx-2-11: single-column streaming never drops rows 2-15; numeric & missing-header validation
+    single_col = tmp_path / "single_col.xlsx"
+    wb_sc = openpyxl.Workbook()
+    ws_sc = wb_sc.active
+    assert ws_sc is not None
+    ws_sc.append(["HoTen"])
+    for idx in range(1, 18):
+        ws_sc.append([f"  nguyen  van  {idx}  "])
+    wb_sc.save(str(single_col))
+    wb_sc.close()
+
+    sc_out = tmp_path / "single_col_clean.xlsx"
+    res_sc = clean_and_standardize_workbook(
+        str(single_col), output_path=str(sc_out), dedup_columns=["1"], streaming=True
+    )
+    assert res_sc["rows_processed"] == 17  # Rows 2-15 NOT dropped!
+    wb_scr = openpyxl.load_workbook(str(sc_out))
+    assert wb_scr.active.max_row == 18
+    assert wb_scr.active["A2"].value == "nguyen van 1"
+    wb_scr.close()
+
+    with pytest.raises(ValueError, match="not found"):
+        clean_and_standardize_workbook(
+            str(single_col), output_path=str(sc_out), dedup_columns=["AGE"], streaming=True
+        )
+
+    split_sc = tmp_path / "split_single.zip"
+    res_sp = split_workbook_by_column(str(single_col), split_col="1", output_path=str(split_sc), streaming=True)
+    assert res_sp["total_rows"] == 17
+
+    # 2. xlsx-2-7: AVERAGE/MAX pivot omits invalid share percentage column
+    piv_src = tmp_path / "piv_avg.xlsx"
+    wb_p = openpyxl.Workbook()
+    ws_p = wb_p.active
+    assert ws_p is not None
+    ws_p.append(["Dept", "Salary"])
+    ws_p.append(["IT", 1000])
+    ws_p.append(["IT", 2000])
+    ws_p.append(["HR", 1500])
+    wb_p.save(str(piv_src))
+    wb_p.close()
+
+    piv_avg_out = tmp_path / "piv_avg_out.xlsx"
+    build_pivot_summary_and_chart(str(piv_src), group_by_col="Dept", value_cols=["Salary"], agg_func="AVERAGE", output_path=str(piv_avg_out))
+    wb_pa = openpyxl.load_workbook(str(piv_avg_out), data_only=False)
+    ws_pa = wb_pa["Pivot_Summary"]
+    hdrs_pa = [ws_pa.cell(4, c).value for c in range(1, ws_pa.max_column + 1)]
+    assert "Tỷ trọng (%)" not in hdrs_pa
+    wb_pa.close()
+
+    # 3. xlsx-2-8: xlookup_join_workbooks formula_mode='formula' preserves numeric format, evaluates right formulas, aligns key type
+    left_p = tmp_path / "join_l.xlsx"
+    right_p = tmp_path / "join_r.xlsx"
+    wb_l = openpyxl.Workbook()
+    wl = wb_l.active
+    assert wl is not None
+    wl.append(["MaNV", "Dept"])
+    wl.append(["101", "IT"])
+    wl["A2"].number_format = "@"
+    wb_l.save(str(left_p))
+    wb_l.close()
+
+    wb_r = openpyxl.Workbook()
+    wr = wb_r.active
+    assert wr is not None
+    wr.append(["Code", "Base", "Luong"])
+    wr.append([101, 500, "=B2*10"])  # numeric key 101 + uncached formula Luong
+    wr["C2"].number_format = "#,##0"
+    wb_r.save(str(right_p))
+    wb_r.close()
+
+    join_out = tmp_path / "join_live_out.xlsx"
+    res_j = xlookup_join_workbooks(
+        left_path=str(left_p),
+        right_path=str(right_p),
+        left_key="MaNV",
+        right_key="Code",
+        return_cols=["Luong"],
+        output_path=str(join_out),
+        formula_mode="formula",
+    )
+    assert res_j["ok"] is True
+
+    wb_jf = openpyxl.load_workbook(str(join_out), data_only=False)
+    # Joined numeric/formula column must NOT inherit '@' from key column!
+    assert wb_jf.active["C2"].number_format != "@"
+    assert wb_jf["_Lookup_Ref"]["A2"].number_format == "@"
+    assert wb_jf["_Lookup_Ref"]["C2"].value == 5000
+    wb_jf.close()
+
+    wb_jv = openpyxl.load_workbook(str(join_out), data_only=True)
+    assert wb_jv.active["C2"].value == 5000
+    wb_jv.close()
+
+    # 4. xlsx-2-13: Windows file handle closed on errors in transform/pivot/diff
+    with pytest.raises(ValueError):
+        transform_workbook_columns(str(left_p), mode="merge_columns", source_columns=["MissingCol"])
+    os.remove(left_p)  # Fails on Windows if handle leaked
+
+    with pytest.raises(ValueError):
+        build_pivot_summary_and_chart(str(piv_src), group_by_col="NoSuchCol")
+    os.remove(piv_src)  # Fails on Windows if handle leaked
+

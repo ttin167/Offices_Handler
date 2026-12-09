@@ -226,6 +226,36 @@ Dưới đây là bảng số liệu tài chính quý 1:
         self.assertTrue(os.path.exists(out_path))
         self.assertGreater(elapsed, 0.0)
 
+    def test_md_tables_preserve_dash_and_blank_data_rows(self):
+        """Verifies converter-2-12: data rows containing '-' or empty cells are never dropped."""
+        md_content = """# Data Rows Edge Cases
+
+| Item | Note |
+| --- | --- |
+| Row1 | - |
+|  |  |
+| - | -- |
+"""
+        md_path = os.path.join(self.dpath, "dashes.md")
+        with open(md_path, "w", encoding="utf-8") as f:
+            f.write(md_content)
+
+        xlsx_path = os.path.join(self.dpath, "dashes.xlsx")
+        ok, res_path, count = extract_md_tables_to_xlsx(md_path, xlsx_path)
+        self.assertTrue(ok)
+        self.assertEqual(count, 1)
+
+        wb = openpyxl.load_workbook(res_path)
+        ws = wb.active
+        self.assertEqual(ws.max_row, 4)  # Header + 3 data rows
+        self.assertEqual(ws.cell(2, 1).value, "Row1")
+        # Single '-' is converted by accounting number parser (0) or preserved as '-'; '--' remains text
+        self.assertIn(ws.cell(2, 2).value, (0, "-"))
+        self.assertIn(ws.cell(4, 1).value, (0, "-"))
+        self.assertEqual(ws.cell(4, 2).value, "--")
+        wb.close()
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -210,6 +210,8 @@ def execute_pdf_crypto_sign_and_pdfa(args: Dict[str, Any]) -> Dict[str, Any]:
 
     src = os.path.abspath(args["file_path"])
     mode = str(args.get("mode", "both")).strip().lower()
+    if mode not in ("crypto_sign", "pdfa", "both"):
+        raise ValueError(f"Unsupported pdf_crypto_sign_and_pdfa mode: '{mode}'. Expected 'crypto_sign', 'pdfa', or 'both'.")
     out_path = args.get("output_path")
     if not out_path:
         out_path = f"{os.path.splitext(src)[0]}_archival_signed.pdf"
@@ -217,43 +219,53 @@ def execute_pdf_crypto_sign_and_pdfa(args: Dict[str, Any]) -> Dict[str, Any]:
 
     res: Dict[str, Any] = {"success": True, "mode": mode}
     curr_in = src
-    tmp_signed = None
+    tmp_pdfa: Optional[str] = None
 
     try:
-        if mode in ("crypto_sign", "both"):
-            target_sig_out = out_path if mode == "crypto_sign" else f"{os.path.splitext(out_path)[0]}__tmp_sig.pdf"
+        # Convert to PDF/A BEFORE cryptographic signing in 'both' mode so PDF/A
+        # object normalization does not invalidate the signed /ByteRange digest.
+        if mode in ("pdfa", "both"):
+            target_pdfa_out = out_path if mode == "pdfa" else f"{os.path.splitext(out_path)[0]}__tmp_pdfa.pdf"
             if mode == "both":
-                tmp_signed = target_sig_out
+                tmp_pdfa = target_pdfa_out
+            pdfa_info = convert_to_pdfa(
+                curr_in,
+                target_pdfa_out,
+                part=int(args.get("pdfa_part", 2)),
+                conformance=str(args.get("pdfa_conformance", "B")),
+            )
+            res["pdfa"] = pdfa_info
+            curr_in = target_pdfa_out
+
+        if mode in ("crypto_sign", "both"):
+            raw_pkcs11 = args.get("pkcs11_library")
+            if raw_pkcs11:
+                from server.routes.base import resolve_allowed_pkcs11_library
+
+                validated_pkcs11 = resolve_allowed_pkcs11_library(str(raw_pkcs11))
+            else:
+                validated_pkcs11 = None
+
             sig_info = crypto_sign_pdf(
                 curr_in,
-                target_sig_out,
+                out_path,
                 signer_name=str(args.get("signer_name", "Antigravity Authority")),
                 reason=str(args.get("reason", "Phê duyệt & Xác thực tài liệu (PAdES/PKCS#7)")),
                 location=str(args.get("location", "Việt Nam")),
                 pfx_path=args.get("pfx_path"),
                 pfx_password=args.get("pfx_password"),
                 cert_thumbprint=args.get("cert_thumbprint"),
-                pkcs11_library=args.get("pkcs11_library"),
+                pkcs11_library=validated_pkcs11,
                 pkcs11_pin=args.get("pkcs11_pin"),
             )
             res["crypto_signature"] = sig_info
-            curr_in = target_sig_out
-
-        if mode in ("pdfa", "both"):
-            pdfa_info = convert_to_pdfa(
-                curr_in,
-                out_path,
-                part=int(args.get("pdfa_part", 2)),
-                conformance=str(args.get("pdfa_conformance", "B")),
-            )
-            res["pdfa"] = pdfa_info
 
         res["output_path"] = out_path
         return res
     finally:
-        if tmp_signed and os.path.isfile(tmp_signed) and tmp_signed != out_path:
+        if tmp_pdfa and os.path.isfile(tmp_pdfa) and tmp_pdfa != out_path:
             try:
-                os.remove(tmp_signed)
+                os.remove(tmp_pdfa)
             except OSError:
                 pass
 
@@ -274,17 +286,19 @@ def execute_pdf_advanced_split_stamp(args: Dict[str, Any]) -> Dict[str, Any]:
         return split_pdf_by_size(args["pdf_path"], max_mb=float(args.get("max_mb", 2.0)), output_zip=args["output_path"])
     if act == "split_bookmarks":
         return split_pdf_by_bookmarks(args["pdf_path"], output_zip=args["output_path"], level=int(args.get("level", 1)))
-    return stamp_business_badge_pdf(
-        args["pdf_path"],
-        args["output_path"],
-        preset=str(args.get("preset", "DA_THANH_TOAN")),
-        custom_text=args.get("custom_text"),
-        subtitle=args.get("subtitle"),
-        include_date=bool(args.get("include_date", True)),
-        position=str(args.get("position", "top_right")),
-        color=args.get("color"),
-        pages=args.get("pages", "all"),
-    )
+    if act == "dynamic_stamp":
+        return stamp_business_badge_pdf(
+            args["pdf_path"],
+            args["output_path"],
+            preset=str(args.get("preset", "DA_THANH_TOAN")),
+            custom_text=args.get("custom_text"),
+            subtitle=args.get("subtitle"),
+            include_date=bool(args.get("include_date", True)),
+            position=str(args.get("position", "top_right")),
+            color=args.get("color"),
+            pages=args.get("pages", "all"),
+        )
+    raise ValueError(f"Unsupported pdf_advanced_split_stamp action: '{act}'")
 
 def execute_pdf_list_win_certs(args: Dict[str, Any]) -> Dict[str, Any]:
     from core.security.win_cert_signer import list_windows_personal_certs
@@ -354,6 +368,41 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "bates_prefix": {
                     "type": "string",
                     "description": "Prefix for Bates numbering (e.g. 'HD-2026')"
+                },
+                "remove_blank": {
+                    "type": "boolean",
+                    "description": "Remove blank pages when rotating/cleaning PDF",
+                    "default": False
+                },
+                "allow_print": {
+                    "type": "boolean",
+                    "description": "Allow printing for protected PDF (for 'protect')",
+                    "default": True
+                },
+                "allow_copy": {
+                    "type": "boolean",
+                    "description": "Allow text/content copying for protected PDF (for 'protect')",
+                    "default": False
+                },
+                "allow_modify": {
+                    "type": "boolean",
+                    "description": "Allow document modification for protected PDF (for 'protect')",
+                    "default": False
+                },
+                "side": {
+                    "type": "string",
+                    "description": "Margin edge for Giáp Lai stamp: 'right' or 'left' (for 'giap_lai')",
+                    "enum": ["right", "left"],
+                    "default": "right"
+                },
+                "form_data": {
+                    "type": "object",
+                    "description": "Key-value mapping of AcroForm field names to values (for 'fill_form')"
+                },
+                "flatten": {
+                    "type": "boolean",
+                    "description": "Flatten filled AcroForm fields into static page content (for 'fill_form')",
+                    "default": False
                 }
             },
             "required": ["action"]

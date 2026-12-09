@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -60,6 +61,7 @@ BLOCKED_PRINT_STATUSES = frozenset({
     "DOOR_OPEN",
     "ERROR",
     "PAUSED",
+    "UNKNOWN",
 })
 
 IMAGE_PRINT_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"})
@@ -351,23 +353,36 @@ class PrinterManager:
             log_x = hdc.GetDeviceCaps(win32con.LOGPIXELSX) or 300
             render_dpi = min(max(log_x, 150), target_dpi)
 
-            hdc.StartDoc(job_name)
-            doc_started = True
-
             colorspace = fitz.csGRAY if grayscale else fitz.csRGB
             img_mode = "L" if grayscale else "RGB"
+            total_copies = max(1, int(copies or 1))
+            dc_is_landscape = horz_res > vert_res if (horz_res > 0 and vert_res > 0) else False
 
-            for _ in range(max(1, copies)):
+            for copy_idx in range(total_copies):
+                copy_job_name = (
+                    job_name if total_copies == 1 else f"{job_name} [{copy_idx + 1}/{total_copies}]"
+                )
+                hdc.StartDoc(copy_job_name)
+                doc_started = True
+
                 for pno in range(len(doc)):
                     page = doc[pno]
                     pix = page.get_pixmap(dpi=render_dpi, colorspace=colorspace, alpha=False)
                     img = Image.frombytes(img_mode, [pix.width, pix.height], pix.samples)
+
+                    # Rotate rendered bitmap 90 deg when page orientation mismatches DC orientation
+                    page_is_landscape = pix.width > pix.height
+                    if horz_res > 0 and vert_res > 0 and page_is_landscape != dc_is_landscape:
+                        rotate_const = getattr(getattr(Image, "Transpose", Image), "ROTATE_90")
+                        img = img.transpose(rotate_const)
+
+                    draw_w, draw_h = img.size
                     dib = ImageWin.Dib(img)
 
                     hdc.StartPage()
-                    scale = min(horz_res / pix.width, vert_res / pix.height)
-                    dest_w = int(pix.width * scale)
-                    dest_h = int(pix.height * scale)
+                    scale = min(horz_res / draw_w, vert_res / draw_h)
+                    dest_w = int(draw_w * scale)
+                    dest_h = int(draw_h * scale)
                     off_x = max(0, (horz_res - dest_w) // 2)
                     off_y = max(0, (vert_res - dest_h) // 2)
 
@@ -375,8 +390,9 @@ class PrinterManager:
                     hdc.EndPage()
                     del dib, img, pix
 
-            hdc.EndDoc()
-            doc_started = False
+                hdc.EndDoc()
+                doc_started = False
+
             return True
         except Exception:
             if doc_started and hdc is not None:
@@ -419,9 +435,14 @@ class PrinterManager:
 
         try:
             try:
-                bins = win32print.DeviceCapabilities(target, "", win32con.DC_BINS)
+                raw_bins = win32print.DeviceCapabilities(target, "", win32con.DC_BINS)
             except Exception:
-                bins = ()
+                raw_bins = ()
+            bins: Tuple[int, ...] = (
+                tuple(int(b) for b in raw_bins if isinstance(b, int))
+                if isinstance(raw_bins, (list, tuple, set))
+                else ()
+            )
 
             try:
                 duplex_flag = win32print.DeviceCapabilities(target, "", win32con.DC_DUPLEX)
@@ -458,7 +479,9 @@ class PrinterManager:
 
         valid_tray: Optional[int] = None
         if tray_id is not None:
-            if tray_id not in caps.get("supported_bins", []):
+            raw_supported_bins = caps.get("supported_bins")
+            supported_bins = raw_supported_bins if isinstance(raw_supported_bins, (list, tuple, set)) else ()
+            if tray_id not in supported_bins:
                 return None
             valid_tray = tray_id
 
@@ -541,17 +564,103 @@ class PrinterManager:
         is_buffer = "virtual" in target.lower() or "buffer" in target.lower()
         is_virtual = cls._is_virtual_printer_name(target)
 
-        if is_buffer or sys.platform != "win32" or win32print is None:
+        if is_buffer:
             return {
                 "printer": target,
                 "status": "READY",
-                "message": "Máy in sẵn sàng tiếp nhận lệnh in",
-                "is_virtual": is_virtual,
-                "port": "output/spool/" if is_buffer else "",
+                "message": "Bộ đệm in PDF nội bộ sẵn sàng",
+                "is_virtual": True,
+                "port": "output/spool/",
                 "c_jobs": 0,
                 "jobs": [],
                 "hardware_warning": None,
-                "supports_duplex": False if is_virtual else True,
+                "supports_duplex": False,
+            }
+
+        if sys.platform != "win32":
+            if is_virtual:
+                return {
+                    "printer": target,
+                    "status": "READY",
+                    "message": "Máy in ảo sẵn sàng tiếp nhận lệnh in",
+                    "is_virtual": True,
+                    "port": "",
+                    "c_jobs": 0,
+                    "jobs": [],
+                    "hardware_warning": None,
+                    "supports_duplex": False,
+                }
+            status_code = "UNKNOWN"
+            status_msg = f"Không tìm thấy máy in '{target}' trên CUPS"
+            hw_warn: Optional[str] = f"Không thể xác nhận máy in '{target}' qua lpstat."
+            supports_duplex = False
+            try:
+                lp_res = subprocess.run(
+                    ["lpstat", "-p", target],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=5,
+                )
+                combined_lp = f"{lp_res.stdout}\n{lp_res.stderr}".lower()
+                if lp_res.returncode == 0 and lp_res.stdout.strip():
+                    if "disabled" in combined_lp or "paused" in combined_lp:
+                        status_code = "PAUSED"
+                        status_msg = f"Máy in CUPS '{target}' đang tạm dừng"
+                        hw_warn = status_msg
+                    else:
+                        status_code = "READY"
+                        status_msg = "Máy in CUPS sẵn sàng tiếp nhận lệnh in"
+                        hw_warn = None
+                    try:
+                        opt_res = subprocess.run(
+                            ["lpoptions", "-p", target, "-l"],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            timeout=5,
+                        )
+                        if opt_res.returncode == 0:
+                            supports_duplex = "duplex" in opt_res.stdout.lower()
+                    except Exception:
+                        supports_duplex = False
+            except Exception:
+                pass
+            return {
+                "printer": target,
+                "status": status_code,
+                "message": status_msg,
+                "is_virtual": False,
+                "port": "cups",
+                "c_jobs": 0,
+                "jobs": [],
+                "hardware_warning": hw_warn,
+                "supports_duplex": supports_duplex,
+            }
+
+        if win32print is None:
+            if is_virtual:
+                return {
+                    "printer": target,
+                    "status": "READY",
+                    "message": "Máy in ảo sẵn sàng tiếp nhận lệnh in",
+                    "is_virtual": True,
+                    "port": "",
+                    "c_jobs": 0,
+                    "jobs": [],
+                    "hardware_warning": None,
+                    "supports_duplex": False,
+                }
+            return {
+                "printer": target,
+                "status": "UNKNOWN",
+                "message": "Windows Spooler (pywin32) chưa được cài đặt",
+                "is_virtual": False,
+                "port": "",
+                "c_jobs": 0,
+                "jobs": [],
+                "hardware_warning": "Thiếu thư viện pywin32 để kiểm tra máy in vật lý.",
+                "supports_duplex": False,
             }
 
         try:
@@ -638,6 +747,41 @@ class PrinterManager:
                 "supports_duplex": False,
             }
 
+    @staticmethod
+    def _cleanup_stale_spool_temps(max_age_sec: float = 3600.0) -> None:
+        """Best-effort cleanup of stale deferred ShellExecute temp PDFs left behind on exit."""
+        tmp_dir = tempfile.gettempdir()
+        now = time.time()
+        try:
+            with os.scandir(tmp_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not (name.startswith("JOB-") and (name.endswith("_converted.pdf") or name.endswith("_optimized.pdf"))):
+                        continue
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            age = now - entry.stat(follow_symlinks=False).st_mtime
+                            if age >= max_age_sec:
+                                os.remove(entry.path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    @staticmethod
+    def _schedule_deferred_temp_cleanup(file_path: str, delay_sec: float = 60.0) -> None:
+        """Delete an async ShellExecute spool temp PDF after the OS spooler picks it up."""
+        def _remove() -> None:
+            try:
+                if os.path.isfile(file_path):
+                    os.remove(file_path)
+            except OSError:
+                pass
+
+        timer = threading.Timer(delay_sec, _remove)
+        timer.daemon = True
+        timer.start()
+
     @classmethod
     def print_file(
         cls,
@@ -702,8 +846,11 @@ class PrinterManager:
             local_devmode = cls.build_devmode(target_printer, tray_id=tray_id, duplex=duplex)
         devmode_applied = local_devmode is not None
 
+        cls._cleanup_stale_spool_temps()
+
         temp_files_to_clean: List[str] = []
         async_spool = False
+        printable_pdf = file_path
 
         try:
             # Step 1: Ensure PDF format for printing
@@ -754,7 +901,9 @@ class PrinterManager:
                 opt_dict["page_range"] = page_range
             if page_size:
                 opt_dict["page_size"] = page_size
-            if scaling:
+            if scaling is None:
+                opt_dict.setdefault("scaling", None)
+            elif "scaling" not in opt_dict or scaling != "fit":
                 opt_dict["scaling"] = scaling
 
             opt_stats: Dict[str, Any] = {}
@@ -779,6 +928,10 @@ class PrinterManager:
                 )
                 printable_pdf = optimized_pdf
 
+            resolved_page_size = opt_stats.get("page_size") or opt_dict.get("page_size") or "original"
+            resolved_scaling = opt_stats.get("scaling") or (opt_dict.get("scaling") if opt_dict.get("scaling") is not None else "none")
+            requested_duplex = str(duplex).strip().lower() if duplex else None
+
             # Base response payload
             base_res: Dict[str, Any] = {
                 "success": True,
@@ -787,11 +940,11 @@ class PrinterManager:
                 "copies": copies,
                 "hardware_warning": hardware_warning,
                 "printer_status": pre_status.get("status", "READY"),
-                "devmode_applied": devmode_applied,
-                "duplex": duplex or "simplex",
+                "devmode_applied": False,
+                "duplex": "simplex",
                 "page_range": opt_dict.get("page_range", "all"),
-                "page_size": opt_dict.get("page_size", "A4"),
-                "scaling": opt_dict.get("scaling", "fit"),
+                "page_size": resolved_page_size,
+                "scaling": resolved_scaling,
                 "optimization": opt_stats,
             }
 
@@ -803,9 +956,11 @@ class PrinterManager:
                 shutil.copy2(printable_pdf, spool_file)
                 return {
                     **base_res,
+                    "devmode_applied": False,
+                    "duplex": requested_duplex or "simplex",
                     "spooled_file": spool_file,
                     "mode": "VIRTUAL_SPOOL",
-                    "status": "QUEUED"
+                    "status": "QUEUED",
                 }
 
             # Step 4: Physical Spooling on Windows
@@ -823,13 +978,15 @@ class PrinterManager:
                     if gdi_ok:
                         return {
                             **base_res,
+                            "devmode_applied": devmode_applied,
+                            "duplex": (requested_duplex or "simplex") if devmode_applied else "simplex",
                             "mode": "WIN32_GDI_DIRECT",
-                            "status": "SENT_TO_PRINTER"
+                            "status": "SENT_TO_PRINTER",
                         }
                 except Exception:
                     pass
 
-                # Priority 2: ShellExecute printto (async handoff, keep temp pdf until OS picks it up)
+                # Priority 2: ShellExecute printto (async handoff; clean non-final temps & defer printable_pdf)
                 if win32api is not None:
                     try:
                         for _ in range(copies):
@@ -837,13 +994,15 @@ class PrinterManager:
                         async_spool = True
                         return {
                             **base_res,
+                            "devmode_applied": False,
+                            "duplex": "simplex",
                             "mode": "SHELLEXECUTE_PRINTTO",
-                            "status": "SENT_TO_PRINTER"
+                            "status": "SENT_TO_PRINTER",
                         }
                     except Exception:
                         pass
 
-                # Priority 3: Headless Edge (with safe timeout and exception catch)
+                # Priority 3: Headless Edge (validate exit code so failures fall through to Virtual Spool)
                 edge_bin = cls._find_edge_binary()
                 if edge_bin and silent:
                     try:
@@ -852,14 +1011,22 @@ class PrinterManager:
                             "--headless",
                             "--disable-gpu",
                             f"--print-to-printer={target_printer}",
-                            printable_pdf
+                            printable_pdf,
                         ]
                         for _ in range(copies):
-                            subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+                            edge_res = subprocess.run(
+                                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10
+                            )
+                            if edge_res.returncode != 0:
+                                raise RuntimeError(
+                                    f"Edge headless print exited with {edge_res.returncode}: {edge_res.stderr}"
+                                )
                         return {
                             **base_res,
+                            "devmode_applied": False,
+                            "duplex": "simplex",
                             "mode": "EDGE_HEADLESS_SPOOL",
-                            "status": "SENT_TO_PRINTER"
+                            "status": "SENT_TO_PRINTER",
                         }
                     except Exception:
                         pass
@@ -871,28 +1038,54 @@ class PrinterManager:
                 shutil.copy2(printable_pdf, spool_file)
                 return {
                     **base_res,
+                    "devmode_applied": False,
+                    "duplex": "simplex",
                     "spooled_file": spool_file,
                     "mode": "VIRTUAL_SPOOL_FALLBACK",
                     "status": "QUEUED",
-                    "hardware_warning": f"Không thể gửi lệnh in trực tiếp đến driver '{target_printer}'. Tệp in đã được đệm an toàn tại output/spool/."
+                    "hardware_warning": f"Không thể gửi lệnh in trực tiếp đến driver '{target_printer}'. Tệp in đã được đệm an toàn tại output/spool/.",
                 }
 
             # Step 5: Physical Spooling on Linux / CUPS
             else:
-                cmd = ["lp", "-d", target_printer, "-n", str(copies), "-t", job_name, printable_pdf]
+                cmd = ["lp", "-d", target_printer, "-n", str(copies), "-t", job_name]
+                cups_duplex = "simplex"
+                cups_opts_applied = False
+                if requested_duplex in ("vertical", "long", "long-edge", "2-sided-long", "duplex_long"):
+                    if pre_status.get("supports_duplex", False):
+                        cmd.extend(["-o", "sides=two-sided-long-edge"])
+                        cups_duplex = requested_duplex
+                        cups_opts_applied = True
+                elif requested_duplex in ("horizontal", "short", "short-edge", "2-sided-short", "duplex_short"):
+                    if pre_status.get("supports_duplex", False):
+                        cmd.extend(["-o", "sides=two-sided-short-edge"])
+                        cups_duplex = requested_duplex
+                        cups_opts_applied = True
+                elif requested_duplex in ("simplex", "none", "single", "1-sided", "1-page"):
+                    cmd.extend(["-o", "sides=one-sided"])
+                    cups_duplex = "simplex"
+                    cups_opts_applied = True
+                cmd.append(printable_pdf)
                 res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
                 if res.returncode != 0:
                     raise RuntimeError(f"Lỗi gửi lệnh in CUPS (lp): {res.stderr}")
                 return {
                     **base_res,
+                    "devmode_applied": cups_opts_applied,
+                    "duplex": cups_duplex,
                     "mode": "CUPS_LP",
-                    "status": "SENT_TO_PRINTER"
+                    "status": "SENT_TO_PRINTER",
                 }
         finally:
-            if not async_spool:
-                for tmp_p in temp_files_to_clean:
-                    if tmp_p and os.path.isfile(tmp_p):
-                        try:
-                            os.remove(tmp_p)
-                        except OSError:
-                            pass
+            abs_printable = os.path.abspath(printable_pdf)
+            for tmp_p in temp_files_to_clean:
+                if not tmp_p:
+                    continue
+                if async_spool and os.path.abspath(tmp_p) == abs_printable:
+                    cls._schedule_deferred_temp_cleanup(tmp_p)
+                    continue
+                if os.path.isfile(tmp_p):
+                    try:
+                        os.remove(tmp_p)
+                    except OSError:
+                        pass

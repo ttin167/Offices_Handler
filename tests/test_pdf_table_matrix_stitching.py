@@ -60,6 +60,14 @@ class TestPdfTableMatrixStitching(unittest.TestCase):
         self.assertEqual(pruned[1], ["Val1", "Val2", "Val3"])
         self.assertEqual(pruned[2], ["Val4", "Val5", "Val6"])
 
+        # converter-2-13: Jagged matrix where later rows exceed matrix[0] keeps trailing columns
+        jagged = [
+            ["H1", ""],
+            ["A", "", "ExtraCol3", "ExtraCol4"],
+        ]
+        pruned_jagged = _prune_ghost_columns(jagged)
+        self.assertEqual(pruned_jagged, [["H1", None, None], ["A", "ExtraCol3", "ExtraCol4"]])
+
     def test_detect_two_tier_header(self):
         """Accurately detects 2-tier header and outputs 5 merge ranges."""
         rows = [

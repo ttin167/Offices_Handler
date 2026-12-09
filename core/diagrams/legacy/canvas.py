@@ -220,6 +220,11 @@ def _points_to_rounded_path(pts: list[tuple[float, float]], radius: float = 8.0)
     return " ".join(cmds)
 
 
+def _esc_attr(val: Any) -> str:
+    """Escapes arbitrary values cleanly for XML/SVG attribute interpolation."""
+    return html.escape(str(val), quote=True)
+
+
 def render_cardinality_symbol(
     p: tuple[float, float],
     direction: tuple[float, float],
@@ -247,7 +252,7 @@ def render_cardinality_symbol(
         return (
             f'    <rect x="{bx - 12.0:.1f}" y="{by - 8.0:.1f}" width="24" height="16" rx="3" '
             f'fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>\n'
-            f'    <text x="{bx:.1f}" y="{by + 4.0:.1f}" font-family="{font_family}" font-size="9px" '
+            f'    <text x="{bx:.1f}" y="{by + 4.0:.1f}" font-family="{_esc_attr(font_family)}" font-size="9px" '
             f'font-weight="bold" fill="#0F172A" text-anchor="middle">{html.escape(text)}</text>'
         )
 
@@ -437,8 +442,10 @@ class PrecisionDiagram:
 
     def _calculate_manhattan_route(self, edge: Edge) -> list[tuple[float, float]]:
         """Calculate orthogonal path points from source port to target port."""
-        s_node = self.nodes[edge.source_id]
-        t_node = self.nodes[edge.target_id]
+        s_node = self.nodes.get(edge.source_id)
+        t_node = self.nodes.get(edge.target_id)
+        if s_node is None or t_node is None:
+            return []
 
         p_start = s_node.get_port(edge.source_port, edge.source_offset)
         p_end = t_node.get_port(edge.target_port, edge.target_offset)
@@ -521,6 +528,8 @@ class PrecisionDiagram:
             if not edge.label:
                 continue
             pts = self._calculate_manhattan_route(edge)
+            if len(pts) < 2:
+                continue
             lbl_x, lbl_y = self._get_edge_label_coords(edge, pts)
             lines = edge.label.replace("<br/>", "\n").split("\n")
             max_chars = max(len(l) for l in lines)
@@ -546,9 +555,10 @@ class PrecisionDiagram:
 
     def to_svg(self) -> str:
         """Generate clean, publication-quality SVG string."""
+        esc_font = _esc_attr(self.font_family)
         svg: list[str] = [
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{self.width}" height="{self.height}" '
-            f'viewBox="0 0 {self.width} {self.height}" style="background-color: {self.bg_color};">'
+            f'viewBox="0 0 {self.width} {self.height}" style="background-color: {_esc_attr(self.bg_color)};">'
         ]
 
         # Defs: Markers for solid and dashed arrowheads
@@ -570,20 +580,20 @@ class PrecisionDiagram:
             for c in self.clusters:
                 if not getattr(c, "visible", True):
                     continue
-                svg.append(f'  <g id="cluster-{c.id}">')
+                svg.append(f'  <g id="cluster-{_esc_attr(c.id)}">')
                 svg.append(
                     f'    <rect x="{c.x:.1f}" y="{c.y:.1f}" width="{c.width:.1f}" height="{c.height:.1f}" '
-                    f'fill="{c.bg_color}" stroke="{c.border_color}" stroke-width="1.8" stroke-dasharray="6,4" rx="12"/>'
+                    f'fill="{_esc_attr(c.bg_color)}" stroke="{_esc_attr(c.border_color)}" stroke-width="1.8" stroke-dasharray="6,4" rx="12"/>'
                 )
                 esc_title = html.escape(c.title, quote=True)
                 pill_w = len(c.title) * 8.0 + 26.0
                 svg.append(
                     f'    <rect x="{c.x + 18.0:.1f}" y="{c.y - 13.0:.1f}" width="{pill_w:.1f}" height="24" '
-                    f'rx="5" fill="{c.border_color}" stroke="{c.bg_color}" stroke-width="1"/>'
+                    f'rx="5" fill="{_esc_attr(c.border_color)}" stroke="{_esc_attr(c.bg_color)}" stroke-width="1"/>'
                 )
                 svg.append(
-                    f'    <text x="{c.x + 31.0:.1f}" y="{c.y + 3.5:.1f}" font-family="{self.font_family}" '
-                    f'font-size="11.5px" font-weight="bold" fill="{c.title_color}">{esc_title}</text>'
+                    f'    <text x="{c.x + 31.0:.1f}" y="{c.y + 3.5:.1f}" font-family="{esc_font}" '
+                    f'font-size="11.5px" font-weight="bold" fill="{_esc_attr(c.title_color)}">{esc_title}</text>'
                 )
                 svg.append('  </g>')
 
@@ -645,7 +655,7 @@ class PrecisionDiagram:
                 if len(lines) == 1:
                     escaped_label = html.escape(lines[0], quote=True)
                     edge_label_elements.append(
-                        f'    <text x="{lbl_x:.1f}" y="{lbl_y + 3.8:.1f}" font-family="{self.font_family}" '
+                        f'    <text x="{lbl_x:.1f}" y="{lbl_y + 3.8:.1f}" font-family="{esc_font}" '
                         f'font-size="9.5px" font-weight="600" fill="#1E293B" text-anchor="middle" '
                         f'paint-order="stroke fill" stroke="#FFFFFF" stroke-width="3.5px" stroke-linecap="round" stroke-linejoin="round">{escaped_label}</text>'
                     )
@@ -655,7 +665,7 @@ class PrecisionDiagram:
                         ly = start_ly + l_idx * line_height
                         escaped_label = html.escape(line, quote=True)
                         edge_label_elements.append(
-                            f'    <text x="{lbl_x:.1f}" y="{ly:.1f}" font-family="{self.font_family}" '
+                            f'    <text x="{lbl_x:.1f}" y="{ly:.1f}" font-family="{esc_font}" '
                             f'font-size="9.5px" font-weight="600" fill="#1E293B" text-anchor="middle" '
                             f'paint-order="stroke fill" stroke="#FFFFFF" stroke-width="3.5px" stroke-linecap="round" stroke-linejoin="round">{escaped_label}</text>'
                         )
@@ -663,15 +673,16 @@ class PrecisionDiagram:
         # 2. Render Nodes
         svg.append("  <!-- Nodes -->")
         for node in self.nodes.values():
+            esc_node_id = _esc_attr(node.id)
             if node.columns:
                 # Professional ERD Table Entity Rendering
                 header_h = 36.0
                 row_h = 24.0
                 total_h = max(node.height, header_h + len(node.columns) * row_h + 10.0)
-                header_bg = node.header_bg or "#F1F5F9"
+                header_bg = _esc_attr(node.header_bg or "#F1F5F9")
                 esc_title = html.escape(node.label, quote=True)
 
-                svg.append(f'  <g id="node-{node.id}">')
+                svg.append(f'  <g id="node-{esc_node_id}">')
                 # Outer table box
                 svg.append(
                     f'    <rect x="{node.x:.1f}" y="{node.y:.1f}" width="{node.width:.1f}" height="{total_h:.1f}" '
@@ -690,7 +701,7 @@ class PrecisionDiagram:
                 )
                 # Header table name
                 svg.append(
-                    f'    <text x="{node.x + node.width/2.0:.1f}" y="{node.y + 23.0:.1f}" font-family="{self.font_family}" '
+                    f'    <text x="{node.x + node.width/2.0:.1f}" y="{node.y + 23.0:.1f}" font-family="{esc_font}" '
                     f'font-size="13px" font-weight="bold" fill="#0F172A" text-anchor="middle">{esc_title}</text>'
                 )
 
@@ -716,7 +727,7 @@ class PrecisionDiagram:
                         name_x = node.x + key_offset + 18.0
                     elif col.is_fk:
                         svg.append(
-                            f'    <text x="{node.x + key_offset:.1f}" y="{ry + 10.0:.1f}" font-family="{self.font_family}" '
+                            f'    <text x="{node.x + key_offset:.1f}" y="{ry + 10.0:.1f}" font-family="{esc_font}" '
                             f'font-size="9px" font-weight="bold" fill="#2563EB">FK</text>'
                         )
                         name_x = node.x + key_offset + 18.0
@@ -727,14 +738,14 @@ class PrecisionDiagram:
                     font_w = "bold" if col.is_pk else "normal"
                     esc_name = html.escape(col.name, quote=True)
                     svg.append(
-                        f'    <text x="{name_x:.1f}" y="{ry + 10.0:.1f}" font-family="{self.font_family}" '
+                        f'    <text x="{name_x:.1f}" y="{ry + 10.0:.1f}" font-family="{esc_font}" '
                         f'font-size="11.5px" font-weight="{font_w}" fill="#0F172A">{esc_name}</text>'
                     )
 
                     # Column Type (right-aligned)
                     esc_type = html.escape(col.type, quote=True)
                     svg.append(
-                        f'    <text x="{node.x + node.width - 12.0:.1f}" y="{ry + 10.0:.1f}" font-family="{self.font_family}" '
+                        f'    <text x="{node.x + node.width - 12.0:.1f}" y="{ry + 10.0:.1f}" font-family="{esc_font}" '
                         f'font-size="10.5px" font-style="italic" fill="#64748B" text-anchor="end">{esc_type}</text>'
                     )
 
@@ -746,7 +757,7 @@ class PrecisionDiagram:
                 cy = node.y + node.height / 2.0
                 ntype = node.type
 
-                svg.append(f'  <g id="node-{node.id}">')
+                svg.append(f'  <g id="node-{esc_node_id}">')
 
                 # 1. Render Specific Geometric Shape
                 if ntype == "actor":
@@ -863,7 +874,7 @@ class PrecisionDiagram:
                     label_y = node.y + node.height - 4.0 if node.height > 85.0 else node.y + 96.0
                     esc_text = html.escape(node.label, quote=True)
                     svg.append(
-                        f'    <text x="{cx:.1f}" y="{label_y:.1f}" font-family="{self.font_family}" '
+                        f'    <text x="{cx:.1f}" y="{label_y:.1f}" font-family="{esc_font}" '
                         f'font-size="{self.font_size}px" font-weight="bold" fill="{text_color}" text-anchor="middle">{esc_text}</text>'
                     )
                 else:
@@ -871,7 +882,7 @@ class PrecisionDiagram:
                     if len(lines) == 1:
                         esc_text = html.escape(lines[0], quote=True)
                         svg.append(
-                            f'    <text x="{text_cx:.1f}" y="{cy + 4.0:.1f}" font-family="{self.font_family}" '
+                            f'    <text x="{text_cx:.1f}" y="{cy + 4.0:.1f}" font-family="{esc_font}" '
                             f'font-size="{self.font_size}px" font-weight="{font_w}" fill="{text_color}" text-anchor="middle">{esc_text}</text>'
                         )
                     else:
@@ -881,7 +892,7 @@ class PrecisionDiagram:
                             ly = start_y + idx * line_height
                             esc_text = html.escape(line, quote=True)
                             svg.append(
-                                f'    <text x="{text_cx:.1f}" y="{ly:.1f}" font-family="{self.font_family}" '
+                                f'    <text x="{text_cx:.1f}" y="{ly:.1f}" font-family="{esc_font}" '
                                 f'font-size="{self.font_size}px" font-weight="{font_w}" fill="{text_color}" text-anchor="middle">{esc_text}</text>'
                             )
 
@@ -988,8 +999,14 @@ class PrecisionDiagram:
                     break
             if not found:
                 print(f"[WARN] connections_file '{conn_ref}' could not be resolved from base_dir='{base_dir}'.")
+                edges_list = []
+
+        if not isinstance(edges_list, list):
+            edges_list = []
 
         for e in edges_list:
+            if not isinstance(e, dict):
+                continue
             src_id = e.get("source") or e.get("source_id")
             tgt_id = e.get("target") or e.get("target_id")
             if not src_id or not tgt_id:

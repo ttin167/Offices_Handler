@@ -21,7 +21,7 @@ import time
 import urllib.request
 from typing import Any, Dict, List, Optional, Sequence
 
-_VEC_SCHEMA_LOCK = threading.Lock()
+_VEC_SCHEMA_LOCK = threading.RLock()
 
 
 def pack_vector(vec: Sequence[float]) -> bytes:
@@ -104,7 +104,7 @@ class OllamaEmbeddingClient:
         model: Optional[str] = None,
         timeout: float = 2.0,
     ) -> None:
-        raw_url = (base_url or os.environ.get("OLLAMA_BASE_URL") or "http://localhost:11434").strip()
+        raw_url = (base_url or os.environ.get("OLLAMA_BASE_URL") or "http://localhost:11434").strip().rstrip("/")
         if raw_url.endswith("/v1"):
             raw_url = raw_url[:-3]
         self.base_url = raw_url.rstrip("/")

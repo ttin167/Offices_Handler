@@ -24,18 +24,73 @@ from __future__ import annotations
 import csv
 import io
 import os
+import posixpath
 import re
 import shutil
+import uuid
 import zipfile
-import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+try:
+    from lxml import etree as _LET  # type: ignore
+
+    _SECURE_XML_PARSER = _LET.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        dtd_validation=False,
+        load_dtd=False,
+    )
+except ImportError:
+    _LET = None  # type: ignore
+    _SECURE_XML_PARSER = None
+
+import xml.etree.ElementTree as _STD_ET
 
 
 DANGEROUS_FORMULA_RE = re.compile(
     r"^[=+\-@].*?(cmd|powershell|mshta|cscript|wscript|rundll32|certutil|bitsadmin|"
     r"regsvr32|curl|wget|bash|sh|calc|iex|invoke-|webservice|hyperlink\s*\(.*?://)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.DOTALL,
 )
+_DTD_DECL_RE = re.compile(r"<!DOCTYPE\b[^>\[]*(?:\[[^\]]*\])?\s*>|<!ENTITY\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_ZIP_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _safe_parse_xml(xml_bytes: bytes) -> Any:
+    """Parse XML bytes safely without resolving DTD/external entities."""
+    if _LET is not None and _SECURE_XML_PARSER is not None:
+        return _LET.fromstring(xml_bytes, parser=_SECURE_XML_PARSER)
+    raw = xml_bytes.decode("utf-8", errors="ignore")
+    if "<!ENTITY" in raw.upper() or "<!DOCTYPE" in raw.upper():
+        raise ValueError("Unsafe DTD/ENTITY declaration rejected.")
+    return _STD_ET.fromstring(xml_bytes)
+
+
+def _serialize_xml(root: Any) -> bytes:
+    """Serialize lxml or stdlib ElementTree node back to UTF-8 XML with declaration."""
+    if _LET is not None and isinstance(root, _LET._Element):
+        return _LET.tostring(root, encoding="UTF-8", xml_declaration=True)
+    return _STD_ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _strip_dtd_declarations(xml_bytes: bytes) -> Tuple[bytes, bool]:
+    """Remove <!DOCTYPE> and <!ENTITY> declarations from XML/RELS payloads."""
+    raw = xml_bytes.decode("utf-8", errors="ignore")
+    cleaned, n = _DTD_DECL_RE.subn("", raw)
+    if n > 0:
+        return cleaned.encode("utf-8"), True
+    return xml_bytes, False
+
+
+def _is_zip_slip_name(name: str) -> bool:
+    norm = name.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    return (
+        ".." in parts
+        or name.startswith("/")
+        or name.startswith("\\")
+        or bool(_ZIP_DRIVE_RE.match(name))
+    )
 
 # Guard #1 (ERR_SEC_006): Macro-Enabled to Standard OpenXML MIME Promotion Map
 MACRO_TO_STANDARD_CONTENT_TYPES: Dict[str, str] = {
@@ -186,16 +241,198 @@ def redact_pii_text(
     return out, counts
 
 
+_DANGEROUS_EMBEDDING_EXTS = (
+    ".exe",
+    ".bat",
+    ".vbs",
+    ".vbe",
+    ".ps1",
+    ".dll",
+    ".cmd",
+    ".scr",
+    ".js",
+    ".jse",
+    ".hta",
+    ".com",
+    ".pif",
+    ".msi",
+)
+
+
 def _is_dangerous_ole_or_macro_entry(name: str, data: bytes) -> bool:
-    """Checks whether an OpenXML zip member is a macro stream or PE executable OLE object."""
-    low = name.lower().replace("\\", "/")
-    if low.endswith("vbaproject.bin") or low.endswith("vbadata.xml") or "/macrosheets/" in low:
+    """Checks whether an OpenXML zip member is a macro stream, ActiveX control, or dangerous OLE payload."""
+    low = name.lower().replace("\\", "/").lstrip("/")
+    if (
+        low.endswith("vbaproject.bin")
+        or low.endswith("vbaprojectsignature.bin")
+        or low.endswith("vbadata.xml")
+        or "/macrosheets/" in low
+        or low.startswith("xl/macrosheets/")
+        or "/activex/" in low
+        or low.startswith(("word/activex/", "xl/activex/", "ppt/activex/"))
+    ):
         return True
-    if "embeddings/" in low and (low.endswith(".bin") or low.endswith(".exe") or low.endswith(".scr")):
-        # Check for MZ header inside first 512 bytes or embedded PE signature
-        if b"MZ" in data[:512] or b"This program cannot be run in DOS mode" in data[:2048]:
+    if "embeddings/" in low:
+        if any(low.endswith(ext) for ext in _DANGEROUS_EMBEDDING_EXTS):
             return True
+        if low.endswith(".bin"):
+            if (
+                data.startswith(b"MZ")
+                or b"MZ" in data[:2048]
+                or b"This program cannot be run in DOS mode" in data
+                or (b"MZ" in data and b"PE\x00\x00" in data)
+            ):
+                return True
     return False
+
+
+_PDF_DANGEROUS_KEYS = frozenset({
+    "JavaScript",
+    "JS",
+    "Launch",
+    "OpenAction",
+    "AA",
+    "RichMedia",
+    "EmbeddedFiles",
+})
+_PDF_DANGEROUS_ACTION_VALUES = frozenset({
+    "/Launch",
+    "/JavaScript",
+    "/SubmitForm",
+    "/ImportData",
+    "/RichMediaExecute",
+})
+_PDF_ACTION_STRIP_KEYS = frozenset({
+    "S",
+    "F",
+    "Win",
+    "Unix",
+    "Mac",
+    "JS",
+    "JavaScript",
+    "Launch",
+    "Params",
+})
+_PDF_DANGEROUS_TOKEN_RE = re.compile(
+    r"/(?:Launch|JavaScript|JS|SubmitForm|ImportData|RichMediaExecute)(?![A-Za-z0-9_])"
+)
+_PDF_NAMES_DANGEROUS_RE = re.compile(r"/(?:JavaScript|EmbeddedFiles)(?![A-Za-z0-9_])")
+_PDF_SAFE_NAMES_SUBKEYS = (
+    "Dests",
+    "AP",
+    "Pages",
+    "Templates",
+    "IDS",
+    "URLS",
+    "AlternatePresentations",
+    "Renditions",
+)
+
+
+def _format_pdf_xref_value(val_type: str, val_str: str) -> str:
+    """Format a value returned by PyMuPDF `xref_get_key` back into valid PDF syntax."""
+    if val_type != "string":
+        return val_str
+    if all(0x20 <= ord(ch) <= 0x7E for ch in val_str):
+        escaped = val_str.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        return f"({escaped})"
+    return f"<FEFF{val_str.encode('utf-16-be').hex().upper()}>"
+
+
+def _sanitize_inline_names_dict(doc: Any, xref: int) -> Optional[str]:
+    """Rebuild an inline /Names sub-dictionary without /JavaScript or /EmbeddedFiles."""
+    kept_parts: List[str] = []
+    for subkey in _PDF_SAFE_NAMES_SUBKEYS:
+        try:
+            sub_t, sub_v = doc.xref_get_key(xref, f"Names/{subkey}")
+        except Exception:
+            continue
+        if sub_t != "null":
+            kept_parts.append(f"/{subkey} {_format_pdf_xref_value(sub_t, sub_v)}")
+    if not kept_parts:
+        return None
+    return "<< " + " ".join(kept_parts) + " >>"
+
+
+def _disarm_pdf_xref(doc: Any, xref: int) -> int:
+    """Disarm active PDF triggers on a single xref dictionary (including inline sub-dicts)."""
+    try:
+        keys = list(doc.xref_get_keys(xref))
+    except Exception:
+        return 0
+    if not keys:
+        return 0
+
+    keys_to_remove: Set[str] = {k for k in keys if k in _PDF_DANGEROUS_KEYS}
+    override_values: Dict[str, str] = {}
+
+    if "S" in keys:
+        try:
+            s_type, s_val = doc.xref_get_key(xref, "S")
+        except Exception:
+            s_type, s_val = "null", "null"
+        if s_type == "name" and s_val.strip() in _PDF_DANGEROUS_ACTION_VALUES:
+            keys_to_remove.update(k for k in keys if k in _PDF_ACTION_STRIP_KEYS)
+
+    for action_key in ("A", "Next"):
+        if action_key not in keys:
+            continue
+        try:
+            act_t, act_v = doc.xref_get_key(xref, action_key)
+        except Exception:
+            continue
+        if act_t == "dict" and _PDF_DANGEROUS_TOKEN_RE.search(act_v):
+            keys_to_remove.add(action_key)
+
+    if "Names" in keys and "Names" not in keys_to_remove:
+        try:
+            names_t, names_v = doc.xref_get_key(xref, "Names")
+        except Exception:
+            names_t, names_v = "null", "null"
+        if names_t == "dict" and _PDF_NAMES_DANGEROUS_RE.search(names_v):
+            rebuilt_names = _sanitize_inline_names_dict(doc, xref)
+            if rebuilt_names is None:
+                keys_to_remove.add("Names")
+            else:
+                override_values["Names"] = rebuilt_names
+
+    disarmed_count = len(keys_to_remove) + len(override_values)
+    if disarmed_count == 0:
+        return 0
+
+    if not doc.xref_is_stream(xref):
+        rebuilt_parts: List[str] = []
+        for k in keys:
+            if k in keys_to_remove:
+                continue
+            if k in override_values:
+                rebuilt_parts.append(f"/{k} {override_values[k]}")
+                continue
+            try:
+                v_type, v_val = doc.xref_get_key(xref, k)
+            except Exception:
+                continue
+            rebuilt_parts.append(f"/{k} {_format_pdf_xref_value(v_type, v_val)}")
+        try:
+            doc.update_object(xref, "<< " + " ".join(rebuilt_parts) + " >>")
+            return disarmed_count
+        except Exception:
+            pass
+
+    applied = 0
+    for k in keys_to_remove:
+        try:
+            doc.xref_set_key(xref, k, "null")
+            applied += 1
+        except Exception:
+            pass
+    for k, replacement in override_values.items():
+        try:
+            doc.xref_set_key(xref, k, replacement)
+            applied += 1
+        except Exception:
+            pass
+    return applied
 
 
 class DocumentSanitizer:
@@ -306,110 +543,144 @@ class DocumentSanitizer:
         actions_taken: List[str],
         metrics: Dict[str, Any],
     ) -> None:
-        """Process OpenXML zip stream in-memory with Deep CDR and Smart PII Redaction."""
+        """Process OpenXML zip stream safely with Deep CDR, Zip Slip/DTD scrub, and atomic replace."""
         removed_entries: Set[str] = set()
+        tmp_dst = f"{dst_path}.tmp_{uuid.uuid4().hex[:8]}"
 
-        with zipfile.ZipFile(src_path, "r") as src_zip:
-            # First pass: identify dangerous macro / OLE streams to strip when deep_cdr=True
-            if deep_cdr:
-                for item in src_zip.infolist():
-                    name = item.filename
-                    data = src_zip.read(name)
-                    if _is_dangerous_ole_or_macro_entry(name, data):
-                        norm_entry = name.replace("\\", "/")
-                        removed_entries.add(norm_entry)
-                        metrics["removed_macros_and_ole"] += 1
-                        low_entry = norm_entry.lower()
-                        if "vbaproject.bin" in low_entry or "vbadata.xml" in low_entry or "/macrosheets/" in low_entry:
-                            metrics["macros_stripped"] = metrics.get("macros_stripped", 0) + 1
-                        else:
-                            metrics["ole_objects_stripped"] = metrics.get("ole_objects_stripped", 0) + 1
-                        actions_taken.append(f"Deep CDR: Stripped active payload '{name}'.")
+        try:
+            with zipfile.ZipFile(src_path, "r") as src_zip:
+                if deep_cdr:
+                    for item in src_zip.infolist():
+                        name = item.filename
+                        norm_entry = name.replace("\\", "/").lstrip("/")
+                        if _is_zip_slip_name(name):
+                            removed_entries.add(norm_entry)
+                            actions_taken.append(f"Deep CDR: Stripped Zip Slip entry '{name}'.")
+                            continue
+                        data = src_zip.read(name)
+                        if _is_dangerous_ole_or_macro_entry(name, data):
+                            removed_entries.add(norm_entry)
+                            metrics["removed_macros_and_ole"] += 1
+                            low_entry = norm_entry.lower()
+                            if (
+                                "vbaproject" in low_entry
+                                or "vbadata.xml" in low_entry
+                                or "/macrosheets/" in low_entry
+                                or low_entry.startswith("xl/macrosheets/")
+                            ):
+                                metrics["macros_stripped"] = metrics.get("macros_stripped", 0) + 1
+                            else:
+                                metrics["ole_objects_stripped"] = metrics.get("ole_objects_stripped", 0) + 1
+                            actions_taken.append(f"Deep CDR: Stripped active payload '{name}'.")
 
-            with zipfile.ZipFile(dst_path, "w", compression=zipfile.ZIP_DEFLATED) as dst_zip:
-                for item in src_zip.infolist():
-                    name = item.filename
-                    norm_name = name.replace("\\", "/")
-                    if norm_name in removed_entries:
-                        continue
+                with zipfile.ZipFile(tmp_dst, "w", compression=zipfile.ZIP_DEFLATED) as dst_zip:
+                    for item in src_zip.infolist():
+                        name = item.filename
+                        if _is_zip_slip_name(name):
+                            continue
+                        norm_name = name.replace("\\", "/").lstrip("/")
+                        if norm_name in removed_entries:
+                            continue
 
-                    data = src_zip.read(name)
+                        data = src_zip.read(name)
 
-                    # Guard #1 (ERR_SEC_006): Update [Content_Types].xml when disarming macros
-                    if deep_cdr and norm_name == "[Content_Types].xml":
-                        data, promoted = self._clean_and_promote_content_types(data, removed_entries)
-                        if promoted > 0:
-                            metrics["promoted_content_types"] += promoted
-                            actions_taken.append(
-                                f"Deep CDR: Promoted {promoted} macroEnabled Content-Type(s) to Standard OpenXML."
+                        if deep_cdr and (norm_name.endswith(".xml") or norm_name.endswith(".rels")):
+                            data, stripped_dtd = _strip_dtd_declarations(data)
+                            if stripped_dtd:
+                                actions_taken.append(f"Deep CDR: Stripped DTD/ENTITY declarations in '{name}'.")
+
+                        # Guard #1 (ERR_SEC_006): Update [Content_Types].xml when disarming macros
+                        if deep_cdr and norm_name == "[Content_Types].xml":
+                            data, promoted = self._clean_and_promote_content_types(data, removed_entries)
+                            if promoted > 0:
+                                metrics["promoted_content_types"] += promoted
+                                actions_taken.append(
+                                    f"Deep CDR: Promoted {promoted} macroEnabled Content-Type(s) to Standard OpenXML."
+                                )
+
+                        # Clean orphan relationships in *.rels pointing to removed macros/OLE
+                        elif deep_cdr and norm_name.endswith(".rels") and removed_entries:
+                            data, rels_cleaned = self._clean_rels_xml(data, removed_entries, rels_zip_path=norm_name)
+                            if rels_cleaned > 0:
+                                metrics["orphan_rels_cleaned"] = metrics.get("orphan_rels_cleaned", 0) + rels_cleaned
+
+                        # 1. Defuse Excel formulas & optionally redact PII in sheet*.xml
+                        elif norm_name.startswith("xl/worksheets/sheet") and norm_name.endswith(".xml"):
+                            if defuse_formulas:
+                                data, count = self._defuse_sheet_formulas(data)
+                                if count > 0:
+                                    metrics["defused_formulas"] += count
+                                    actions_taken.append(f"Defused {count} formula injection(s) in '{name}'.")
+                            if redact_pii:
+                                data, p_cnt = self._redact_xml_text_nodes(data, pii_types, is_worksheet=True)
+                                if p_cnt > 0:
+                                    metrics["redacted_pii_count"] += p_cnt
+
+                        # Redact PII in sharedStrings.xml, Word XML, or PowerPoint slides/notes/comments XML
+                        elif redact_pii and (
+                            norm_name == "xl/sharedStrings.xml"
+                            or (norm_name.startswith("word/") and norm_name.endswith(".xml"))
+                            or (
+                                norm_name.startswith(
+                                    ("ppt/slides/slide", "ppt/notesSlides/notesSlide", "ppt/comments/")
+                                )
+                                and norm_name.endswith(".xml")
                             )
-
-                    # Clean orphan relationships in *.rels pointing to removed macros/OLE
-                    elif deep_cdr and norm_name.endswith(".rels") and removed_entries:
-                        data, rels_cleaned = self._clean_rels_xml(data, removed_entries)
-                        if rels_cleaned > 0:
-                            metrics["orphan_rels_cleaned"] = metrics.get("orphan_rels_cleaned", 0) + rels_cleaned
-
-                    # 1. Defuse Excel formulas & optionally redact PII in sheet*.xml
-                    elif norm_name.startswith("xl/worksheets/sheet") and norm_name.endswith(".xml"):
-                        if defuse_formulas:
-                            data, count = self._defuse_sheet_formulas(data)
-                            if count > 0:
-                                metrics["defused_formulas"] += count
-                                actions_taken.append(f"Defused {count} formula injection(s) in '{name}'.")
-                        if redact_pii:
+                        ):
                             data, p_cnt = self._redact_xml_text_nodes(data, pii_types)
                             if p_cnt > 0:
                                 metrics["redacted_pii_count"] += p_cnt
+                                actions_taken.append(f"Redacted {p_cnt} PII token(s) in '{name}'.")
 
-                    # Redact PII in sharedStrings.xml or Word document.xml
-                    elif redact_pii and (
-                        norm_name == "xl/sharedStrings.xml"
-                        or (norm_name.startswith("word/") and norm_name.endswith(".xml"))
-                    ):
-                        data, p_cnt = self._redact_xml_text_nodes(data, pii_types)
-                        if p_cnt > 0:
-                            metrics["redacted_pii_count"] += p_cnt
-                            actions_taken.append(f"Redacted {p_cnt} PII token(s) in '{name}'.")
+                        # 2. Unhide sheets in xl/workbook.xml
+                        elif unhide_sheets and norm_name == "xl/workbook.xml":
+                            data, count = self._unhide_workbook_sheets(data)
+                            if count > 0:
+                                metrics["unhidden_sheets"] += count
+                                actions_taken.append(f"Restored {count} hidden/veryHidden sheet(s) to visible.")
 
-                    # 2. Unhide sheets in xl/workbook.xml
-                    elif unhide_sheets and norm_name == "xl/workbook.xml":
-                        data, count = self._unhide_workbook_sheets(data)
-                        if count > 0:
-                            metrics["unhidden_sheets"] += count
-                            actions_taken.append(f"Restored {count} hidden/veryHidden sheet(s) to visible.")
+                        # 3. Strip PII from docProps/core.xml
+                        elif strip_metadata and norm_name == "docProps/core.xml":
+                            data, count = self._strip_core_metadata(data)
+                            if count > 0:
+                                metrics["stripped_metadata_fields"] += count
+                                actions_taken.append(f"Scrubbed {count} PII field(s) from 'docProps/core.xml'.")
 
-                    # 3. Strip PII from docProps/core.xml
-                    elif strip_metadata and norm_name == "docProps/core.xml":
-                        data, count = self._strip_core_metadata(data)
-                        if count > 0:
-                            metrics["stripped_metadata_fields"] += count
-                            actions_taken.append(f"Scrubbed {count} PII field(s) from 'docProps/core.xml'.")
+                        dst_zip.writestr(item, data)
 
-                    dst_zip.writestr(item, data)
+            os.replace(tmp_dst, dst_path)
+        finally:
+            if os.path.exists(tmp_dst):
+                try:
+                    os.remove(tmp_dst)
+                except OSError:
+                    pass
 
     def _clean_and_promote_content_types(
         self, xml_bytes: bytes, removed_entries: Set[str]
     ) -> Tuple[bytes, int]:
         """
         Guard #1 (ERR_SEC_006): Removes <Override> tags for stripped macro/OLE parts
-        and promotes macroEnabled ContentType values to standard OpenXML MIME types.
+        using normalized full archive paths (avoiding basename collisions) and promotes
+        macroEnabled ContentType values to standard OpenXML MIME types.
         """
         promoted_count = 0
         try:
-            root = ET.fromstring(xml_bytes)
+            root = _safe_parse_xml(xml_bytes)
             modified = False
-            removed_basenames = {os.path.basename(p).lower() for p in removed_entries}
+            removed_norm = {p.replace("\\", "/").lstrip("/").lower() for p in removed_entries}
 
             for elem in list(root):
-                part_name = elem.attrib.get("PartName", "").lstrip("/")
+                part_name = elem.attrib.get("PartName", "").replace("\\", "/").lstrip("/")
                 part_low = part_name.lower()
                 if (
-                    part_name in removed_entries
-                    or os.path.basename(part_low) in removed_basenames
+                    part_low in removed_norm
                     or "vbaproject.bin" in part_low
+                    or "vbaprojectsignature.bin" in part_low
                     or "vbadata.xml" in part_low
                     or "/macrosheets/" in part_low
+                    or part_low.startswith("xl/macrosheets/")
+                    or "/activex/" in part_low
                 ):
                     root.remove(elem)
                     modified = True
@@ -422,57 +693,107 @@ class DocumentSanitizer:
                     modified = True
 
             if modified:
-                return ET.tostring(root, encoding="utf-8", xml_declaration=True), promoted_count
+                return _serialize_xml(root), promoted_count
         except Exception:
             pass
         return xml_bytes, promoted_count
 
-    def _clean_rels_xml(self, xml_bytes: bytes, removed_entries: Set[str]) -> Tuple[bytes, int]:
-        """Removes <Relationship> nodes referencing stripped vbaProject or dangerous OLE binaries."""
+    def _clean_rels_xml(
+        self, xml_bytes: bytes, removed_entries: Set[str], rels_zip_path: str = ""
+    ) -> Tuple[bytes, int]:
+        """Removes <Relationship> nodes referencing stripped macros/OLE using resolved archive paths."""
         cleaned_count = 0
         try:
-            root = ET.fromstring(xml_bytes)
+            root = _safe_parse_xml(xml_bytes)
             modified = False
-            removed_basenames = {os.path.basename(p).lower() for p in removed_entries}
+            removed_norm = {p.replace("\\", "/").lstrip("/").lower() for p in removed_entries}
+
+            rels_norm = rels_zip_path.replace("\\", "/").lstrip("/")
+            if "/_rels/" in rels_norm:
+                owner_dir = rels_norm.split("/_rels/", 1)[0]
+            elif rels_norm.startswith("_rels/"):
+                owner_dir = ""
+            else:
+                owner_dir = posixpath.dirname(rels_norm)
 
             for elem in list(root):
                 target = elem.attrib.get("Target", "").replace("\\", "/")
+                target_mode = elem.attrib.get("TargetMode", "").lower()
                 rel_type = elem.attrib.get("Type", "").lower()
-                target_base = os.path.basename(target).lower()
+
+                resolved_target = ""
+                if target and target_mode != "external":
+                    if target.startswith("/"):
+                        resolved_target = posixpath.normpath(target.lstrip("/")).lower()
+                    elif owner_dir:
+                        resolved_target = posixpath.normpath(f"{owner_dir}/{target}").lstrip("/").lower()
+                    else:
+                        resolved_target = posixpath.normpath(target).lstrip("/").lower()
+
                 if (
-                    target_base in removed_basenames
+                    (resolved_target and resolved_target in removed_norm)
                     or "vbaproject" in rel_type
                     or "vbadata" in rel_type
                     or "macrosheet" in rel_type
+                    or "activex" in rel_type
                 ):
                     root.remove(elem)
                     cleaned_count += 1
                     modified = True
 
             if modified:
-                return ET.tostring(root, encoding="utf-8", xml_declaration=True), cleaned_count
+                return _serialize_xml(root), cleaned_count
         except Exception:
             pass
         return xml_bytes, cleaned_count
 
     def _redact_xml_text_nodes(
-        self, xml_bytes: bytes, pii_types: Optional[List[str]]
+        self,
+        xml_bytes: bytes,
+        pii_types: Optional[List[str]],
+        *,
+        is_worksheet: bool = False,
     ) -> Tuple[bytes, int]:
-        """Redacts PII inside OpenXML text elements (<w:t>, <t>, <v>) while preserving formatting runs."""
+        """Redacts PII inside OpenXML text elements while preserving shared-string indices and numeric cell types."""
         count = 0
         try:
-            root = ET.fromstring(xml_bytes)
+            root = _safe_parse_xml(xml_bytes)
             modified = False
-            for elem in root.iter():
-                tag_local = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-                if tag_local in ("t", "v") and elem.text:
-                    new_text, c = redact_pii_text(elem.text, pii_types=pii_types)
-                    if c > 0:
-                        elem.text = new_text
-                        count += c
-                        modified = True
+            if is_worksheet:
+                for elem in root.iter():
+                    if not isinstance(elem.tag, str):
+                        continue
+                    tag_local = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+                    if tag_local != "c":
+                        continue
+                    cell_type = elem.attrib.get("t", "")
+                    if cell_type == "s":
+                        continue
+                    for child in elem.iter():
+                        if not isinstance(child.tag, str):
+                            continue
+                        child_local = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+                        if child_local in ("t", "v") and child.text:
+                            new_text, c = redact_pii_text(child.text, pii_types=pii_types)
+                            if c > 0:
+                                child.text = new_text
+                                if child_local == "v" and cell_type not in ("str", "inlineStr"):
+                                    elem.set("t", "str")
+                                count += c
+                                modified = True
+            else:
+                for elem in root.iter():
+                    if not isinstance(elem.tag, str):
+                        continue
+                    tag_local = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+                    if tag_local in ("t", "v") and elem.text:
+                        new_text, c = redact_pii_text(elem.text, pii_types=pii_types)
+                        if c > 0:
+                            elem.text = new_text
+                            count += c
+                            modified = True
             if modified:
-                return ET.tostring(root, encoding="utf-8", xml_declaration=True), count
+                return _serialize_xml(root), count
         except Exception:
             pass
         return xml_bytes, count
@@ -481,18 +802,20 @@ class DocumentSanitizer:
         """Neutralize DDE formula calls inside worksheet XML by escaping them."""
         count = 0
         try:
-            root = ET.fromstring(xml_bytes)
+            root = _safe_parse_xml(xml_bytes)
             modified = False
             for elem in root.iter():
-                if elem.tag.endswith("f") and elem.text:
+                if isinstance(elem.tag, str) and elem.tag.endswith("f") and elem.text:
                     formula = elem.text.strip()
+                    if formula.startswith("'"):
+                        continue
                     norm_f = formula if formula.startswith(("=", "+", "-", "@")) else ("=" + formula)
                     if DANGEROUS_FORMULA_RE.search(norm_f):
                         elem.text = f"'{formula}"
                         count += 1
                         modified = True
             if modified:
-                return ET.tostring(root, encoding="utf-8", xml_declaration=True), count
+                return _serialize_xml(root), count
         except Exception:
             pass
         return xml_bytes, count
@@ -501,39 +824,37 @@ class DocumentSanitizer:
         """Convert state='hidden' or state='veryHidden' to visible in workbook.xml."""
         count = 0
         try:
-            root = ET.fromstring(xml_bytes)
+            root = _safe_parse_xml(xml_bytes)
             modified = False
             for elem in root.iter():
-                if elem.tag.endswith("sheet"):
+                if isinstance(elem.tag, str) and elem.tag.endswith("sheet"):
                     state = elem.attrib.get("state", "").lower()
                     if state in ("hidden", "veryhidden"):
                         elem.attrib.pop("state", None)
                         count += 1
                         modified = True
             if modified:
-                return ET.tostring(root, encoding="utf-8", xml_declaration=True), count
+                return _serialize_xml(root), count
         except Exception:
             pass
         return xml_bytes, count
 
     def _strip_core_metadata(self, xml_bytes: bytes) -> Tuple[bytes, int]:
-        """Reset creator and lastModifiedBy in docProps/core.xml."""
+        """Clear creator and lastModifiedBy in docProps/core.xml."""
         count = 0
         try:
-            root = ET.fromstring(xml_bytes)
+            root = _safe_parse_xml(xml_bytes)
             modified = False
             for elem in root.iter():
+                if not isinstance(elem.tag, str):
+                    continue
                 tag = elem.tag.lower()
-                if "creator" in tag and elem.text:
-                    elem.text = "Antigravity Document Studio"
-                    count += 1
-                    modified = True
-                elif "lastmodifiedby" in tag and elem.text:
-                    elem.text = "Antigravity Document Studio"
+                if ("creator" in tag or "lastmodifiedby" in tag) and elem.text:
+                    elem.text = ""
                     count += 1
                     modified = True
             if modified:
-                return ET.tostring(root, encoding="utf-8", xml_declaration=True), count
+                return _serialize_xml(root), count
         except Exception:
             pass
         return xml_bytes, count
@@ -567,9 +888,18 @@ class DocumentSanitizer:
                     sanitized_row.append(val)
                 rows.append(sanitized_row)
 
-        with open(dst_path, "w", encoding="utf-8", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerows(rows)
+        tmp_dst = f"{dst_path}.tmp_{uuid.uuid4().hex[:8]}"
+        try:
+            with open(tmp_dst, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerows(rows)
+            os.replace(tmp_dst, dst_path)
+        finally:
+            if os.path.exists(tmp_dst):
+                try:
+                    os.remove(tmp_dst)
+                except OSError:
+                    pass
 
         if formula_count > 0:
             metrics["defused_formulas"] += formula_count
@@ -598,40 +928,73 @@ class DocumentSanitizer:
         doc = fitz.open(src_path)
         disarmed = 0
         redacted_total = 0
+        tmp_dst = f"{dst_path}.tmp_{uuid.uuid4().hex[:8]}"
 
         try:
             if deep_cdr:
-                dangerous_keys = ("JavaScript", "JS", "Launch", "OpenAction", "AA", "RichMedia", "EmbeddedFiles")
+                try:
+                    for emb_name in list(doc.embfile_names()):
+                        doc.embfile_del(emb_name)
+                        disarmed += 1
+                except Exception:
+                    pass
                 for xref in range(1, doc.xref_length()):
-                    try:
-                        obj_str = doc.xref_object(xref, compressed=False)
-                    except Exception:
-                        continue
-                    for dkey in dangerous_keys:
-                        if f"/{dkey}" in obj_str:
-                            try:
-                                doc.xref_set_key(xref, dkey, "null")
-                                disarmed += 1
-                            except Exception:
-                                pass
+                    disarmed += _disarm_pdf_xref(doc, xref)
                 if disarmed > 0:
                     metrics["disarmed_pdf_objects"] += disarmed
                     actions_taken.append(f"Deep CDR: Disarmed {disarmed} active PDF trigger(s) (/JavaScript, /Launch).")
 
             if redact_pii:
-                active_regexes = [CCCD_12_RE, VN_PHONE_RE, BANK_ACCOUNT_CONTEXT_RE, MST_CONTEXT_RE, EMAIL_PII_RE]
+                enabled = {
+                    t.strip().lower()
+                    for t in (pii_types or ["cccd", "phone", "bank_account", "mst", "email"])
+                }
+                active_patterns: List[Tuple[str, re.Pattern[str]]] = []
+                if "bank_account" in enabled or "bank" in enabled:
+                    active_patterns.append(("bank_account", BANK_ACCOUNT_CONTEXT_RE))
+                if "mst" in enabled or "tax" in enabled:
+                    active_patterns.append(("mst", MST_CONTEXT_RE))
+                if "cccd" in enabled:
+                    active_patterns.append(("cccd", CCCD_12_RE))
+                if "phone" in enabled:
+                    active_patterns.append(("phone", VN_PHONE_RE))
+                if "email" in enabled:
+                    active_patterns.append(("email", EMAIL_PII_RE))
+
                 for page in doc:
-                    page_text = page.get_text("text") or ""
                     page_hits = 0
-                    for rgx in active_regexes:
-                        for m in rgx.finditer(page_text):
-                            matched_str = m.group(0).strip()
-                            if not matched_str:
+                    text_dict = page.get_text("dict") or {}
+                    for block in text_dict.get("blocks", []):
+                        if block.get("type") != 0:
+                            continue
+                        for line in block.get("lines", []):
+                            line_text = "".join(
+                                span.get("text", "") for span in line.get("spans", [])
+                            )
+                            if not line_text.strip():
                                 continue
-                            quads = page.search_for(matched_str)
-                            for q in quads:
-                                page.add_redact_annot(q, text="[REDACTED]", fill=(0.1, 0.1, 0.1))
-                                page_hits += 1
+                            bbox = line.get("bbox")
+                            clip_rect = (
+                                fitz.Rect(bbox[0] - 2, bbox[1] - 2, bbox[2] + 2, bbox[3] + 2)
+                                if bbox
+                                else None
+                            )
+                            for kind, rgx in active_patterns:
+                                for m in rgx.finditer(line_text):
+                                    if kind in ("bank_account", "mst"):
+                                        target_str = m.group(0)[len(m.group(1)):].strip()
+                                    else:
+                                        target_str = m.group(0).strip()
+                                    if not target_str:
+                                        continue
+                                    quads = (
+                                        page.search_for(target_str, clip=clip_rect)
+                                        if clip_rect is not None
+                                        else page.search_for(target_str)
+                                    )
+                                    for q in quads:
+                                        page.add_redact_annot(q, text="[REDACTED]", fill=(0.1, 0.1, 0.1))
+                                        page_hits += 1
                     if page_hits > 0:
                         page.apply_redactions()
                         redacted_total += page_hits
@@ -648,9 +1011,18 @@ class DocumentSanitizer:
                 metrics["stripped_metadata_fields"] += 1
                 actions_taken.append("Scrubbed PDF Info & XMP metadata.")
 
-            doc.save(dst_path, garbage=4, deflate=True)
+            doc.save(tmp_dst, garbage=4, deflate=True)
         finally:
             doc.close()
+
+        try:
+            os.replace(tmp_dst, dst_path)
+        finally:
+            if os.path.exists(tmp_dst):
+                try:
+                    os.remove(tmp_dst)
+                except OSError:
+                    pass
 
 
 def sanitize_document(

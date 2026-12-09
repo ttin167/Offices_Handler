@@ -65,7 +65,10 @@ _ALLOWED_HTML_TAGS = frozenset({
     "tbody", "td", "tfoot", "th", "thead", "tr", "u", "ul",
 })
 
-_VOID_HTML_TAGS = frozenset({"br", "col", "hr", "img"})
+_VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "frame", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
 
 _BLOCKED_CONTAINER_TAGS = frozenset({
     "applet", "base", "button", "embed", "form", "frame", "frameset",
@@ -132,7 +135,7 @@ class SafeEmailHTMLSanitizer(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
         if t in _BLOCKED_CONTAINER_TAGS:
-            if self._blocked_depth > 0:
+            if t not in _VOID_HTML_TAGS and self._blocked_depth > 0:
                 self._blocked_depth -= 1
             return
         if self._blocked_depth > 0 or t not in _ALLOWED_HTML_TAGS or t in _VOID_HTML_TAGS:
@@ -466,7 +469,7 @@ def _parse_msg_with_fallbacks(msg_path: str) -> Dict[str, Any]:
     native_err: Optional[Exception] = None
     try:
         native_res = _parse_cfbf_msg_native(abs_path)
-        if native_res.get("body_text") or native_res.get("body_html") or native_res.get("subject") != "(Không có tiêu đề)":
+        if native_res.get("body_text") or native_res.get("body_html"):
             return native_res
     except Exception as exc:
         native_err = exc
@@ -521,47 +524,72 @@ def _parse_msg_with_fallbacks(msg_path: str) -> Dict[str, Any]:
     except Exception:
         pass
 
-    # 3. Outlook COM fallback on Windows (especially useful for compressed RTF-only `.msg`)
+    # 3. Outlook COM fallback on Windows wrapped with ComProcessWatchdog + CoInitialize + item.Close
     if sys.platform == "win32":
-        try:
+        def _outlook_com_read() -> Dict[str, Any]:
+            import pythoncom  # type: ignore
             import win32com.client  # type: ignore
 
-            outlook = win32com.client.Dispatch("Outlook.Application")
-            ns = outlook.GetNamespace("MAPI")
-            item = ns.OpenSharedItem(abs_path)
-            attachments = []
-            seen_names = set()
-            with tempfile.TemporaryDirectory() as tmp_att_dir:
-                for idx in range(1, getattr(item.Attachments, "Count", 0) + 1):
-                    att = item.Attachments.Item(idx)
-                    safe_fn = _dedup_filename(
-                        _sanitize_attachment_filename(getattr(att, "FileName", None), idx),
-                        seen_names,
-                    )
-                    tmp_p = os.path.join(tmp_att_dir, safe_fn)
-                    att.SaveAsFile(tmp_p)
-                    if os.path.isfile(tmp_p):
-                        payload = Path(tmp_p).read_bytes()
-                        attachments.append(
-                            {
-                                "filename": safe_fn,
-                                "size_bytes": len(payload),
-                                "content_type": "application/octet-stream",
-                                "payload": payload,
-                            }
+            pythoncom.CoInitialize()
+            outlook = None
+            item = None
+            try:
+                outlook = win32com.client.Dispatch("Outlook.Application")
+                ns = outlook.GetNamespace("MAPI")
+                item = ns.OpenSharedItem(abs_path)
+                attachments_com: List[Dict[str, Any]] = []
+                seen_com: set[str] = set()
+                with tempfile.TemporaryDirectory() as tmp_att_dir:
+                    att_collection = getattr(item, "Attachments", None)
+                    att_count = getattr(att_collection, "Count", 0) if att_collection is not None else 0
+                    for idx in range(1, att_count + 1):
+                        att = att_collection.Item(idx)
+                        safe_fn = _dedup_filename(
+                            _sanitize_attachment_filename(getattr(att, "FileName", None), idx),
+                            seen_com,
                         )
-            return {
-                "format": "msg",
-                "engine": "outlook_com",
-                "subject": str(getattr(item, "Subject", "") or "(Không có tiêu đề)"),
-                "from": str(getattr(item, "SenderName", "") or getattr(item, "SenderEmailAddress", "") or ""),
-                "to": str(getattr(item, "To", "") or ""),
-                "cc": str(getattr(item, "CC", "") or ""),
-                "date": str(getattr(item, "SentOn", "") or ""),
-                "body_text": str(getattr(item, "Body", "") or ""),
-                "body_html": str(getattr(item, "HTMLBody", "") or ""),
-                "attachments": attachments,
-            }
+                        tmp_p = os.path.join(tmp_att_dir, safe_fn)
+                        att.SaveAsFile(tmp_p)
+                        if os.path.isfile(tmp_p):
+                            payload = Path(tmp_p).read_bytes()
+                            attachments_com.append(
+                                {
+                                    "filename": safe_fn,
+                                    "size_bytes": len(payload),
+                                    "content_type": "application/octet-stream",
+                                    "payload": payload,
+                                }
+                            )
+                return {
+                    "format": "msg",
+                    "engine": "outlook_com",
+                    "subject": str(getattr(item, "Subject", "") or "(Không có tiêu đề)"),
+                    "from": str(getattr(item, "SenderName", "") or getattr(item, "SenderEmailAddress", "") or ""),
+                    "to": str(getattr(item, "To", "") or ""),
+                    "cc": str(getattr(item, "CC", "") or ""),
+                    "date": str(getattr(item, "SentOn", "") or ""),
+                    "body_text": str(getattr(item, "Body", "") or ""),
+                    "body_html": str(getattr(item, "HTMLBody", "") or ""),
+                    "attachments": attachments_com,
+                }
+            finally:
+                if item is not None:
+                    try:
+                        # olDiscard = 1 closes item without prompting/saving
+                        item.Close(1)
+                    except Exception:
+                        pass
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+        try:
+            try:
+                from core.converter.com_watchdog import ComProcessWatchdog
+                return ComProcessWatchdog.run_with_timeout(_outlook_com_read, timeout_sec=15.0, app_type="outlook")
+            except ImportError:
+                return _outlook_com_read()
         except Exception:
             pass
 

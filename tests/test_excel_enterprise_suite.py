@@ -366,6 +366,94 @@ class TestExcelEnterpriseSuite(unittest.TestCase):
             self.assertTrue(snap2.get("streaming_mode"))
             self.assertGreater(len(snap2["sheets"][0]["cells"]), 10)
 
+    def test_batch_c_xlsx_writer_reader_validator_streaming_fixes(self):
+        """Regression tests for xlsx-2-1, 2-2, 2-4, 2-9, 2-10, and 2-12."""
+        from openpyxl.styles.colors import Color
+        from core.xlsx.reader import read_xlsx
+        from core.xlsx.validator import detect_section_boundaries, validate_excel_sheet
+
+        # 1. xlsx-2-1 & xlsx-2-2 & xlsx-2-4: index dashboard preserves populated A1 + sheet quotes,
+        # populate_table_data uses 0-based id_columns consistently, and save() works with no args
+        path_c = os.path.join(self.dpath, "batch_c_writer.xlsx")
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Sales'26"
+        ws["A1"] = "RowNo"
+        ws["B1"] = "EmpCode"
+        ws["C1"] = "Qty"
+        ws["D1"] = "Total"
+        wb.save(path_c)
+        wb.close()
+
+        eng = UniversalExcelEngine(path_c)
+        eng.populate_table_data(
+            "Sales'26",
+            start_row=2,
+            rows_data=[[1, "0099", 5, "=C2*10"]],
+            id_columns=[1],
+        )
+        ws_pop = eng.get_sheet("Sales'26")
+        # id_columns=[1] only formats offset 1 (col B), NOT col A (curr_col=1)!
+        self.assertNotEqual(ws_pop["A2"].number_format, "@")
+        self.assertEqual(ws_pop["A2"].value, 1)
+        self.assertEqual(ws_pop["B2"].number_format, "@")
+        self.assertEqual(ws_pop["B2"].value, "0099")
+        self.assertEqual(ws_pop["D2"].value, "=C2*10")
+
+        idx_ws = eng.create_index_dashboard(back_links=True)
+        # Escaped apostrophe in hyperlink
+        self.assertIn("''26", idx_ws["E4"].value)
+        # Row 1 inserted above populated header, preserving "RowNo" at A2 and shifting D2 formula to D3!
+        self.assertIn("=HYPERLINK", ws_pop["A1"].value)
+        self.assertEqual(ws_pop["A2"].value, "RowNo")
+        self.assertEqual(ws_pop["D3"].value, "=C3*10")
+
+        # Duplicate save() shadow removed -> in-place save() without arg works cleanly
+        saved_path = eng.save()
+        self.assertEqual(os.path.abspath(saved_path), os.path.abspath(path_c))
+
+        # 2. xlsx-2-9: read_xlsx evaluates uncached formulas and resolves theme colors (not '#000000')
+        path_r = os.path.join(self.dpath, "batch_c_reader.xlsx")
+        wb_r = openpyxl.Workbook()
+        ws_r = wb_r.active
+        ws_r.title = "ThemeTest"
+        ws_r["A1"] = 10
+        ws_r["A2"] = 25
+        ws_r["A3"] = "=SUM(A1:A2)"
+        ws_r["A3"].font = openpyxl.styles.Font(color=Color(theme=4))
+        ws_r["A3"].fill = openpyxl.styles.PatternFill(fill_type="solid", fgColor=Color(theme=4, tint=0.4))
+        wb_r.save(path_r)
+        wb_r.close()
+
+        snap = read_xlsx(path_r, streaming=False)
+        cells = {c["address"]: c for c in snap["sheets"][0]["cells"]}
+        self.assertEqual(cells["A3"]["value"], 35)
+        self.assertEqual(cells["A3"]["formula"], "=SUM(A1:A2)")
+        self.assertEqual(cells["A3"]["format"]["font_color"], "#4F81BD")
+        self.assertNotEqual(cells["A3"]["format"]["fill_color"], "#000000")
+
+        # 3. xlsx-2-10: validator scans beyond row 64 / col 39 and releases file handle on error
+        path_v = os.path.join(self.dpath, "batch_c_validator.xlsx")
+        wb_v = openpyxl.Workbook()
+        ws_v = wb_v.active
+        ws_v.title = "BigSheet"
+        ws_v.cell(row=10, column=1, value="Condition")
+        ws_v.cell(row=70, column=1, value="Confirm")
+        ws_v.cell(row=75, column=1, value="Result")
+        ws_v.cell(row=9, column=45, value="TC_45")
+        wb_v.save(path_v)
+        cr, cfr, rr, _, _, max_tc = detect_section_boundaries(ws_v)
+        wb_v.close()
+        self.assertEqual((cr, cfr, rr, max_tc), (10, 70, 75, 45))
+
+        with self.assertRaises(ValueError):
+            validate_excel_sheet(path_v, target_sheet="MissingSheet")
+        os.remove(path_v)  # Proves workbook handle was closed on error (Windows file lock guard)
+
+        # 4. xlsx-2-12: stream_read_xlsx raises ValueError for nonexistent sheet_name
+        with self.assertRaises(ValueError):
+            list(stream_read_xlsx(path_r, sheet_name="NoSuchSheet"))
+
 
 if __name__ == "__main__":
     unittest.main()

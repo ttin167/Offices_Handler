@@ -78,90 +78,85 @@ def handle_xlsx_inspect_schema(handler: Any) -> None:
             )
             return
 
-        # Support legacy .xls, binary .xlsb, or password-protected workbooks
+        # Support legacy .xls, binary .xlsb, or password-protected workbooks using isolated temp directory
+        import tempfile
+
         target_xlsx = src
-        tmp_cleanup_paths: List[str] = []
         open_pwd = str(body.get("password") or "")
-        if ext == ".xls":
-            try:
-                from core.converter.pdf_renderer import convert_xls_to_xlsx
-                import tempfile
-                tmp_xlsx = os.path.join(tempfile.gettempdir(), f"inspect_{os.path.basename(src)}x")
-                target_xlsx = convert_xls_to_xlsx(src, tmp_xlsx)
-                tmp_cleanup_paths.append(target_xlsx)
-            except Exception:
-                pass
-        elif ext == ".xlsb":
-            try:
-                from core.xlsx.advanced_formats import convert_xlsb_to_xlsx
-                import tempfile
-                tmp_xlsx = os.path.join(tempfile.gettempdir(), f"inspect_{os.path.splitext(os.path.basename(src))[0]}.xlsx")
-                target_xlsx = convert_xlsb_to_xlsx(src, tmp_xlsx)
-                tmp_cleanup_paths.append(target_xlsx)
-            except Exception:
-                pass
-
-        if open_pwd:
-            try:
-                from core.xlsx.advanced_formats import unlock_encrypted_xlsx
-                import tempfile
-                tmp_dec = os.path.join(tempfile.gettempdir(), f"inspect_dec_{os.path.splitext(os.path.basename(src))[0]}.xlsx")
-                dec_res = unlock_encrypted_xlsx(target_xlsx, open_pwd, output_path=tmp_dec)
-                target_xlsx = dec_res.get("output_path") or tmp_dec
-                tmp_cleanup_paths.append(target_xlsx)
-            except Exception as unlock_exc:
-                send_error(handler, f"Không thể mở file Excel mã hóa: {unlock_exc}", status=400)
-                return
-
-        wb = openpyxl.load_workbook(target_xlsx, read_only=True, data_only=True)
-        try:
-            sheets = list(wb.sheetnames)
-            columns_by_sheet: dict[str, List[str]] = {}
-            row_counts: dict[str, int] = {}
-
-            for sname in sheets:
-                ws = wb[sname]
-                detected_cols: List[str] = []
-                fallback_cols: List[str] = []
-                for row in ws.iter_rows(min_row=1, max_row=15, values_only=True):
-                    if not row:
-                        continue
-                    cleaned = [str(c).strip() for c in row if c is not None and str(c).strip() != ""]
-                    if len(cleaned) >= 2:
-                        seen: set[str] = set()
-                        for c in cleaned:
-                            if c not in seen:
-                                seen.add(c)
-                                detected_cols.append(c)
-                        break
-                    if len(cleaned) == 1 and not fallback_cols:
-                        fallback_cols = cleaned
-
-                columns_by_sheet[sname] = detected_cols or fallback_cols
+        with tempfile.TemporaryDirectory(prefix="xlsx_inspect_", ignore_cleanup_errors=True) as tmp_dir:
+            if ext == ".xls":
                 try:
-                    row_counts[sname] = int(ws.max_row or 0)
-                except Exception:
-                    row_counts[sname] = 0
+                    from core.converter.pdf_renderer import convert_xls_to_xlsx
 
-            send_json(
-                handler,
-                {
-                    "success": True,
-                    "filename": os.path.basename(src),
-                    "sheets": sheets,
-                    "active_sheet": sheets[0] if sheets else "",
-                    "columns_by_sheet": columns_by_sheet,
-                    "row_counts": row_counts,
-                },
-            )
-        finally:
-            wb.close()
-            for tmp_p in tmp_cleanup_paths:
+                    tmp_xlsx = os.path.join(tmp_dir, f"inspect_{os.path.splitext(os.path.basename(src))[0]}.xlsx")
+                    target_xlsx = convert_xls_to_xlsx(src, tmp_xlsx)
+                except Exception as conv_exc:
+                    send_error(handler, f"Không thể chuyển đổi tệp .xls để đọc cấu trúc: {conv_exc}", status=400)
+                    return
+            elif ext == ".xlsb":
                 try:
-                    if tmp_p and tmp_p != src and os.path.isfile(tmp_p):
-                        os.remove(tmp_p)
-                except OSError:
-                    pass
+                    from core.xlsx.advanced_formats import convert_xlsb_to_xlsx
+
+                    tmp_xlsx = os.path.join(tmp_dir, f"inspect_{os.path.splitext(os.path.basename(src))[0]}.xlsx")
+                    target_xlsx = convert_xlsb_to_xlsx(src, tmp_xlsx)
+                except Exception as conv_exc:
+                    send_error(handler, f"Không thể chuyển đổi tệp .xlsb để đọc cấu trúc: {conv_exc}", status=400)
+                    return
+
+            if open_pwd:
+                try:
+                    from core.xlsx.advanced_formats import unlock_encrypted_xlsx
+
+                    tmp_dec = os.path.join(tmp_dir, f"inspect_dec_{os.path.splitext(os.path.basename(src))[0]}.xlsx")
+                    dec_res = unlock_encrypted_xlsx(target_xlsx, open_pwd, output_path=tmp_dec)
+                    target_xlsx = dec_res.get("output_path") or tmp_dec
+                except Exception as unlock_exc:
+                    send_error(handler, f"Không thể mở file Excel mã hóa: {unlock_exc}", status=400)
+                    return
+
+            wb = openpyxl.load_workbook(target_xlsx, read_only=True, data_only=True)
+            try:
+                sheets = list(wb.sheetnames)
+                columns_by_sheet: dict[str, List[str]] = {}
+                row_counts: dict[str, int] = {}
+
+                for sname in sheets:
+                    ws = wb[sname]
+                    detected_cols: List[str] = []
+                    fallback_cols: List[str] = []
+                    for row in ws.iter_rows(min_row=1, max_row=15, values_only=True):
+                        if not row:
+                            continue
+                        cleaned = [str(c).strip() for c in row if c is not None and str(c).strip() != ""]
+                        if len(cleaned) >= 2:
+                            seen: set[str] = set()
+                            for c in cleaned:
+                                if c not in seen:
+                                    seen.add(c)
+                                    detected_cols.append(c)
+                            break
+                        if len(cleaned) == 1 and not fallback_cols:
+                            fallback_cols = cleaned
+
+                    columns_by_sheet[sname] = detected_cols or fallback_cols
+                    try:
+                        row_counts[sname] = int(ws.max_row or 0)
+                    except Exception:
+                        row_counts[sname] = 0
+
+                send_json(
+                    handler,
+                    {
+                        "success": True,
+                        "filename": os.path.basename(src),
+                        "sheets": sheets,
+                        "active_sheet": sheets[0] if sheets else "",
+                        "columns_by_sheet": columns_by_sheet,
+                        "row_counts": row_counts,
+                    },
+                )
+            finally:
+                wb.close()
     except Exception as exc:
         send_error(handler, f"Lỗi đọc cấu trúc cột Excel: {exc}", status=500)
 
@@ -586,8 +581,13 @@ def handle_xlsx_set_cell(handler: Any) -> None:
     """Atomic Excel cell/formula write preserving styles and merged cells."""
     try:
         from core.xlsx.writer import UniversalExcelEngine
+        from server.schema_validator import validate_endpoint_payload
 
         body = read_json_body(handler)
+        val_err = validate_endpoint_payload("POST", "/api/xlsx/set-cell", body)
+        if val_err:
+            send_error(handler, val_err, status=400)
+            return
         src = _resolve_required_input(body)
         if not src:
             send_error(handler, "Thiếu hoặc không tìm thấy tệp Excel nguồn hợp lệ.", status=400)

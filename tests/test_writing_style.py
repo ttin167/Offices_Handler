@@ -223,3 +223,48 @@ def test_rest_routes_and_cli_docx_style(tmp_path: Path, capsys: Any) -> None:
     assert captured["success"] is True
     assert out_txt.is_file()
     assert "không được" in out_txt.read_text(encoding="utf-8")
+
+
+def test_core_misc_2_11_12_run_spacing_merged_table_dedup_and_offsets(tmp_path: Path) -> None:
+    """core-misc-2, 11, 12: Inter-run spaces, merged-cell deduplication, and original-text offsets."""
+    # 1. core-misc-12: StyleFinding.start/end align identically with original paragraph text
+    para = (
+        'Xem "đoạn trích rất dài không cần chỉnh sửa" tại '
+        "https://example.com/very/long/url/with/segments/{{MaHoSo}} rồi ko đc làm và và nhé."
+    )
+    res_ana = analyze_writing_style(para, style_id="hanh_chinh")
+    offset_findings = [f for f in res_ana.findings if f.start is not None and f.end is not None]
+    assert len(offset_findings) >= 2
+    for f in offset_findings:
+        assert para[f.start : f.end].lower() == f.matched_text.lower()
+
+    # 2. core-misc-2 & 11: Mixed-format runs keep spaces; merged 2x2 table cell counted/edited once
+    src = tmp_path / "mixed_and_merged.docx"
+    doc = Document()
+    p = doc.add_paragraph()
+    r1 = p.add_run("Cần kiểm tra ko ")
+    r1.bold = True
+    r2 = p.add_run("đc bỏ sót nhé.")
+    r2.italic = True
+
+    tbl = doc.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).merge(tbl.cell(1, 1))
+    tbl.cell(0, 0).text = "Cái này ko đc thiếu."
+    doc.save(str(src))
+
+    pre_diag = analyze_docx_writing_style(str(src), style_id="hanh_chinh")
+    assert pre_diag["paragraphs_scanned"] == 2
+    # Should detect 1 shorthand occurrence in merged cell (not 4 copies) + paragraph findings
+    merged_word_findings = [
+        f for f in pre_diag["findings"] if f["paragraph_index"] == 1 and f["rule_id"] == "STYLE_SHORTHAND_KO"
+    ]
+    assert len(merged_word_findings) == 1
+
+    out = tmp_path / "mixed_and_merged_out.docx"
+    apply_res = apply_writing_style_to_docx(str(src), output_path=str(out), style_id="hanh_chinh", mode="safe")
+    assert apply_res["ok"] is True
+
+    out_doc = Document(str(out))
+    p_text = out_doc.paragraphs[0].text
+    assert p_text == "Cần kiểm tra không được bỏ sót."
+    assert out_doc.tables[0].cell(0, 0).text == "nội dung này không được thiếu." or "không được thiếu" in out_doc.tables[0].cell(0, 0).text

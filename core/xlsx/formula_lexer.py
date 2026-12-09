@@ -25,8 +25,8 @@ _SHEET_PREFIX_PATTERN = r"(?:(?:'[^']+'(?::'[^']+')?|[A-Za-z0-9_.]+(?::[A-Za-z0-
 _TOKEN_SPEC = [
     ('STRING',     r'"(?:[^"]|"")*"'),
     ('ERROR',      r'#(?:DIV/0!|N/A|VALUE!|REF!|NAME\?|NUM!|NULL!)'),
+    ('RANGE',      _SHEET_PREFIX_PATTERN + r"(?:\$?[A-Za-z]{1,3}\$?[0-9]+:\$?[A-Za-z]{1,3}\$?[0-9]+|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|(?<![\w.])\$?[0-9]+:\$?[0-9]+)\b(?!\s*!)"),
     ('NUMBER',     r'\d+(?:\.\d+)?(?:[eE][+-]?\d+)?'),
-    ('RANGE',      _SHEET_PREFIX_PATTERN + r"\$?[A-Za-z]+\$?[0-9]+:\$?[A-Za-z]+\$?[0-9]+"),
     ('CELL',       _SHEET_PREFIX_PATTERN + r"\$?[A-Za-z]+\$?[0-9]+\b"),
     ('STRUCT_REF', r'[A-Za-z_][A-Za-z0-9_.]*\[(?:[^\[\]]|\[[^\[\]]*\])*\]'),
     ('FUNC',       r'(?:_xlfn\.|_xlws\.)?[A-Za-z_][A-Za-z0-9_.]*(?=\s*\()'),
@@ -88,60 +88,138 @@ def _match_wildcard(text: str, pattern: str) -> bool:
         return text.lower() == pattern.lower()
 
 
+def _parse_date_literal_only(val: Any) -> Optional[datetime.date]:
+    """Parse explicit date objects or formatted date strings without treating plain numbers as dates."""
+    if isinstance(val, bool) or val is None or val == "":
+        return None
+    if isinstance(val, datetime.datetime):
+        return val.date()
+    if isinstance(val, datetime.date):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not any(sep in s for sep in ("-", "/")):
+            return None
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return datetime.datetime.strptime(s, fmt).date()
+            except ValueError:
+                continue
+    return None
+
+
+def _compare_pair(left: Any, right: Any, op: str) -> bool:
+    if op == "<=":
+        return left <= right
+    if op == ">=":
+        return left >= right
+    if op == "<":
+        return left < right
+    if op == ">":
+        return left > right
+    if op == "=":
+        return left == right
+    if op == "<>":
+        return left != right
+    return False
+
+
 def matches_excel_criteria(val: Any, criteria: Any) -> bool:
-    """Evaluates Excel criteria condition (numbers, strings, comparisons, wildcards)."""
+    """Evaluates Excel criteria condition (numbers, booleans, dates, strings, comparisons, wildcards)."""
     if criteria is None:
         return val is None or val == ""
 
+    if isinstance(criteria, bool):
+        return isinstance(val, bool) and val is criteria
+
+    if isinstance(criteria, (datetime.date, datetime.datetime)):
+        c_date = _to_date(criteria)
+        v_date = _to_date(val)
+        return v_date is not None and c_date is not None and v_date == c_date
+
     if isinstance(criteria, (int, float)):
-        try:
-            return float(val) == float(criteria)
-        except (ValueError, TypeError):
+        if isinstance(val, bool):
             return False
+        v_num = float((val.date() - _EXCEL_EPOCH).days) if isinstance(val, (datetime.date, datetime.datetime)) else _to_strict_num(val)
+        return v_num is not None and v_num == float(criteria)
 
     crit_str = str(criteria).strip()
-    m = re.match(r'^(<=|>=|<>|<|>|=)(.*)$', crit_str)
+    m = re.match(r"^(<=|>=|<>|<|>|=)(.*)$", crit_str)
     if m:
         op = m.group(1)
         target = m.group(2).strip()
+        up_target = target.upper()
 
+        if up_target in ("TRUE", "FALSE") and op in ("=", "<>"):
+            t_bool = (up_target == "TRUE")
+            is_match = isinstance(val, bool) and (val is t_bool)
+            return is_match if op == "=" else (not is_match)
+
+        # Strict numeric comparison (exclude Python bool subclassing int)
         try:
             target_num = float(target)
-            val_num = float(val)
-            if op == '<=':
-                return val_num <= target_num
-            elif op == '>=':
-                return val_num >= target_num
-            elif op == '<':
-                return val_num < target_num
-            elif op == '>':
-                return val_num > target_num
-            elif op == '=':
-                return val_num == target_num
-            elif op == '<>':
-                return val_num != target_num
         except (ValueError, TypeError):
-            v_str = str(val if val is not None else "")
-            if op == '=':
-                return _match_wildcard(v_str, target)
-            elif op == '<>':
-                return not _match_wildcard(v_str, target)
-            elif op == '<':
-                return v_str.lower() < target.lower()
-            elif op == '>':
-                return v_str.lower() > target.lower()
-            elif op == '<=':
-                return v_str.lower() <= target.lower()
-            elif op == '>=':
-                return v_str.lower() >= target.lower()
+            target_num = None
+
+        if target_num is not None:
+            if val is None or val == "":
+                return op == "<>"
+            if isinstance(val, bool):
+                return op == "<>"
+            val_num = (
+                float((val.date() - _EXCEL_EPOCH).days)
+                if isinstance(val, (datetime.date, datetime.datetime))
+                else _to_strict_num(val)
+            )
+            if val_num is None:
+                return op == "<>"
+            return _compare_pair(val_num, target_num, op)
+
+        # Non-ISO and ISO date criteria comparison
+        target_date = _parse_date_literal_only(target)
+        if target_date is not None:
+            if val is None or val == "" or isinstance(val, bool):
+                return op == "<>"
+            val_date = _to_date(val)
+            if val_date is None:
+                return op == "<>"
+            return _compare_pair(val_date, target_date, op)
+
+        v_str = str(val if val is not None else "")
+        if op == "=":
+            return _match_wildcard(v_str, target)
+        if op == "<>":
+            return not _match_wildcard(v_str, target)
+        if op == "<":
+            return v_str.lower() < target.lower()
+        if op == ">":
+            return v_str.lower() > target.lower()
+        if op == "<=":
+            return v_str.lower() <= target.lower()
+        if op == ">=":
+            return v_str.lower() >= target.lower()
+
+    if isinstance(val, bool):
+        up_crit = crit_str.upper()
+        if up_crit in ("TRUE", "FALSE"):
+            return val is (up_crit == "TRUE")
+        return False
+
+    crit_up = crit_str.upper()
+    if crit_up in ("TRUE", "FALSE"):
+        return False
+
+    if not any(ch in crit_str for ch in ("*", "?")):
+        c_date = _parse_date_literal_only(crit_str)
+        if c_date is not None:
+            v_date = _to_date(val)
+            return v_date is not None and v_date == c_date
 
     v_str = str(val if val is not None else "")
-    try:
-        if isinstance(val, (int, float)) or (isinstance(val, str) and val.replace('.', '', 1).isdigit()):
-            if crit_str.replace('.', '', 1).isdigit():
-                return float(val) == float(crit_str)
-    except Exception:
-        pass
+    crit_num = _to_strict_num(crit_str)
+    val_num = _to_strict_num(val) if not isinstance(val, bool) else None
+    if crit_num is not None and val_num is not None:
+        return val_num == crit_num
 
     return _match_wildcard(v_str, crit_str)
 
@@ -377,6 +455,38 @@ def _safe_div_scalar(a: Any, b: Any) -> Any:
     return an / bn
 
 
+def _safe_pow_scalar(a: Any, b: Any) -> Any:
+    """Bounded IEEE-754 exponentiation protecting against CPU/memory DoS (xlsx-1-12)."""
+    if isinstance(a, str) and a.startswith('#'):
+        return a
+    if isinstance(b, str) and b.startswith('#'):
+        return b
+    an, bn = _to_num(a), _to_num(b)
+    if an is None or bn is None:
+        return "#VALUE!"
+    base = float(an)
+    exp = float(bn)
+    if base == 0.0 and exp < 0.0:
+        return "#DIV/0!"
+    if base < 0.0 and not exp.is_integer():
+        return "#NUM!"
+    if abs(exp) > 10_000_000.0:
+        return "#NUM!"
+    if abs(base) > 1.0 and exp > 0.0:
+        try:
+            if exp * math.log10(abs(base)) > 308.5:
+                return "#NUM!"
+        except (ValueError, OverflowError):
+            return "#NUM!"
+    try:
+        res = math.pow(base, exp)
+    except (ValueError, OverflowError):
+        return "#NUM!"
+    if not math.isfinite(res):
+        return "#NUM!"
+    return res
+
+
 def _safe_add(a: Any, b: Any) -> Any:
     return _broadcast_op(a, b, _safe_add_scalar)
 
@@ -391,6 +501,10 @@ def _safe_mult(a: Any, b: Any) -> Any:
 
 def _safe_div(a: Any, b: Any) -> Any:
     return _broadcast_op(a, b, _safe_div_scalar)
+
+
+def _safe_pow(a: Any, b: Any) -> Any:
+    return _broadcast_op(a, b, _safe_pow_scalar)
 
 
 def _concat_scalar_str(v: Any) -> str:
@@ -604,6 +718,8 @@ class SafeFormulaASTTransformer(ast.NodeTransformer):
             func_name = "_XL_SUB"
         elif isinstance(node.op, ast.Mult):
             func_name = "_XL_MULT"
+        elif isinstance(node.op, ast.Pow):
+            func_name = "_XL_POW"
         elif isinstance(node.op, ast.BitAnd):
             func_name = "_XL_CONCAT"
 

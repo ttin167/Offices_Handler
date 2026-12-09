@@ -88,3 +88,17 @@ def test_project_tracker_module_delegates_to_core_tracker() -> None:
     assert hasattr(project_tracker, "OfficeWorkTracker")
     assert project_tracker.OfficeWorkTracker is OfficeWorkTracker
 
+
+def test_tracker_closes_handles_on_error(tmp_path: Path) -> None:
+    import os
+    import pytest
+
+    proj_file = tmp_path / "proj_err.xlsx"
+    task_file = tmp_path / "task_err.xlsx"
+    tracker = OfficeWorkTracker(project_file=proj_file, task_file=task_file)
+    tracker.init_project_tracking(force=True)
+
+    with pytest.raises(ValueError):
+        tracker.update_entry(code="NONEXISTENT-999", status="Done")
+    os.remove(proj_file)  # Proves workbook handle closed cleanly in finally (xlsx-2-13)
+

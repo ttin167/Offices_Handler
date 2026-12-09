@@ -110,7 +110,13 @@ def handle_copilot_search(handler: Any) -> None:
 @router.post("/api/copilot/chat")
 def handle_copilot_chat(handler: Any) -> None:
     """Executes RAG-augmented chat (enforces Local Ollama / Offline FTS5 RAG by default)."""
+    from server.schema_validator import validate_endpoint_payload
+
     body = read_json_body(handler)
+    val_err = validate_endpoint_payload("POST", "/api/copilot/chat", body)
+    if val_err:
+        send_error(handler, val_err, status=400)
+        return
     prompt = str(body.get("prompt") or body.get("message") or body.get("query") or "").strip()
     if not prompt:
         send_error(handler, "Tham số 'prompt' không được để trống.", status=400)

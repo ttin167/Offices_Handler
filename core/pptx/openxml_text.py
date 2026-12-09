@@ -344,6 +344,9 @@ def _format_bullet_paragraph(
     r_dot.font.bold = True
     r_dot.font.color.rgb = bullet_color or theme.get("accent_color", RGBColor(37, 99, 235))
 
+    eff_prefix_color = prefix_color if prefix_color is not None else theme.get("title_color", RGBColor(0, 0, 0))
+    eff_body_color = body_color if body_color is not None else theme.get("text_color", RGBColor(0, 0, 0))
+
     # Prefix run (bold)
     if prefix:
         clean_pre = prefix.rstrip(":") + ": "
@@ -351,20 +354,19 @@ def _format_bullet_paragraph(
             try:
                 from .math import add_math_text_to_paragraph
             except (ImportError, ValueError):
-                try:
-                    from core.pptx.math import add_math_text_to_paragraph
-                except (ImportError, ValueError):
-                    from core.pptx.math import add_math_text_to_paragraph  # type: ignore
+                from core.pptx.math import add_math_text_to_paragraph
+            pre_hex = (
+                f"{eff_prefix_color[0]:02X}{eff_prefix_color[1]:02X}{eff_prefix_color[2]:02X}"
+                if isinstance(eff_prefix_color, RGBColor)
+                else str(eff_prefix_color).lstrip("#")
+            )
             add_math_text_to_paragraph(
                 p,
                 clean_pre,
                 base_sz=round(eff_size * 100),
                 is_bold=True,
-                color="000000" if prefix_color is None else (
-                    f"{prefix_color[0]:02X}{prefix_color[1]:02X}{prefix_color[2]:02X}"
-                    if isinstance(prefix_color, RGBColor) else str(prefix_color).lstrip("#")
-                ),
-                typeface=theme.get("font_body", "Calibri")
+                color=pre_hex,
+                typeface=theme.get("font_body", "Calibri"),
             )
         else:
             r_pre = p.add_run()
@@ -372,27 +374,26 @@ def _format_bullet_paragraph(
             r_pre.font.name = theme.get("font_body", "Calibri")
             r_pre.font.size = Pt(eff_size)
             r_pre.font.bold = True
-            r_pre.font.color.rgb = prefix_color or theme.get("title_color", RGBColor(0, 0, 0))
+            r_pre.font.color.rgb = eff_prefix_color
 
     # Body run (regular, with math parsing if $ present)
     if "$" in body:
         try:
             from .math import add_math_text_to_paragraph
         except (ImportError, ValueError):
-            try:
-                from core.pptx.math import add_math_text_to_paragraph
-            except (ImportError, ValueError):
-                from core.pptx.math import add_math_text_to_paragraph  # type: ignore
+            from core.pptx.math import add_math_text_to_paragraph
+        body_hex = (
+            f"{eff_body_color[0]:02X}{eff_body_color[1]:02X}{eff_body_color[2]:02X}"
+            if isinstance(eff_body_color, RGBColor)
+            else str(eff_body_color).lstrip("#")
+        )
         add_math_text_to_paragraph(
             p,
             body,
             base_sz=round(eff_size * 100),
             is_bold=False,
-            color="000000" if body_color is None else (
-                f"{body_color[0]:02X}{body_color[1]:02X}{body_color[2]:02X}"
-                if isinstance(body_color, RGBColor) else str(body_color).lstrip("#")
-            ),
-            typeface=theme.get("font_body", "Calibri")
+            color=body_hex,
+            typeface=theme.get("font_body", "Calibri"),
         )
     else:
         r_body = p.add_run()
@@ -400,7 +401,7 @@ def _format_bullet_paragraph(
         r_body.font.name = theme.get("font_body", "Calibri")
         r_body.font.size = Pt(eff_size)
         r_body.font.bold = False
-        r_body.font.color.rgb = body_color or theme.get("text_color", RGBColor(0, 0, 0))
+        r_body.font.color.rgb = eff_body_color
 
 
 def _clean_slide_content(slide: Any) -> None:

@@ -80,6 +80,9 @@ def apply_tab_stop_to_paragraph(
         after_twips = 34
 
     pPr = p._p.get_or_add_pPr()
+    for tag_name in ("w:wordWrap", "w:spacing", "w:tabs"):
+        for old_el in pPr.findall(qn(tag_name)):
+            pPr.remove(old_el)
     p.text = ""
 
     # Disable word wrap
@@ -544,6 +547,20 @@ def separate_merged_heading_paragraphs(doc: DocumentType, red_headings: Dict[str
     return separated_count
 
 
+def _set_cell_text_clean(cell: Any, text_val: str) -> None:
+    """ERR_DOCX_002: Populate cell text through paragraph runs instead of overwriting `cell.text`."""
+    p = cell.paragraphs[0] if cell.paragraphs else cell.add_paragraph()
+    for extra_p in list(cell.paragraphs[1:]):
+        parent = extra_p._p.getparent()
+        if parent is not None:
+            parent.remove(extra_p._p)
+    for old_r in list(p.runs):
+        p._p.remove(old_r._r)
+    r = p.add_run(text_val)
+    r.font.name = "Calibri"
+    r.font.size = Pt(10)
+
+
 def heal_missing_table_text(doc: DocumentType, pdf_path: Optional[str] = None) -> int:
     """
     Heal empty cells in tables that were dropped by pdf2docx (e.g. hyperlinked emails or URLs).
@@ -582,11 +599,7 @@ def heal_missing_table_text(doc: DocumentType, pdf_path: Optional[str] = None) -
                                 for idx in empty_indices:
                                     cell = row.cells[idx]
                                     if not cell.text.strip():
-                                        cell.text = email
-                                        for p in cell.paragraphs:
-                                            for r in p.runs:
-                                                r.font.name = "Calibri"
-                                                r.font.size = Pt(10)
+                                        _set_cell_text_clean(cell, email)
                                         healed += 1
                                         break
                         # If still empty, check words
@@ -596,11 +609,7 @@ def heal_missing_table_text(doc: DocumentType, pdf_path: Optional[str] = None) -
                                 words = page.get_text("words")
                                 for w in words:
                                     if "@" in w[4] and "." in w[4]:
-                                        cell.text = w[4]
-                                        for p in cell.paragraphs:
-                                            for r in p.runs:
-                                                r.font.name = "Calibri"
-                                                r.font.size = Pt(10)
+                                        _set_cell_text_clean(cell, w[4])
                                         healed += 1
                                         break
     except Exception as e:
@@ -1128,11 +1137,11 @@ def safe_save_docx(doc: DocumentType, target_path: str, max_retries: int = 3, re
         except Exception as err:
             raise err
 
-    # Fallback to versioned filename
+    # Fallback to versioned filename with bounded retry count
     dir_name, base_name = os.path.split(target_path)
     stem, ext = os.path.splitext(base_name)
-    version = 2
-    while True:
+    max_versions = 50
+    for version in range(2, 2 + max_versions):
         candidate_name = f"{stem}_v{version}{ext}"
         candidate_path = os.path.join(dir_name, candidate_name)
         try:
@@ -1140,75 +1149,98 @@ def safe_save_docx(doc: DocumentType, target_path: str, max_retries: int = 3, re
             print(f"[FileLock Fallback] File locked by Word. Saved to alternative path: {candidate_name}")
             return candidate_path
         except PermissionError:
-            version += 1
+            continue
         except Exception as err:
             raise err
+    raise PermissionError(f"Could not save '{target_path}' or any versioned fallback up to v{1 + max_versions}")
 
 
 # ---------------------------------------------------------------------------
 # Orphan page-number paragraph remover
 # ---------------------------------------------------------------------------
 
-_ORPHAN_PAGE_RE = re.compile(
-    r'<w:p\b[^>]*>(?:(?!<w:p\b).)*?<w:t[^>]*>\s*(\d{1,3})\s*</w:t>(?:(?!<w:p\b).)*?</w:p>',
-    re.DOTALL
-)
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_W_BODY_TAG = f"{{{_W_NS}}}body"
+_W_P_TAG = f"{{{_W_NS}}}p"
+_W_T_TAG = f"{{{_W_NS}}}t"
+_ORPHAN_DISALLOWED_TAGS = frozenset({
+    f"{{{_W_NS}}}sectPr",
+    f"{{{_W_NS}}}drawing",
+    f"{{{_W_NS}}}pict",
+    f"{{{_W_NS}}}object",
+    f"{{{_W_NS}}}hyperlink",
+    f"{{{_W_NS}}}fldSimple",
+    f"{{{_W_NS}}}instrText",
+    f"{{{_W_NS}}}tbl",
+})
+_ORPHAN_DIGITS_RE = re.compile(r"^\d{1,3}$")
 
 
-def _is_orphan_page_paragraph(para_xml: str) -> bool:
+def _is_orphan_page_paragraph(para_elem: Any) -> bool:
     """
-    Return True if an XML paragraph snippet represents a standalone page number:
-    - Contains exactly one <w:t> element with a 1-3 digit value.
-    - Contains no <w:drawing> (image) or <w:hyperlink> elements.
-    - Contains no meaningful non-digit text runs.
+    Return True if an lxml `<w:p>` element is a direct child of `<w:body>`
+    representing a standalone 1-3 digit orphan page number (no table cells,
+    section breaks, drawings, VML picts, fields, or hyperlinks).
     """
-    # Must not contain images or hyperlinks
-    if '<w:drawing' in para_xml or '<w:hyperlink' in para_xml:
+    parent = para_elem.getparent()
+    if parent is None or parent.tag != _W_BODY_TAG:
         return False
-    # Collect all text content
-    texts = re.findall(r'<w:t[^>]*>(.*?)</w:t>', para_xml, re.DOTALL)
-    combined = ''.join(texts).strip()
-    # Matches if the whole text is just 1-3 digits
-    return bool(re.match(r'^\d{1,3}$', combined))
+
+    for child in para_elem.iter():
+        if child.tag in _ORPHAN_DISALLOWED_TAGS:
+            return False
+
+    texts = [t_el.text for t_el in para_elem.iter(_W_T_TAG) if t_el.text]
+    if not texts:
+        return False
+    combined = "".join(texts).strip()
+    return bool(_ORPHAN_DIGITS_RE.match(combined))
 
 
 def remove_orphan_page_numbers_from_zip(docx_path: str) -> int:
     """
     Post-save ZIP-level operation:
-    Removes paragraph elements from document.xml that are sole-digit orphan page numbers
-    injected by pdf2docx (e.g. <w:p>...<w:t>12</w:t>...</w:p> with no other content).
+    Removes direct `<w:body>` child `<w:p>` elements from `word/document.xml`
+    that are sole-digit orphan page numbers injected by pdf2docx, preserving
+    all table cell `<w:tc>` paragraphs (`ERR_DOCX_001`) and `<w:sectPr>` breaks.
     Returns count of removed paragraphs.
     """
+    tmp_path = docx_path + ".tmp_orphan"
     try:
-        # Read existing zip
-        with zipfile.ZipFile(docx_path, 'r') as z_in:
+        from lxml import etree as LET
+
+        with zipfile.ZipFile(docx_path, "r") as z_in:
             names = z_in.namelist()
             files = {name: z_in.read(name) for name in names}
             info_list = z_in.infolist()
 
-        doc_xml = files.get('word/document.xml', b'').decode('utf-8', errors='replace')
-
-        # Find and remove orphan page-number paragraphs
-        removed = 0
-
-        def _check_and_remove(m: re.Match) -> str:
-            nonlocal removed
-            if _is_orphan_page_paragraph(m.group()):
-                removed += 1
-                return ''
-            return m.group()
-
-        new_doc_xml = _ORPHAN_PAGE_RE.sub(_check_and_remove, doc_xml)
-
-        if removed == 0:
+        doc_bytes = files.get("word/document.xml", b"")
+        if not doc_bytes:
             return 0
 
-        files['word/document.xml'] = new_doc_xml.encode('utf-8')
+        parser = LET.XMLParser(resolve_entities=False, no_network=True, remove_blank_text=False)
+        root = LET.fromstring(doc_bytes, parser=parser)
+        body = root.find(_W_BODY_TAG)
+        if body is None:
+            return 0
 
-        # Rewrite zip in-place
-        tmp_path = docx_path + '.tmp_orphan'
+        to_remove = [
+            child
+            for child in list(body)
+            if child.tag == _W_P_TAG and _is_orphan_page_paragraph(child)
+        ]
+        if not to_remove:
+            return 0
+
+        for child in to_remove:
+            body.remove(child)
+
+        files["word/document.xml"] = LET.tostring(
+            root, xml_declaration=True, encoding="UTF-8", standalone=True
+        )
+
         info_map = {info.filename: info for info in info_list}
-        with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_DEFLATED) as z_out:
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as z_out:
             for name, data in files.items():
                 info = info_map.get(name)
                 if info:
@@ -1216,10 +1248,16 @@ def remove_orphan_page_numbers_from_zip(docx_path: str) -> int:
                 else:
                     z_out.writestr(name, data)
 
-        shutil.move(tmp_path, docx_path)
+        os.replace(tmp_path, docx_path)
+        removed = len(to_remove)
         print(f"[PageNumFix] Removed {removed} orphan page-number paragraphs from body.")
         return removed
     except Exception as e:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         print(f"[PageNumFix Warning] Could not remove orphan page numbers: {e}")
         return 0
 
@@ -1356,37 +1394,83 @@ def inject_page_number_footer(docx_path: str, font_name: Optional[str] = None) -
             print("[FooterInject] Footer already present, skipping injection.")
             return False
 
+        from lxml import etree as LET
+
+        _ct_ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+        _rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+        _r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
         # 1. Add footer XML
-        files[FOOTER_PART] = _FOOTER_XML.format(rfonts_xml=rfonts_xml).encode('utf-8')
+        files[FOOTER_PART] = _FOOTER_XML.format(rfonts_xml=rfonts_xml).encode("utf-8")
 
-        # 2. Patch document.xml.rels
-        rels_xml = files['word/_rels/document.xml.rels'].decode('utf-8')
-        # Inject before closing </Relationships>
-        footer_rel = (
-            f'<Relationship Id="{FOOTER_REL_ID}" '
-            f'Type="{_REL_TYPE_FOOTER}" '
-            f'Target="footer1.xml"/>'
+        # 2. Patch document.xml.rels via lxml
+        rels_root = LET.fromstring(files["word/_rels/document.xml.rels"])
+        existing_rids = {child.attrib.get("Id") for child in rels_root}
+        if FOOTER_REL_ID in existing_rids:
+            max_rid = 100
+            for rid in existing_rids:
+                if isinstance(rid, str) and rid.startswith("rId") and rid[3:].isdigit():
+                    max_rid = max(max_rid, int(rid[3:]))
+            FOOTER_REL_ID = f"rId{max_rid + 1}"
+        if not any(child.attrib.get("Target") == "footer1.xml" for child in rels_root):
+            LET.SubElement(
+                rels_root,
+                f"{{{_rel_ns}}}Relationship",
+                attrib={
+                    "Id": FOOTER_REL_ID,
+                    "Type": _REL_TYPE_FOOTER,
+                    "Target": "footer1.xml",
+                },
+            )
+        files["word/_rels/document.xml.rels"] = LET.tostring(
+            rels_root, encoding="utf-8", xml_declaration=True
         )
-        rels_xml = rels_xml.replace('</Relationships>', footer_rel + '</Relationships>')
-        files['word/_rels/document.xml.rels'] = rels_xml.encode('utf-8')
 
-        # 3. Patch [Content_Types].xml
-        ct_xml = files['[Content_Types].xml'].decode('utf-8')
-        footer_ct = f'<Override PartName="/word/footer1.xml" ContentType="{_CT_FOOTER}"/>'
-        ct_xml = ct_xml.replace('</Types>', footer_ct + '</Types>')
-        files['[Content_Types].xml'] = ct_xml.encode('utf-8')
+        # 3. Patch [Content_Types].xml via lxml
+        ct_root = LET.fromstring(files["[Content_Types].xml"])
+        if not any(child.attrib.get("PartName") == "/word/footer1.xml" for child in ct_root):
+            LET.SubElement(
+                ct_root,
+                f"{{{_ct_ns}}}Override",
+                attrib={
+                    "PartName": "/word/footer1.xml",
+                    "ContentType": _CT_FOOTER,
+                },
+            )
+        files["[Content_Types].xml"] = LET.tostring(
+            ct_root, encoding="utf-8", xml_declaration=True
+        )
 
-        # 4. Patch document.xml — add footerReference to ALL sectPr elements
-        doc_xml = files['word/document.xml'].decode('utf-8')
-        footer_ref = f'<w:footerReference w:type="default" r:id="{FOOTER_REL_ID}"/>'
-        # Insert footer reference right before </w:sectPr>
-        doc_xml = doc_xml.replace('</w:sectPr>', footer_ref + '</w:sectPr>')
-        files['word/document.xml'] = doc_xml.encode('utf-8')
+        # 4. Patch word/document.xml via lxml in strict ECMA-376 CT_SectPr order
+        doc_root = LET.fromstring(files["word/document.xml"])
+        sect_prs = doc_root.findall(f".//{{{_W_NS}}}sectPr")
+        hdr_ref_tag = f"{{{_W_NS}}}headerReference"
+        ftr_ref_tag = f"{{{_W_NS}}}footerReference"
+        for sect_pr in sect_prs:
+            has_default_footer = any(
+                ch.tag == ftr_ref_tag and ch.attrib.get(f"{{{_W_NS}}}type", "default") == "default"
+                for ch in sect_pr
+            )
+            if has_default_footer:
+                continue
+            ref_el = LET.Element(ftr_ref_tag)
+            ref_el.set(f"{{{_W_NS}}}type", "default")
+            ref_el.set(f"{{{_r_ns}}}id", FOOTER_REL_ID)
+            # Place after any headerReference/footerReference and before pgSz/pgMar
+            insert_idx = 0
+            for idx, ch in enumerate(list(sect_pr)):
+                if ch.tag in (hdr_ref_tag, ftr_ref_tag):
+                    insert_idx = idx + 1
+            sect_pr.insert(insert_idx, ref_el)
+
+        files["word/document.xml"] = LET.tostring(
+            doc_root, encoding="utf-8", xml_declaration=True
+        )
 
         # Rewrite zip
-        tmp_path = docx_path + '.tmp_footer'
+        tmp_path = docx_path + ".tmp_footer"
         info_map = {info.filename: info for info in info_list}
-        with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_DEFLATED) as z_out:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as z_out:
             for name, data in files.items():
                 info = info_map.get(name)
                 if info:
@@ -1395,7 +1479,7 @@ def inject_page_number_footer(docx_path: str, font_name: Optional[str] = None) -
                     z_out.writestr(name, data)
 
         shutil.move(tmp_path, docx_path)
-        print(f"[FooterInject] Successfully injected native page-number footer into all {doc_xml.count('</w:sectPr>')} sections.")
+        print(f"[FooterInject] Successfully injected native page-number footer into {len(sect_prs)} section(s).")
         return True
     except Exception as e:
         print(f"[FooterInject Warning] Could not inject footer: {e}")

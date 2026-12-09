@@ -9,11 +9,13 @@ Provides Zero-COM and multi-backend document-to-PDF rendering:
 
 from __future__ import annotations
 
+import gc
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 COMMON_LIBREOFFICE_PATHS = [
@@ -141,19 +143,18 @@ class UniversalPdfRenderer:
         target_dir = os.path.dirname(os.path.abspath(target_pdf))
         os.makedirs(target_dir, exist_ok=True)
 
-        backends = self.get_available_backends()
-
-        # 1. Try Win32 COM
-        if "win32com" in backends and not self.prefer_libreoffice:
+        backends = [b for b in self.get_available_backends() if b in ("win32com", "libreoffice")]
+        last_err: Optional[Exception] = None
+        for backend in backends:
             try:
-                return self._convert_docx_win32com(docx_path, target_pdf)
+                if backend == "win32com":
+                    return self._convert_docx_win32com(docx_path, target_pdf)
+                return self._convert_via_libreoffice(docx_path, target_pdf)
             except Exception as ex:
-                if "libreoffice" not in backends:
-                    raise RuntimeError(f"Win32 COM conversion failed: {ex}") from ex
+                last_err = ex
 
-        # 2. Try LibreOffice
-        if "libreoffice" in backends:
-            return self._convert_via_libreoffice(docx_path, target_pdf)
+        if last_err is not None:
+            raise RuntimeError(f"DOCX to PDF conversion failed: {last_err}") from last_err
 
         raise RuntimeError(
             "No capable PDF conversion backend available. "
@@ -172,16 +173,18 @@ class UniversalPdfRenderer:
         target_dir = os.path.dirname(os.path.abspath(target_pdf))
         os.makedirs(target_dir, exist_ok=True)
 
-        backends = self.get_available_backends()
-
-        if "win32com" in backends and not self.prefer_libreoffice:
+        backends = [b for b in self.get_available_backends() if b in ("win32com", "libreoffice")]
+        last_err: Optional[Exception] = None
+        for backend in backends:
             try:
-                return self._convert_pptx_win32com(pptx_path, target_pdf)
-            except Exception:
-                pass
+                if backend == "win32com":
+                    return self._convert_pptx_win32com(pptx_path, target_pdf)
+                return self._convert_via_libreoffice(pptx_path, target_pdf)
+            except Exception as ex:
+                last_err = ex
 
-        if "libreoffice" in backends:
-            return self._convert_via_libreoffice(pptx_path, target_pdf)
+        if last_err is not None:
+            raise RuntimeError(f"PPTX to PDF conversion failed: {last_err}") from last_err
 
         raise RuntimeError(
             "No capable PDF conversion backend available for PPTX. "
@@ -295,36 +298,55 @@ class UniversalPdfRenderer:
     def _convert_via_libreoffice_format(
         self, source_path: str, target_path: str, target_fmt: str
     ) -> str:
-        """Run LibreOffice headless convert-to <target_fmt> command."""
+        """Run LibreOffice headless convert-to <target_fmt> inside an isolated staging dir & profile."""
         bin_path = self.libreoffice_binary or "soffice"
-        out_dir = os.path.dirname(os.path.abspath(target_path))
+        abs_src = os.path.abspath(source_path)
+        abs_target = os.path.abspath(target_path)
+        out_dir = os.path.dirname(abs_target) or os.getcwd()
+        os.makedirs(out_dir, exist_ok=True)
 
-        cmd = [
-            bin_path,
-            "--headless",
-            "--convert-to",
-            target_fmt,
-            "--outdir",
-            out_dir,
-            os.path.abspath(source_path),
-        ]
+        lo_tmp_dir = tempfile.mkdtemp(prefix=".ag_lo_out_")
+        lo_profile_dir = tempfile.mkdtemp(prefix=".ag_lo_prof_")
+        staged_file: Optional[str] = None
+        try:
+            cmd = [
+                bin_path,
+                "--headless",
+                "--nologo",
+                f"-env:UserInstallation={Path(lo_profile_dir).as_uri()}",
+                "--convert-to",
+                target_fmt,
+                "--outdir",
+                lo_tmp_dir,
+                abs_src,
+            ]
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"LibreOffice {target_fmt.upper()} conversion failed with exit code {proc.returncode}: {proc.stderr}"
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"LibreOffice {target_fmt.upper()} conversion failed with exit code {proc.returncode}: {proc.stderr}"
+                )
+
+            expected_out = os.path.join(
+                lo_tmp_dir, f"{os.path.splitext(os.path.basename(source_path))[0]}.{target_fmt}"
             )
+            if not os.path.isfile(expected_out):
+                raise FileNotFoundError(f"Expected converted output not produced at: {expected_out}")
 
-        expected_out = os.path.join(
-            out_dir, f"{os.path.splitext(os.path.basename(source_path))[0]}.{target_fmt}"
-        )
-
-        if os.path.exists(expected_out):
-            if os.path.abspath(expected_out) != os.path.abspath(target_path):
-                shutil.move(expected_out, target_path)
+            fd, staged_file = tempfile.mkstemp(prefix=".ag_lo_dst_", suffix=f".{target_fmt}", dir=out_dir)
+            os.close(fd)
+            shutil.copy2(expected_out, staged_file)
+            os.replace(staged_file, abs_target)
+            staged_file = None
             return target_path
-
-        raise FileNotFoundError(f"Expected converted output not produced at: {expected_out}")
+        finally:
+            if staged_file and os.path.exists(staged_file):
+                try:
+                    os.remove(staged_file)
+                except OSError:
+                    pass
+            shutil.rmtree(lo_tmp_dir, ignore_errors=True)
+            shutil.rmtree(lo_profile_dir, ignore_errors=True)
 
     def _convert_via_libreoffice(self, source_path: str, target_pdf: str) -> str:
         """Run LibreOffice headless convert-to pdf command."""
@@ -333,43 +355,63 @@ class UniversalPdfRenderer:
     def _convert_docx_win32com(self, docx_path: str, target_pdf: str) -> str:
         """Convert DOCX via isolated Microsoft Word COM automation with watchdog protection."""
         def _do_convert() -> str:
-            word = _dispatch_isolated_com("Word.Application")
-            word.Visible = False
+            word = None
+            doc = None
             try:
-                word.DisplayAlerts = 0
-            except Exception:
-                pass
-            try:
+                word = _dispatch_isolated_com("Word.Application")
+                word.Visible = False
+                try:
+                    word.DisplayAlerts = 0
+                except Exception:
+                    pass
                 doc = word.Documents.Open(os.path.abspath(docx_path), ReadOnly=True)
                 # 17 represents wdFormatPDF
                 doc.SaveAs(os.path.abspath(target_pdf), FileFormat=17)
-                doc.Close(False)
                 return target_pdf
             finally:
-                try:
-                    word.Quit()
-                except Exception:
-                    pass
+                if doc is not None:
+                    try:
+                        doc.Close(False)
+                    except Exception:
+                        pass
+                    doc = None
+                if word is not None:
+                    try:
+                        word.Quit()
+                    except Exception:
+                        pass
+                    word = None
+                gc.collect()
 
         return _run_with_com_watchdog(_do_convert, app_type="word", timeout_sec=20.0)
 
     def _convert_pptx_win32com(self, pptx_path: str, target_pdf: str) -> str:
         """Convert PPTX via isolated Microsoft PowerPoint COM automation with watchdog protection."""
         def _do_convert() -> str:
-            powerpoint = _dispatch_isolated_com("PowerPoint.Application")
+            powerpoint = None
+            deck = None
             try:
+                powerpoint = _dispatch_isolated_com("PowerPoint.Application")
                 deck = powerpoint.Presentations.Open(
                     os.path.abspath(pptx_path), WithWindow=False
                 )
                 # 32 represents ppSaveAsPDF
                 deck.SaveAs(os.path.abspath(target_pdf), FileFormat=32)
-                deck.Close()
                 return target_pdf
             finally:
-                try:
-                    powerpoint.Quit()
-                except Exception:
-                    pass
+                if deck is not None:
+                    try:
+                        deck.Close()
+                    except Exception:
+                        pass
+                    deck = None
+                if powerpoint is not None:
+                    try:
+                        powerpoint.Quit()
+                    except Exception:
+                        pass
+                    powerpoint = None
+                gc.collect()
 
         return _run_with_com_watchdog(_do_convert, app_type="powerpoint", timeout_sec=20.0)
 
@@ -379,14 +421,15 @@ class UniversalPdfRenderer:
         abs_pdf = os.path.abspath(target_pdf)
 
         def _do_convert() -> str:
-            excel = _dispatch_isolated_com("Excel.Application")
-            excel.Visible = False
-            try:
-                excel.DisplayAlerts = False
-            except Exception:
-                pass
+            excel = None
             wb = None
             try:
+                excel = _dispatch_isolated_com("Excel.Application")
+                excel.Visible = False
+                try:
+                    excel.DisplayAlerts = False
+                except Exception:
+                    pass
                 wb = excel.Workbooks.Open(abs_src, UpdateLinks=0, ReadOnly=True)
                 # 0 represents xlTypePDF
                 wb.ExportAsFixedFormat(Type=0, Filename=abs_pdf)
@@ -397,10 +440,14 @@ class UniversalPdfRenderer:
                         wb.Close(SaveChanges=False)
                     except Exception:
                         pass
-                try:
-                    excel.Quit()
-                except Exception:
-                    pass
+                    wb = None
+                if excel is not None:
+                    try:
+                        excel.Quit()
+                    except Exception:
+                        pass
+                    excel = None
+                gc.collect()
 
         return _run_with_com_watchdog(_do_convert, app_type="excel", timeout_sec=25.0)
 
@@ -410,14 +457,15 @@ class UniversalPdfRenderer:
         abs_xlsx = os.path.abspath(target_xlsx)
 
         def _do_convert() -> str:
-            excel = _dispatch_isolated_com("Excel.Application")
-            excel.Visible = False
-            try:
-                excel.DisplayAlerts = False
-            except Exception:
-                pass
+            excel = None
             wb = None
             try:
+                excel = _dispatch_isolated_com("Excel.Application")
+                excel.Visible = False
+                try:
+                    excel.DisplayAlerts = False
+                except Exception:
+                    pass
                 wb = excel.Workbooks.Open(abs_src, UpdateLinks=0, ReadOnly=True)
                 # 51 represents xlOpenXMLWorkbook (.xlsx)
                 wb.SaveAs(abs_xlsx, FileFormat=51)
@@ -428,10 +476,14 @@ class UniversalPdfRenderer:
                         wb.Close(SaveChanges=False)
                     except Exception:
                         pass
-                try:
-                    excel.Quit()
-                except Exception:
-                    pass
+                    wb = None
+                if excel is not None:
+                    try:
+                        excel.Quit()
+                    except Exception:
+                        pass
+                    excel = None
+                gc.collect()
 
         return _run_with_com_watchdog(_do_convert, app_type="excel", timeout_sec=25.0)
 

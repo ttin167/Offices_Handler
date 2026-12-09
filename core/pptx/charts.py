@@ -170,54 +170,74 @@ def add_chart_slide(
     prs: Any,
     slide_data: Dict[str, Any],
     theme: Optional[Dict[str, Any]] = None,
+    target_slide: Optional[Any] = None,
 ) -> Any:
     """
     Creates a full 16:9 Widescreen slide dedicated to a Native OpenXML Chart:
-    - Title, Subtitle, and Category Tracker Tag.
-    - Centered high-resolution <c:chart> element.
-    - Bottom notes / source attribution text.
+    - Inherits template layouts safely and applies theme background via _prepare_slide.
+    - Uses run-level formatting (set_paragraph_text_clean) per PPTX_INV_09.
+    - Centered high-resolution <c:chart> element and optional speaker notes.
     """
-    blank_layout = prs.slide_layouts[6]
-    slide = prs.slides.add_slide(blank_layout)
+    from .openxml_text import _prepare_slide, set_paragraph_text_clean
+    from .themes import get_theme
 
-    th = theme or {}
+    if isinstance(theme, str) and theme.strip():
+        th = get_theme(theme.strip())
+    elif isinstance(theme, dict) and theme:
+        th = theme
+    else:
+        th = get_theme("corporate_blue")
+    slide = _prepare_slide(prs, th, target_slide=target_slide)
+
     font_heading = th.get("font_heading", "Calibri")
     font_body = th.get("font_body", "Calibri")
     accent_color = th.get("accent_color", RGBColor(37, 99, 235))
+    title_color = th.get("title_color", RGBColor(0, 0, 0))
+    subtitle_color = th.get("subtitle_color", RGBColor(0, 0, 0))
 
     # 1. Slide Header (Category Tag + Title + Subtitle)
     title_text = slide_data.get("title", "Biểu Đồ Số Liệu")
     subtitle_text = slide_data.get("subtitle", "")
     tag_text = slide_data.get("tag") or slide_data.get("section", "DATA & METRICS")
 
-    header_box = slide.shapes.add_textbox(Inches(1.0), Inches(0.5), Inches(11.333), Inches(1.2))
+    header_box = slide.shapes.add_textbox(Inches(1.0), Inches(0.45), Inches(11.333), Inches(1.25))
     tf = header_box.text_frame
     tf.word_wrap = True
     tf.margin_left = tf.margin_top = tf.margin_right = tf.margin_bottom = 0
 
-    # Tag paragraph
+    # Tag paragraph (Run-level styling only)
     p_tag = tf.paragraphs[0]
-    p_tag.text = str(tag_text).upper()
-    p_tag.font.name = font_heading
-    p_tag.font.size = Pt(10)
-    p_tag.font.bold = True
-    p_tag.font.color.rgb = accent_color
+    set_paragraph_text_clean(
+        p_tag,
+        str(tag_text).upper(),
+        font_size_pt=10.0,
+        is_bold=True,
+        color=accent_color,
+        font_name=font_heading,
+    )
 
     # Title paragraph
     p_title = tf.add_paragraph()
-    p_title.text = str(title_text)
-    p_title.font.name = font_heading
-    p_title.font.size = Pt(22)
-    p_title.font.bold = True
-    p_title.font.color.rgb = RGBColor(0, 0, 0)
+    set_paragraph_text_clean(
+        p_title,
+        str(title_text),
+        font_size_pt=22.0,
+        is_bold=True,
+        color=title_color,
+        font_name=font_heading,
+    )
 
     # Subtitle paragraph
     if subtitle_text:
         p_sub = tf.add_paragraph()
-        p_sub.text = str(subtitle_text)
-        p_sub.font.name = font_body
-        p_sub.font.size = Pt(12)
-        p_sub.font.color.rgb = RGBColor(71, 85, 105)
+        set_paragraph_text_clean(
+            p_sub,
+            str(subtitle_text),
+            font_size_pt=12.0,
+            is_bold=False,
+            color=subtitle_color,
+            font_name=font_body,
+        )
 
     # 2. Extract and render Chart Spec
     chart_spec = slide_data.get("chart") or slide_data

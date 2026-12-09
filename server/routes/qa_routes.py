@@ -16,8 +16,11 @@ from .base import (
     get_output_dir,
     read_json_body,
     resolve_body_file,
+    resolve_safe_output_path,
+    resolve_safe_output_subdir,
     resolve_workspace_file,
     router,
+    sanitize_target_ext,
     send_json,
 )
 
@@ -128,8 +131,16 @@ def handle_docx_patch(handler: Any) -> None:
         text_rep = norm
 
     base_name = os.path.splitext(os.path.basename(src))[0]
-    out_name = body.get("output_name") or f"{base_name}_patched.docx"
-    out_path = os.path.join(get_output_dir(), out_name)
+    try:
+        out_name, out_path = resolve_safe_output_path(
+            get_output_dir(),
+            body.get("output_name"),
+            f"{base_name}_patched.docx",
+            required_ext=".docx",
+        )
+    except ValueError as ex:
+        send_json(handler, {"success": False, "error": str(ex)}, status=400)
+        return
 
     t0 = time.time()
     try:
@@ -167,8 +178,16 @@ def handle_docx_diff(handler: Any) -> None:
         return
 
     author = body.get("author", "AI Reviewer")
-    out_name = body.get("output_name") or f"{os.path.splitext(os.path.basename(doc_b))[0]}_redline.docx"
-    out_path = os.path.join(get_output_dir(), out_name)
+    try:
+        out_name, out_path = resolve_safe_output_path(
+            get_output_dir(),
+            body.get("output_name"),
+            f"{os.path.splitext(os.path.basename(doc_b))[0]}_redline.docx",
+            required_ext=".docx",
+        )
+    except ValueError as ex:
+        send_json(handler, {"success": False, "error": str(ex)}, status=400)
+        return
     res = compare_docx_documents(doc_a, doc_b, out_path, author=author)
     res["insertions"] = res.get("insertions_count", 0)
     res["deletions"] = res.get("deletions_count", 0)
@@ -203,18 +222,38 @@ def handle_mail_merge_execute(handler: Any) -> None:
         return
 
     data_param = body.get("data") or body.get("data_source")
-    data_source = data_param
     if isinstance(data_param, str):
-        resolved_data = resolve_workspace_file(data_param)
-        if resolved_data:
-            data_source = resolved_data
+        data_source = resolve_workspace_file(data_param)
+        if not data_source:
+            send_json(
+                handler,
+                {"success": False, "error": f"Data source not found or outside sandbox: {data_param}"},
+                status=400,
+            )
+            return
+    else:
+        data_source = data_param
     if not data_source:
         send_json(handler, {"success": False, "error": "data or data_source is required"}, status=400)
         return
 
-    out_dir = body.get("output_dir") or os.path.join(get_output_dir(), "generated_mail_merge")
-    zip_name = body.get("zip")
-    zip_path = os.path.join(get_output_dir(), zip_name) if zip_name else None
+    try:
+        out_root = get_output_dir()
+        out_dir = resolve_safe_output_subdir(out_root, body.get("output_dir"), "generated_mail_merge")
+        zip_name_raw = body.get("zip")
+        zip_path = (
+            resolve_safe_output_path(
+                out_root,
+                zip_name_raw,
+                f"mail_merge_{int(time.time())}.zip",
+                required_ext=".zip",
+            )[1]
+            if zip_name_raw
+            else None
+        )
+    except ValueError as ex:
+        send_json(handler, {"success": False, "error": str(ex)}, status=400)
+        return
     res = execute_mail_merge(
         template_path=tpl,
         data_source=data_source,
@@ -240,8 +279,16 @@ def handle_xlsx_mutate(handler: Any) -> None:
         return
 
     base_name = os.path.splitext(os.path.basename(src))[0]
-    out_name = body.get("output_name") or f"{base_name}_mutated.xlsx"
-    out_path = os.path.join(get_output_dir(), out_name)
+    try:
+        out_name, out_path = resolve_safe_output_path(
+            get_output_dir(),
+            body.get("output_name"),
+            f"{base_name}_mutated.xlsx",
+            allowed_exts=(".xlsx", ".xlsm"),
+        )
+    except ValueError as ex:
+        send_json(handler, {"success": False, "error": str(ex)}, status=400)
+        return
 
     t0 = time.time()
     try:
@@ -375,7 +422,16 @@ def handle_xlsx_to_brief(handler: Any) -> None:
         send_json(handler, {"success": False, "error": f"Excel file not found: {raw_src}"}, status=400)
         return
 
-    fmt = str(body.get("target_format", body.get("format", "docx"))).lower().lstrip(".")
+    try:
+        fmt_ext = sanitize_target_ext(
+            body.get("target_format", body.get("format", "docx")),
+            default_ext=".docx",
+            allowed_exts=(".docx", ".pdf", ".md"),
+        )
+    except ValueError as ex:
+        send_json(handler, {"success": False, "error": str(ex)}, status=400)
+        return
+    fmt = fmt_ext.lstrip(".")
     base_name = os.path.splitext(os.path.basename(src))[0]
     out_name = f"{base_name}_brief.{fmt}"
     out_path = os.path.join(get_output_dir(), out_name)
@@ -401,8 +457,16 @@ def handle_xlsx_consolidate(handler: Any) -> None:
         send_json(handler, {"success": False, "error": "No valid input Excel files found"}, status=400)
         return
 
-    out_name = body.get("output_name") or f"master_consolidated_{int(time.time())}.xlsx"
-    out_path = os.path.join(get_output_dir(), out_name)
+    try:
+        out_name, out_path = resolve_safe_output_path(
+            get_output_dir(),
+            body.get("output_name"),
+            f"master_consolidated_{int(time.time())}.xlsx",
+            required_ext=".xlsx",
+        )
+    except ValueError as ex:
+        send_json(handler, {"success": False, "error": str(ex)}, status=400)
+        return
     details = consolidate_workbooks(
         resolved,
         out_path,
@@ -551,9 +615,22 @@ def handle_qa_audit(handler: Any) -> None:
                     metrics["cdr_metrics"] = san_res.get("metrics", {})
         except Exception as exc:
             metrics["security_error"] = str(exc)
+            issues.append(
+                {
+                    "severity": "CRITICAL",
+                    "code": "ERR_SEC_AUDIT_FAIL",
+                    "message": f"Security scan or sanitization failed: {exc}",
+                }
+            )
 
-    critical_count = sum(1 for i in issues if getattr(i, "severity", "").upper() == "CRITICAL")
-    warning_count = sum(1 for i in issues if getattr(i, "severity", "").upper() == "WARNING")
+    def _issue_severity(item: Any) -> str:
+        if isinstance(item, dict):
+            return str(item.get("severity", "")).upper()
+        return str(getattr(item, "severity", "")).upper()
+
+    critical_count = sum(1 for i in issues if _issue_severity(i) == "CRITICAL")
+    warning_count = sum(1 for i in issues if _issue_severity(i) == "WARNING")
+    has_security_error = bool(metrics.get("security_error"))
     res: Dict[str, Any] = {
         "success": True,
         "target_file": os.path.basename(src),
@@ -562,9 +639,12 @@ def handle_qa_audit(handler: Any) -> None:
         "total_issues": len(issues),
         "critical_count": critical_count,
         "warning_count": warning_count,
-        "passed": critical_count == 0,
+        "passed": (critical_count == 0) and not has_security_error,
         "metrics": metrics,
-        "issues": [i.to_dict() if hasattr(i, "to_dict") else vars(i) for i in issues],
+        "issues": [
+            i if isinstance(i, dict) else (i.to_dict() if hasattr(i, "to_dict") else vars(i))
+            for i in issues
+        ],
         "repaired": repaired,
         "repair_actions": repair_actions,
         "security_scanned": security_flag,

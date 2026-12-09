@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 
@@ -27,11 +28,22 @@ class ComProcessWatchdog:
         "word": "WINWORD.EXE",
         "powerpoint": "POWERPNT.EXE",
         "excel": "EXCEL.EXE",
+        "outlook": "OUTLOOK.EXE",
     }
     AUTOMATION_FLAGS: Tuple[str, ...] = ("-embedding", "/automation")
 
     _TRACKING_LOCK = threading.Lock()
     _ACTIVE_WORKER_PIDS: Dict[int, Set[int]] = {}
+    _TIMED_OUT_TIDS: Dict[int, float] = {}
+    _TIMED_OUT_TTL_SEC: float = 300.0
+
+    @classmethod
+    def _prune_stale_timed_out_tids_locked(cls, now: float) -> None:
+        """Evict old timed-out thread IDs under _TRACKING_LOCK to bound memory."""
+        cutoff = now - cls._TIMED_OUT_TTL_SEC
+        stale = [k for k, ts in cls._TIMED_OUT_TIDS.items() if ts < cutoff]
+        for k in stale:
+            cls._TIMED_OUT_TIDS.pop(k, None)
 
     @classmethod
     def register_current_pid(cls, pid: int) -> None:
@@ -39,9 +51,15 @@ class ComProcessWatchdog:
         if pid <= 0:
             return
         tid = threading.get_ident()
+        late_timeout = False
         with cls._TRACKING_LOCK:
+            cls._prune_stale_timed_out_tids_locked(time.monotonic())
             if tid in cls._ACTIVE_WORKER_PIDS:
                 cls._ACTIVE_WORKER_PIDS[tid].add(int(pid))
+            elif tid in cls._TIMED_OUT_TIDS:
+                late_timeout = True
+        if late_timeout:
+            cls._kill_pid(int(pid))
 
     @classmethod
     def register_pid_from_hwnd(cls, hwnd: Any) -> Optional[int]:
@@ -69,6 +87,8 @@ class ComProcessWatchdog:
             return ["POWERPNT.EXE"]
         if "excel" in app_lower or "xlsx" in app_lower or "xls" in app_lower:
             return ["EXCEL.EXE"]
+        if "outlook" in app_lower or "msg" in app_lower:
+            return ["OUTLOOK.EXE"]
         return ["WINWORD.EXE", "POWERPNT.EXE", "EXCEL.EXE"]
 
     @classmethod
@@ -347,13 +367,14 @@ class ComProcessWatchdog:
 
         result_container: Dict[str, Any] = {}
         exception_container: Dict[str, Exception] = {}
-        worker_tid_box: List[int] = []
+        ready_gate = threading.Event()
+        cancelled = threading.Event()
 
         def _worker() -> None:
+            ready_gate.wait()
+            if cancelled.is_set():
+                return
             tid = threading.get_ident()
-            worker_tid_box.append(tid)
-            with cls._TRACKING_LOCK:
-                cls._ACTIVE_WORKER_PIDS[tid] = set()
 
             if sys.platform == "win32":
                 try:
@@ -368,9 +389,8 @@ class ComProcessWatchdog:
                 exception_container["error"] = e
             finally:
                 with cls._TRACKING_LOCK:
-                    # Keep tracked PIDs briefly if parent timed out? Parent reads before clearing when alive,
-                    # or clears after join handles timeout. Safe to discard only when exiting normally without timeout.
-                    pass
+                    cls._ACTIVE_WORKER_PIDS.pop(tid, None)
+                    cls._TIMED_OUT_TIDS.pop(tid, None)
                 if sys.platform == "win32":
                     try:
                         import pythoncom  # type: ignore
@@ -380,12 +400,21 @@ class ComProcessWatchdog:
 
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()
+        tid = thread.ident
+        if tid is not None:
+            with cls._TRACKING_LOCK:
+                cls._prune_stale_timed_out_tids_locked(time.monotonic())
+                cls._ACTIVE_WORKER_PIDS[tid] = set()
+        ready_gate.set()
         thread.join(timeout=timeout_sec)
 
-        tid = worker_tid_box[0] if worker_tid_box else None
         if thread.is_alive():
-            with cls._TRACKING_LOCK:
-                tracked = set(cls._ACTIVE_WORKER_PIDS.pop(tid, set())) if tid is not None else set()
+            cancelled.set()
+            tracked: Set[int] = set()
+            if tid is not None:
+                with cls._TRACKING_LOCK:
+                    tracked = set(cls._ACTIVE_WORKER_PIDS.pop(tid, set()))
+                    cls._TIMED_OUT_TIDS[tid] = time.monotonic()
             post_auto = {
                 pid
                 for pid, _, cmdline in cls._list_office_processes(target_names)
@@ -402,6 +431,7 @@ class ComProcessWatchdog:
         if tid is not None:
             with cls._TRACKING_LOCK:
                 cls._ACTIVE_WORKER_PIDS.pop(tid, None)
+                cls._TIMED_OUT_TIDS.pop(tid, None)
 
         if "error" in exception_container:
             raise exception_container["error"]

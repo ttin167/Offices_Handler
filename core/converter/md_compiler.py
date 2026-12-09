@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 import sys
+import tempfile
+import urllib.parse
 import yaml
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -377,22 +379,26 @@ def decoupled_to_docx(
     if style_yaml_path and os.path.isfile(style_yaml_path):
         try:
             with open(style_yaml_path, "r", encoding="utf-8") as f_y:
-                style_meta = yaml.safe_load(f_y) or {}
+                loaded_yaml = yaml.safe_load(f_y)
+                if isinstance(loaded_yaml, dict):
+                    style_meta = loaded_yaml
         except Exception:
             style_meta = {}
 
     with open(md_path, "r", encoding="utf-8") as f_md:
         body = f_md.read()
 
-    # Fallback to embedded frontmatter if pure yaml not provided
-    if not style_meta and body.startswith("---"):
-        parts = body.split("---", 2)
-        if len(parts) >= 3:
+    # Fallback to embedded YAML frontmatter only if valid dict header block at start of file
+    if not style_meta:
+        m_fm = re.match(r"\A---[ \t]*\r?\n(.*?)\r?\n---(?:[ \t]*\r?\n|\Z)", body, flags=re.DOTALL)
+        if m_fm:
             try:
-                style_meta = yaml.safe_load(parts[1]) or {}
+                loaded_fm = yaml.safe_load(m_fm.group(1))
+                if isinstance(loaded_fm, dict):
+                    style_meta = loaded_fm
+                    body = body[m_fm.end():]
             except Exception:
                 pass
-            body = parts[2]
 
     from core.docx.design_system import (
         CODE_FONT_NAMES,
@@ -1349,34 +1355,42 @@ def pdf_to_markdown(
     if not md_path:
         md_path = os.path.splitext(pdf_path)[0] + ".md"
 
-    # Temporary pristine DOCX
-    temp_docx = os.path.splitext(md_path)[0] + "_temp_stage1.docx"
+    # Temporary pristine DOCX in isolated staging directory (cleans both docx & _assets cleanly)
+    md_out_dir = os.path.dirname(os.path.abspath(md_path)) or os.getcwd()
+    os.makedirs(md_out_dir, exist_ok=True)
+    tmp_stage_dir = tempfile.mkdtemp(prefix=".pdf2md_", dir=md_out_dir)
+    temp_docx = os.path.join(tmp_stage_dir, os.path.splitext(os.path.basename(md_path))[0] + "_stage1.docx")
 
     try:
         from .engine import convert_pdf_to_docx_flow
     except ImportError:
         from core.converter.engine import convert_pdf_to_docx_flow
 
-    if progress_callback:
-        progress_callback(10.0, "Tầng 1/2: Chuyển đổi PDF sang DOCX chuẩn 100% (Post-Processor v6)...")
+    try:
+        if progress_callback:
+            progress_callback(10.0, "Tầng 1/2: Chuyển đổi PDF sang DOCX chuẩn 100% (Post-Processor v6)...")
 
-    ok_d, res_d = convert_pdf_to_docx_flow(pdf_path, temp_docx, progress_callback=progress_callback)
-    if not ok_d:
-        return False, f"Lỗi tại Tầng 1 (PDF -> DOCX): {res_d}"
+        ok_d, res_d = convert_pdf_to_docx_flow(pdf_path, temp_docx, progress_callback=progress_callback)
+        if not ok_d:
+            return False, f"Lỗi tại Tầng 1 (PDF -> DOCX): {res_d}"
 
-    if progress_callback:
-        progress_callback(60.0, "Tầng 2/2: Bóc tách DOCX sang Data .md và Style .style.yaml...")
+        if progress_callback:
+            progress_callback(60.0, "Tầng 2/2: Bóc tách DOCX sang Data .md và Style .style.yaml...")
 
-    style_yaml_path = os.path.splitext(md_path)[0] + ".style.yaml"
-    ok_md, out_md, out_yaml = docx_to_decoupled(temp_docx, md_path, style_yaml_path, progress_callback=progress_callback)
-
-    if os.path.exists(temp_docx):
-        try:
-            os.remove(temp_docx)
-        except Exception:
-            pass
-
-    return ok_md, out_md
+        style_yaml_path = os.path.splitext(md_path)[0] + ".style.yaml"
+        actual_stage_docx = res_d if os.path.isfile(res_d) else temp_docx
+        ok_md, out_md, _out_yaml = docx_to_decoupled(
+            actual_stage_docx, md_path, style_yaml_path, progress_callback=progress_callback
+        )
+        return ok_md, out_md
+    finally:
+        shutil.rmtree(tmp_stage_dir, ignore_errors=True)
+        if "res_d" in locals() and isinstance(res_d, str) and res_d != temp_docx and os.path.isfile(res_d):
+            if os.path.commonpath([os.path.abspath(res_d), os.path.abspath(tmp_stage_dir)]) == os.path.abspath(tmp_stage_dir):
+                try:
+                    os.remove(res_d)
+                except OSError:
+                    pass
 
 
 # ==============================================================================
@@ -1438,15 +1452,44 @@ def _md_to_html_printable(
     line_h = float(typo.get("line_spacing", 1.35))
 
     def _render_inline_html(raw: str) -> str:
+        code_marker = "MDCODETOKEN"
+        while code_marker in raw:
+            code_marker += "X"
+
+        code_tokens: List[str] = []
+
+        def _stash_code(match: re.Match) -> str:
+            idx = len(code_tokens)
+            code_tokens.append(match.group(1))
+            return f"{code_marker}{idx}ENDTOKEN"
+
+        def _render_safe_link(match: re.Match) -> str:
+            label_html = match.group(1)
+            url_escaped = match.group(2)
+            # If inline code tokens ended up inside the URL slice, keep escaped literals instead of injecting <code> tags into href.
+            for idx, inner_esc in enumerate(code_tokens):
+                tok = f"{code_marker}{idx}ENDTOKEN"
+                if tok in url_escaped:
+                    url_escaped = url_escaped.replace(tok, f"`{inner_esc}`")
+            raw_href = html_lib.unescape(url_escaped).strip()
+            # Probe scheme after Markdown entity decoding (e.g. java&#x0a;script:, javascript&#58;)
+            # while keeping raw_href intact for valid URLs so query params like &copy=1 are preserved.
+            scheme_probe = html_lib.unescape(raw_href).strip()
+            cleaned_for_scheme = re.sub(r"[\x00-\x20\x7f]+", "", scheme_probe)
+            parsed_scheme = urllib.parse.urlsplit(cleaned_for_scheme).scheme.lower()
+            if parsed_scheme not in ("", "http", "https", "mailto", "tel"):
+                safe_href = "#"
+            else:
+                safe_href = re.sub(r"[\x00-\x1f\x7f]", "", raw_href) or "#"
+            return f'<a href="{html_lib.escape(safe_href, quote=True)}">{label_html}</a>'
+
         esc = html_lib.escape(raw)
-        esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
+        esc = re.sub(r"`([^`]+)`", _stash_code, esc)
         esc = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", esc)
         esc = re.sub(r"\*([^*\n]+)\*", r"<em>\1</em>", esc)
-        esc = re.sub(
-            r"\[([^\]]+)\]\(([^)]+)\)",
-            lambda m: f'<a href="{html_lib.escape(m.group(2), quote=True)}">{m.group(1)}</a>',
-            esc,
-        )
+        esc = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", _render_safe_link, esc)
+        for idx, inner_esc in enumerate(code_tokens):
+            esc = esc.replace(f"{code_marker}{idx}ENDTOKEN", f"<code>{inner_esc}</code>")
         return esc
 
     html_lines = [
@@ -1791,30 +1834,46 @@ def _md_to_html_printable(
             m = re.match(r"^!\[(.*?)\]\((.*?)\)$", stripped)
             if m:
                 alt, img_url = m.group(1), m.group(2)
-                try:
-                    from core.diagrams.bridge import render_diagram_file_to_png
-                except (ImportError, ValueError):
+                img_stripped = img_url.strip()
+                img_low = re.sub(r"[\x00-\x20]+", "", img_stripped).lower()
+                img_uri: Optional[str] = None
+
+                if img_low.startswith(("http://", "https://")):
+                    img_uri = html_lib.escape(img_stripped, quote=True)
+                elif img_low.startswith("data:"):
+                    if re.match(r"^data:image/(?:png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=]+$", img_low):
+                        img_uri = html_lib.escape(img_stripped, quote=True)
+                else:
                     try:
                         from core.diagrams.bridge import render_diagram_file_to_png
                     except (ImportError, ValueError):
                         render_diagram_file_to_png = None
 
-                diag_file_res = render_diagram_file_to_png(img_url, base_dir=base_dir, scale=3) if render_diagram_file_to_png else None
-                if diag_file_res and diag_file_res.get("png_path") and os.path.isfile(diag_file_res["png_path"]):
-                    resolved_img = diag_file_res["png_path"]
-                    alt = alt or (diag_file_res.get("title") if diag_file_res.get("engine") != "image" else "")
-                else:
-                    resolved_img = img_url if os.path.isabs(img_url) else os.path.normpath(os.path.join(base_dir, img_url))
+                    diag_file_res = (
+                        render_diagram_file_to_png(img_stripped, base_dir=base_dir, scale=3)
+                        if render_diagram_file_to_png
+                        else None
+                    )
+                    if diag_file_res and diag_file_res.get("png_path") and os.path.isfile(diag_file_res["png_path"]):
+                        resolved_img = diag_file_res["png_path"]
+                        alt = alt or (diag_file_res.get("title") if diag_file_res.get("engine") != "image" else "")
+                    else:
+                        resolved_img = (
+                            img_stripped
+                            if os.path.isabs(img_stripped)
+                            else os.path.normpath(os.path.join(base_dir, img_stripped))
+                        )
+                    img_uri = Path(os.path.abspath(resolved_img)).as_uri()
 
                 if alt in ("Image", "Sơ đồ Mermaid", "Sơ đồ PlantUML", "Sơ đồ Draw.io"):
                     alt = ""
 
-                img_uri = Path(os.path.abspath(resolved_img)).as_uri()
-                html_lines.append('<div class="diagram-figure" style="text-align: center; margin: 14px auto;">')
-                html_lines.append(f'  <img src="{img_uri}" alt="{html_lib.escape(alt or "")}" style="max-width: 100%; height: auto; display: block; margin: 0 auto; border-radius: 4px;" />')
-                if alt:
-                    html_lines.append(f'  <p style="font-size: 9.5pt; font-style: italic; color: #64748b; margin-top: 6px; text-align: center;">{html_lib.escape(alt)}</p>')
-                html_lines.append('</div>')
+                if img_uri:
+                    html_lines.append('<div class="diagram-figure" style="text-align: center; margin: 14px auto;">')
+                    html_lines.append(f'  <img src="{img_uri}" alt="{html_lib.escape(alt or "")}" style="max-width: 100%; height: auto; display: block; margin: 0 auto; border-radius: 4px;" />')
+                    if alt:
+                        html_lines.append(f'  <p style="font-size: 9.5pt; font-style: italic; color: #64748b; margin-top: 6px; text-align: center;">{html_lib.escape(alt)}</p>')
+                    html_lines.append('</div>')
         else:
             html_lines.extend(close_lists())
             html_lines.append(f"<p>{_render_inline_html(stripped)}</p>")
@@ -1847,8 +1906,9 @@ def _docx_to_pdf_via_edge(
 
     abs_docx = os.path.abspath(docx_path)
     abs_pdf = os.path.abspath(pdf_path)
-    temp_dir = os.path.join(os.path.dirname(abs_pdf), f".temp_pdf_{os.getpid()}")
-    os.makedirs(temp_dir, exist_ok=True)
+    pdf_parent = os.path.dirname(abs_pdf) or os.getcwd()
+    os.makedirs(pdf_parent, exist_ok=True)
+    temp_dir = tempfile.mkdtemp(prefix=".temp_pdf_", dir=pdf_parent)
 
     temp_md = os.path.join(temp_dir, "doc.md")
     temp_yaml = os.path.join(temp_dir, "doc.style.yaml")
@@ -2022,7 +2082,7 @@ def docx_to_pdf(
         except Exception as exc:
             pass
 
-    # Tier 2: LibreOffice Headless (Cross-platform on Linux/Docker/Windows)
+    # Tier 2: LibreOffice Headless (isolated outdir & user profile; check returncode before moving)
     soffice_candidates = [
         r"C:\Program Files\LibreOffice\program\soffice.com",
         r"C:\Program Files\LibreOffice\program\soffice.exe",
@@ -2038,23 +2098,51 @@ def docx_to_pdf(
     ]
     soffice_path = next((c for c in soffice_candidates if c and os.path.isfile(c)), None)
     if soffice_path:
+        import subprocess
+        from pathlib import Path
+        lo_tmp_dir = tempfile.mkdtemp(prefix=".ag_lo_docx2pdf_")
+        lo_profile_dir = tempfile.mkdtemp(prefix=".ag_lo_prof_")
         try:
             if progress_callback:
                 progress_callback(50.0, "Chuyển sang LibreOffice export PDF...")
             abs_docx = os.path.abspath(docx_path)
-            out_dir = os.path.dirname(os.path.abspath(pdf_path))
-            import subprocess
-            cmd = [soffice_path, "--headless", "--nologo", "--convert-to", "pdf", "--outdir", out_dir, abs_docx]
-            subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            expected_out = os.path.join(out_dir, os.path.splitext(os.path.basename(docx_path))[0] + ".pdf")
-            if os.path.isfile(expected_out):
-                if expected_out != os.path.abspath(pdf_path):
-                    shutil.move(expected_out, os.path.abspath(pdf_path))
+            abs_pdf_target = os.path.abspath(pdf_path)
+            os.makedirs(os.path.dirname(abs_pdf_target) or os.getcwd(), exist_ok=True)
+            cmd = [
+                soffice_path,
+                "--headless",
+                "--nologo",
+                f"-env:UserInstallation={Path(lo_profile_dir).as_uri()}",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                lo_tmp_dir,
+                abs_docx,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            expected_out = os.path.join(lo_tmp_dir, os.path.splitext(os.path.basename(docx_path))[0] + ".pdf")
+            if proc.returncode == 0 and os.path.isfile(expected_out) and os.path.getsize(expected_out) > 0:
+                target_dir = os.path.dirname(abs_pdf_target) or os.getcwd()
+                fd_st, staged_dest = tempfile.mkstemp(prefix=".tmp_lo_", suffix=".pdf", dir=target_dir)
+                os.close(fd_st)
+                try:
+                    shutil.copy2(expected_out, staged_dest)
+                    os.replace(staged_dest, abs_pdf_target)
+                except Exception:
+                    if os.path.exists(staged_dest):
+                        try:
+                            os.remove(staged_dest)
+                        except OSError:
+                            pass
+                    raise
                 if progress_callback:
                     progress_callback(100.0, f"Hoàn tất xuất PDF (LibreOffice): {os.path.basename(pdf_path)}")
                 return True, pdf_path
         except Exception:
             pass
+        finally:
+            shutil.rmtree(lo_tmp_dir, ignore_errors=True)
+            shutil.rmtree(lo_profile_dir, ignore_errors=True)
 
     # Tier 3: Microsoft Edge Headless Print to PDF (Vector fallback)
     edge_exe = _find_edge_path()
@@ -2079,36 +2167,36 @@ def markdown_to_pdf(
     if not pdf_path:
         pdf_path = os.path.splitext(md_path)[0] + ".pdf"
 
-    temp_docx = os.path.splitext(md_path)[0] + "_temp.docx"
+    pdf_out_dir = os.path.dirname(os.path.abspath(pdf_path)) or os.getcwd()
+    os.makedirs(pdf_out_dir, exist_ok=True)
+    tmp_stage_dir = tempfile.mkdtemp(prefix=".md2pdf_", dir=pdf_out_dir)
+    temp_docx = os.path.join(tmp_stage_dir, os.path.splitext(os.path.basename(md_path))[0] + "_temp.docx")
 
-    if progress_callback:
-        progress_callback(10.0, "Bước 1/2: Biên dịch Markdown + Style.yaml sang DOCX...")
+    try:
+        if progress_callback:
+            progress_callback(10.0, "Bước 1/2: Biên dịch Markdown + Style.yaml sang DOCX...")
 
-    ok_docx, res_docx = markdown_to_docx(
-        md_path,
-        temp_docx,
-        style_yaml_path=style_yaml_path,
-        progress_callback=progress_callback,
-        theme=theme,
-        cover_page=cover_page,
-        enable_math=enable_math,
-        page_size=page_size,
-    )
-    if not ok_docx:
-        return False, res_docx
+        ok_docx, res_docx = markdown_to_docx(
+            md_path,
+            temp_docx,
+            style_yaml_path=style_yaml_path,
+            progress_callback=progress_callback,
+            theme=theme,
+            cover_page=cover_page,
+            enable_math=enable_math,
+            page_size=page_size,
+        )
+        if not ok_docx:
+            return False, res_docx
 
-    if progress_callback:
-        progress_callback(60.0, "Bước 2/2: Xuất DOCX sang PDF chất lượng cao...")
+        if progress_callback:
+            progress_callback(60.0, "Bước 2/2: Xuất DOCX sang PDF chất lượng cao...")
 
-    ok_pdf, res_pdf = docx_to_pdf(temp_docx, pdf_path, progress_callback)
-
-    if os.path.exists(temp_docx):
-        try:
-            os.remove(temp_docx)
-        except Exception:
-            pass
-
-    return ok_pdf, res_pdf
+        actual_stage_docx = res_docx if os.path.isfile(res_docx) else temp_docx
+        ok_pdf, res_pdf = docx_to_pdf(actual_stage_docx, pdf_path, progress_callback)
+        return ok_pdf, res_pdf
+    finally:
+        shutil.rmtree(tmp_stage_dir, ignore_errors=True)
 
 
 def markdown_to_html(

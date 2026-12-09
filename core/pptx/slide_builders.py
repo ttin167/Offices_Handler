@@ -1276,8 +1276,31 @@ def add_grid_cards_slide(
     theme_name: str = "thesis_blue",
     target_slide: Optional[Any] = None,
 ) -> Any:
-    """Creates a clean Grid Cards slide (e.g. 4x2 grid or 2x2 grid) for Agendas and Chapter overviews."""
+    """Creates a clean Grid Cards slide (e.g. 4x2 grid or 2x2 grid), paginating batches > 12 cards."""
     theme = get_theme(theme_name)
+    cards_list = list(cards or [])
+    if not cards_list:
+        slide = _prepare_slide(prs, theme, target_slide=target_slide)
+        _add_slide_header(slide, title, subtitle, theme, banner=banner)
+        return slide
+
+    if len(cards_list) > 12 and target_slide is None:
+        first_slide = None
+        for start_i in range(0, len(cards_list), 12):
+            s_out = add_grid_cards_slide(
+                prs,
+                title=title,
+                cards=cards_list[start_i : start_i + 12],
+                subtitle=subtitle,
+                banner=banner,
+                theme_name=theme_name,
+                target_slide=None,
+            )
+            if first_slide is None:
+                first_slide = s_out
+        return first_slide
+
+    cards = cards_list[:12]
     slide = _prepare_slide(prs, theme, target_slide=target_slide)
     content_top = _add_slide_header(slide, title, subtitle, theme, banner=banner)
 
@@ -1410,8 +1433,17 @@ def add_table_slide(
     slide = _prepare_slide(prs, theme, target_slide=target_slide)
     top_y = _add_slide_header(slide, title, subtitle, theme, banner=banner)
 
-    num_rows = len(rows) + 1
-    num_cols = len(headers)
+    safe_headers = list(headers or [])
+    safe_rows = list(rows or [])
+    if not safe_headers and safe_rows:
+        inferred_cols = max((len(r) for r in safe_rows), default=0)
+        safe_headers = [f"Col {i + 1}" for i in range(inferred_cols)]
+
+    num_cols = len(safe_headers)
+    if num_cols == 0:
+        return slide
+
+    num_rows = len(safe_rows) + 1
     table_shape = slide.shapes.add_table(
         num_rows, num_cols,
         Inches(0.8), Inches(top_y + 0.1), Inches(11.733), Inches(min(5.0, 0.45 * num_rows))
@@ -1419,20 +1451,20 @@ def add_table_slide(
     tbl = table_shape.table
 
     # Format Header Row
-    for col_idx, h_text in enumerate(headers):
+    for col_idx, h_text in enumerate(safe_headers):
         cell = tbl.cell(0, col_idx)
         cell.fill.solid()
         cell.fill.fore_color.rgb = theme["title_color"]
         p = cell.text_frame.paragraphs[0]
         p.alignment = PP_ALIGN.CENTER
         set_paragraph_text_clean(
-            p, h_text, font_size_pt=14, is_bold=True,
+            p, str(h_text if h_text is not None else ""), font_size_pt=14, is_bold=True,
             color=RGBColor(255, 255, 255),
             font_name=theme["font_heading"]
         )
 
     # Format Data Rows
-    for row_idx, r_data in enumerate(rows):
+    for row_idx, r_data in enumerate(safe_rows):
         is_even = (row_idx % 2 == 0)
         row_bg = theme["card_bg"] if is_even else theme["accent_light"]
 
@@ -1445,10 +1477,65 @@ def add_table_slide(
             if col_idx > 0 and str(val).replace('.', '', 1).isdigit():
                 p.alignment = PP_ALIGN.RIGHT
             set_paragraph_text_clean(
-                p, str(val), font_size_pt=12, is_bold=False,
+                p, str(val if val is not None else ""), font_size_pt=12, is_bold=False,
                 color=theme.get("text_color", RGBColor(0, 0, 0)),
                 font_name=theme["font_body"]
             )
+    return slide
+
+
+def add_code_slide(
+    prs: PresentationType,
+    title: str,
+    code: str,
+    language: str = "text",
+    subtitle: Optional[str] = None,
+    banner: Optional[str] = None,
+    theme_name: str = "corporate_blue",
+    target_slide: Optional[Any] = None,
+) -> Any:
+    """Creates a slide displaying an ASCII diagram or monospaced code block cleanly."""
+    theme = get_theme(theme_name)
+    slide = _prepare_slide(prs, theme, target_slide=target_slide)
+    top_y = _add_slide_header(slide, title, subtitle, theme, banner=banner)
+
+    box_h = max(2.0, 6.95 - top_y)
+    card = slide.shapes.add_shape(
+        MSO_SHAPE.ROUNDED_RECTANGLE,
+        Inches(0.8),
+        Inches(top_y + 0.08),
+        Inches(11.733),
+        Inches(box_h),
+    )
+    card.fill.solid()
+    card.fill.fore_color.rgb = theme.get("card_bg", RGBColor(248, 250, 252))
+    card.line.color.rgb = theme.get("card_border", RGBColor(203, 213, 225))
+    card.line.width = Pt(1.2)
+
+    tf = card.text_frame
+    tf.word_wrap = True
+    tf.vertical_anchor = MSO_ANCHOR.TOP
+    tf.margin_left = Inches(0.24)
+    tf.margin_right = Inches(0.24)
+    tf.margin_top = Inches(0.18)
+    tf.margin_bottom = Inches(0.18)
+
+    code_lines = str(code or "").replace("\r\n", "\n").splitlines() or [""]
+    font_sz = 11.5 if len(code_lines) <= 14 else (9.5 if len(code_lines) <= 22 else 8.0)
+    code_font = theme.get("font_code", "Consolas")
+    txt_color = theme.get("text_color", RGBColor(0, 0, 0))
+
+    for idx, raw_ln in enumerate(code_lines[:32]):
+        p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
+        p.alignment = PP_ALIGN.LEFT
+        set_paragraph_text_clean(
+            p,
+            raw_ln,
+            font_size_pt=font_sz,
+            is_bold=False,
+            color=txt_color,
+            font_name=code_font,
+        )
     return slide
 
 
