@@ -156,6 +156,13 @@ def cmd_xlsx_track(args: argparse.Namespace) -> int:
         tracker = OfficeWorkTracker(project_file=args.project_file, task_file=args.task_file)
         if args.action == "init":
             res = tracker.init_project_tracking(force=args.force)
+        elif args.action == "init-month":
+            import datetime
+
+            today = datetime.date.today()
+            year = int(args.year or today.year)
+            month = int(args.month or today.month)
+            res = tracker.init_monthly_tracking(year=year, month=month, force=args.force)
         elif args.action == "add":
             if not (args.module and args.code and args.name and args.rules):
                 raise ValueError("add requires --module, --code, --name, --rules")
@@ -169,7 +176,73 @@ def cmd_xlsx_track(args: argparse.Namespace) -> int:
                 status=args.status,
                 notes=args.notes or "",
                 date_str=args.date,
+                task_id=args.task_id,
             )
+        elif args.action == "task-add":
+            if not (args.module and args.feature_code and args.name):
+                raise ValueError("task-add requires --module, --feature-code, --name")
+            res = tracker.add_task(
+                module=args.module,
+                feature_code=args.feature_code,
+                work_type=args.work_type or "Nghiên cứu / FSD",
+                name=args.name,
+                deadline=args.deadline,
+                notes=args.notes or "",
+                task_id=args.task_id,
+            )
+        elif args.action == "task-list":
+            res = {
+                "ok": True,
+                "tasks": tracker.list_tasks(
+                    module_filter=args.module,
+                    status_filter=args.status_filter,
+                ),
+            }
+        elif args.action == "log-daily":
+            if not (args.date and (args.task_id or args.name) and args.status):
+                raise ValueError("log-daily requires --date, --status, and either --task-id or --name")
+            res = tracker.log_daily_task(
+                date_str=args.date,
+                task_id=args.task_id or "",
+                status=args.status,
+                notes=args.notes or "",
+                module=args.module or "",
+                feature_code=args.feature_code or args.code or "",
+                name=args.name or "",
+                work_type=args.work_type or "",
+            )
+        elif args.action == "issue-add":
+            if not (args.task_id and args.description):
+                raise ValueError("issue-add requires --task-id, --description")
+            res = tracker.add_issue(
+                task_id=args.task_id,
+                description=args.description,
+                feature_code=args.feature_code or "",
+                issue_type=args.issue_type or "Bug QA",
+                severity=args.severity or "Medium",
+                found_date=args.date,
+                status=args.issue_status or "Mở",
+                notes=args.notes or "",
+                issue_id=args.issue_id,
+            )
+        elif args.action == "issue-update":
+            if not args.issue_id:
+                raise ValueError("issue-update requires --issue-id")
+            res = tracker.update_issue(
+                issue_id=args.issue_id,
+                status=args.issue_status,
+                severity=args.severity,
+                notes=args.notes if args.notes else None,
+            )
+        elif args.action == "issue-list":
+            res = {
+                "ok": True,
+                "issues": tracker.list_issues(
+                    task_id_filter=args.task_id,
+                    severity_filter=args.severity,
+                    status_filter=args.issue_status,
+                ),
+            }
         elif args.action == "sync-daily":
             res = tracker.sync_daily_report(date_str=args.date, apply_to_task_tracking=args.apply)
         elif args.action == "update":
@@ -188,6 +261,8 @@ def cmd_xlsx_track(args: argparse.Namespace) -> int:
             )
         elif args.action == "delete":
             res = tracker.delete_entry(row=args.row, code=args.code)
+        elif args.action == "inspect":
+            res = tracker.inspect_workbooks()
         else:
             res = {"ok": True, "entries": tracker.list_entries(date_filter=args.date, module_filter=args.module)}
         return _print_result(res, args.json)
@@ -405,10 +480,30 @@ def register_office_power_subcommands(sub: argparse._SubParsersAction) -> None:
     p_diff.set_defaults(func=cmd_xlsx_diff)
 
     p_trk = sub.add_parser("xlsx-track", help="Manage Office Work Log and Daily Task Tracker workbooks")
-    p_trk.add_argument("action", choices=["init", "add", "list", "update", "delete", "sync-daily"])
+    p_trk.add_argument(
+        "action",
+        choices=[
+            "init",
+            "init-month",
+            "add",
+            "list",
+            "update",
+            "delete",
+            "sync-daily",
+            "inspect",
+            "task-add",
+            "task-list",
+            "log-daily",
+            "issue-add",
+            "issue-update",
+            "issue-list",
+        ],
+    )
     p_trk.add_argument("--project-file", default="project_tracking.xlsx")
     p_trk.add_argument("--task-file", default="task_tracking.xlsx")
     p_trk.add_argument("--force", action="store_true")
+    p_trk.add_argument("--year", type=int, default=None)
+    p_trk.add_argument("--month", type=int, default=None)
     p_trk.add_argument("--row", type=int, default=None)
     p_trk.add_argument("--module", default=None)
     p_trk.add_argument("--code", default=None)
@@ -418,8 +513,18 @@ def register_office_power_subcommands(sub: argparse._SubParsersAction) -> None:
     p_trk.add_argument("--rules", default=None)
     p_trk.add_argument("--ui", default="")
     p_trk.add_argument("--status", default="Đang soạn thảo")
+    p_trk.add_argument("--status-filter", default=None)
     p_trk.add_argument("--notes", default="")
     p_trk.add_argument("--date", default=None)
+    p_trk.add_argument("--task-id", default=None)
+    p_trk.add_argument("--feature-code", default=None)
+    p_trk.add_argument("--work-type", default=None)
+    p_trk.add_argument("--deadline", default=None)
+    p_trk.add_argument("--issue-id", default=None)
+    p_trk.add_argument("--issue-type", default=None)
+    p_trk.add_argument("--severity", default=None)
+    p_trk.add_argument("--issue-status", default=None)
+    p_trk.add_argument("--description", default=None)
     p_trk.add_argument("--apply", action="store_true")
     p_trk.add_argument("--json", action="store_true")
     p_trk.set_defaults(func=cmd_xlsx_track)

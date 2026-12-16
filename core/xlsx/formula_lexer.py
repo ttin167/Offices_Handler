@@ -705,6 +705,37 @@ class SafeFormulaASTTransformer(ast.NodeTransformer):
                 )
 
         self.generic_visit(node)
+        if isinstance(node.func, ast.Name) and not node.keywords:
+            if node.func.id == "_XL_FUNC_IF" and len(node.args) in (2, 3):
+                zero_args = ast.arguments(
+                    posonlyargs=[],
+                    args=[],
+                    kwonlyargs=[],
+                    kw_defaults=[],
+                    defaults=[],
+                )
+                t_lam = ast.Lambda(args=zero_args, body=node.args[1])
+                f_body = node.args[2] if len(node.args) == 3 else ast.Constant(value=False)
+                f_lam = ast.Lambda(args=zero_args, body=f_body)
+                return ast.Call(
+                    func=ast.Name(id="_XL_LAZY_IF", ctx=ast.Load()),
+                    args=[node.args[0], t_lam, f_lam],
+                    keywords=[],
+                )
+            if node.func.id == "_XL_FUNC_IFERROR" and len(node.args) == 2:
+                zero_args = ast.arguments(
+                    posonlyargs=[],
+                    args=[],
+                    kwonlyargs=[],
+                    kw_defaults=[],
+                    defaults=[],
+                )
+                fb_lam = ast.Lambda(args=zero_args, body=node.args[1])
+                return ast.Call(
+                    func=ast.Name(id="_XL_LAZY_IFERROR", ctx=ast.Load()),
+                    args=[node.args[0], fb_lam],
+                    keywords=[],
+                )
         return node
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:

@@ -19,6 +19,21 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
 from .formula_evaluator import safe_populate_cached_values
+from .tracker_v2 import (
+    _apply_dynamic_heights_via_ast,
+    _find_first_blank_row,
+    _next_prefixed_id,
+    add_issue_entry,
+    add_master_task,
+    build_monthly_task_workbook,
+    build_project_tracking_v2_workbook,
+    is_v2_daily_sheet,
+    is_v2_task_workbook,
+    list_issue_entries,
+    list_master_tasks,
+    log_v2_daily_task,
+    update_issue_entry,
+)
 from .writer import apply_worksheet_print_setup, sanitize_xml_string
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -303,6 +318,167 @@ class OfficeWorkTracker:
             "message": f"Initialized workbook with {len(sample_rows)} Office sample records.",
         }
 
+    def init_monthly_tracking(
+        self,
+        year: int,
+        month: int,
+        *,
+        force: bool = False,
+        include_project_v2: bool = True,
+    ) -> Dict[str, Any]:
+        """Initialize Tracking v2 monthly workbook (`Tổng hợp`, `Master_Tasks`, `Issue_Bug_Log`, daily tabs)."""
+        created_task = False
+        created_project = False
+
+        if not self.task_file.exists() or force:
+            build_monthly_task_workbook(self.task_file, year=year, month=month)
+            created_task = True
+
+        if include_project_v2 and (not self.project_file.exists() or force):
+            build_project_tracking_v2_workbook(self.project_file)
+            created_project = True
+
+        return {
+            "ok": True,
+            "created": created_task or created_project,
+            "created_task": created_task,
+            "created_project": created_project,
+            "year": year,
+            "month": month,
+            "task_file": str(self.task_file),
+            "project_file": str(self.project_file),
+            "message": (
+                f"Initialized Tracking v2 monthly workbooks for {month:02d}/{year}."
+                if (created_task or created_project)
+                else "Tracking v2 workbooks already exist (skipped overwrite)."
+            ),
+        }
+
+    def add_task(
+        self,
+        module: str,
+        feature_code: str,
+        work_type: str,
+        name: str,
+        deadline: Optional[str] = None,
+        notes: str = "",
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Add a unique task into `Master_Tasks` of a Tracking v2 workbook."""
+        return add_master_task(
+            self.task_file,
+            module=module,
+            feature_code=feature_code,
+            work_type=work_type,
+            name=name,
+            deadline=deadline,
+            notes=notes,
+            task_id=task_id,
+        )
+
+    def list_tasks(
+        self,
+        module_filter: Optional[str] = None,
+        status_filter: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """List tasks from `Master_Tasks`."""
+        return list_master_tasks(
+            self.task_file,
+            module_filter=module_filter,
+            status_filter=status_filter,
+        )
+
+    def add_issue(
+        self,
+        task_id: str,
+        description: str,
+        feature_code: str = "",
+        issue_type: str = "Bug QA",
+        severity: str = "Medium",
+        found_date: Optional[str] = None,
+        status: str = "Mở",
+        notes: str = "",
+        issue_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Add a QA bug or open question into `Issue_Bug_Log`."""
+        return add_issue_entry(
+            self.task_file,
+            task_id=task_id,
+            feature_code=feature_code,
+            issue_type=issue_type,
+            severity=severity,
+            description=description,
+            found_date=found_date,
+            status=status,
+            notes=notes,
+            issue_id=issue_id,
+        )
+
+    def update_issue(
+        self,
+        issue_id: str,
+        status: Optional[str] = None,
+        severity: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Update an existing `Issue_ID` in `Issue_Bug_Log`."""
+        return update_issue_entry(
+            self.task_file,
+            issue_id=issue_id,
+            status=status,
+            severity=severity,
+            notes=notes,
+        )
+
+    def list_issues(
+        self,
+        task_id_filter: Optional[str] = None,
+        severity_filter: Optional[str] = None,
+        status_filter: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """List issues/open questions from `Issue_Bug_Log`."""
+        return list_issue_entries(
+            self.task_file,
+            task_id_filter=task_id_filter,
+            severity_filter=severity_filter,
+            status_filter=status_filter,
+        )
+
+    def log_daily_task(
+        self,
+        date_str: str,
+        task_id: str = "",
+        status: str = "Đang thực hiện",
+        notes: str = "",
+        *,
+        module: str = "",
+        feature_code: str = "",
+        name: str = "",
+        work_type: str = "",
+    ) -> Dict[str, Any]:
+        """Upsert a linked `Task_ID` or ad-hoc progress entry into a v2 daily tab (`dd-mm`)."""
+        day_month = "-".join(date_str.split("/")[:2]) if "/" in date_str else date_str[:5]
+        row_idx = log_v2_daily_task(
+            self.task_file,
+            sheet_name=day_month,
+            task_id=task_id,
+            status=status,
+            notes=notes,
+            module=module,
+            feature_code=feature_code,
+            name=name,
+            work_type=work_type,
+        )
+        return {
+            "ok": True,
+            "sheet": day_month,
+            "row": row_idx,
+            "task_id": task_id.strip(),
+            "name": name.strip(),
+            "status": status.strip(),
+            "path": str(self.task_file),
+        }
+
     def add_entry(
         self,
         module: str,
@@ -314,6 +490,7 @@ class OfficeWorkTracker:
         status: str = "Đang soạn thảo",
         notes: str = "",
         date_str: Optional[str] = None,
+        task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Append a new tracked work record to `FSD_Mockup_Log` with next STT."""
         if not self.project_file.exists():
@@ -349,6 +526,13 @@ class OfficeWorkTracker:
                 notes.strip(),
             )
             _write_log_row(ws, target_row, row_tuple)
+            if task_id and str(ws.cell(2, 11).value or "").strip():
+                c_tid = ws.cell(target_row, 11, value=sanitize_xml_string(task_id.strip()))
+                c_tid.font = _FONT_CODE
+                c_tid.alignment = _ALIGN_WRAP_CENTER
+                c_tid.border = _BORDER_THIN
+                c_tid.fill = _FILL_ZEBRA if target_row % 2 == 0 else _FILL_WHITE
+                c_tid.number_format = "@"
             wb.save(str(self.project_file))
         finally:
             wb.close()
@@ -529,6 +713,7 @@ class OfficeWorkTracker:
                 if status_filter and status_filter.strip().lower() != str(status or "").strip().lower():
                     continue
 
+                task_id_val = ws.cell(r, 11).value if (ws.max_column or 10) >= 11 else None
                 records.append(
                     {
                         "row": r,
@@ -542,6 +727,7 @@ class OfficeWorkTracker:
                         "ui": str(ui or ""),
                         "status": str(status or ""),
                         "notes": str(notes or ""),
+                        "task_id": str(task_id_val or "").strip(),
                     }
                 )
             return records
@@ -583,6 +769,7 @@ class OfficeWorkTracker:
             )
 
         injected = False
+        injected_v2 = False
         target_sheet = None
         if apply_to_task_tracking and generated_tasks:
             if not self.task_file.exists():
@@ -598,31 +785,92 @@ class OfficeWorkTracker:
                 target_sheet = day_month
                 ws_t = wb_task[day_month]
 
-                insert_r = 3
-                while insert_r <= (ws_t.max_row or 3) + 1:
-                    c_val = ws_t.cell(insert_r, 3).value
-                    if c_val is None or str(c_val).strip() == "":
-                        break
-                    insert_r += 1
+                if is_v2_task_workbook(wb_task) and is_v2_daily_sheet(ws_t):
+                    injected_v2 = True
+                    ws_master = wb_task["Master_Tasks"]
+                    existing_by_feat: Dict[str, str] = {}
+                    for mr in range(3, 201):
+                        mt_id = str(ws_master.cell(mr, 1).value or "").strip()
+                        mf_code = str(ws_master.cell(mr, 3).value or "").strip().lower()
+                        if mt_id and mf_code:
+                            existing_by_feat[mf_code] = mt_id
 
-                for item in generated_tasks:
-                    ws_t.cell(insert_r, 1, value=insert_r - 2)
-                    ws_t.cell(insert_r, 2, value=item["module"])
-                    ws_t.cell(insert_r, 3, value=item["description"])
-                    ws_t.cell(insert_r, 4, value=item["status"])
-                    ws_t.cell(insert_r, 5, value=item["notes"])
-                    for col_i in range(1, 6):
-                        c = ws_t.cell(insert_r, col_i)
-                        c.font = _FONT_DATA
-                        c.border = _BORDER_THIN
-                        c.alignment = _ALIGN_WRAP_LEFT if col_i in (3, 5) else _ALIGN_WRAP_CENTER
-                    ws_t.row_dimensions[insert_r].height = 24
-                    insert_r += 1
+                    status_map = {
+                        "Đã duyệt": "Hoàn thành",
+                        "Đã chốt": "Hoàn thành",
+                        "Chờ Review": "Chờ Review / Chờ Dev",
+                        "Đang soạn thảo": "Đang thực hiện",
+                    }
+                    for raw_entry, task_item in zip(entries, generated_tasks):
+                        resolved_tid = str(raw_entry.get("task_id") or "").strip()
+                        feat_key = str(raw_entry.get("code") or "").strip().lower()
+                        if not resolved_tid and feat_key in existing_by_feat:
+                            resolved_tid = existing_by_feat[feat_key]
+                        if not resolved_tid:
+                            mod_prefix = (raw_entry.get("module") or "HRM").strip().upper()[:5] or "HRM"
+                            resolved_tid = _next_prefixed_id(ws_master, mod_prefix, max_row=200)
+                            m_row = _find_first_blank_row(ws_master, key_col=1, start_row=3, limit_row=200)
+                            ws_master.cell(m_row, 1, value=resolved_tid)
+                            ws_master.cell(m_row, 2, value=raw_entry.get("module") or "HRM")
+                            ws_master.cell(m_row, 3, value=raw_entry.get("code") or "")
+                            ws_master.cell(m_row, 4, value="Nghiên cứu / FSD")
+                            ws_master.cell(m_row, 5, value=raw_entry.get("name") or task_item["description"])
+                            if feat_key:
+                                existing_by_feat[feat_key] = resolved_tid
 
-                wb_task.save(str(self.task_file))
-                injected = True
+                        v2_status = status_map.get(raw_entry.get("status", ""), "Đang thực hiện")
+                        task_item["status"] = v2_status
+                        task_item["task_id"] = resolved_tid
+
+                        # Upsert into daily v2 sheet (cols B=Task_ID, G=Status, H=Notes)
+                        d_row: Optional[int] = None
+                        first_blank: Optional[int] = None
+                        for dr in range(3, 23):
+                            cur_tid = str(ws_t.cell(dr, 2).value or "").strip()
+                            if cur_tid.lower() == resolved_tid.lower():
+                                d_row = dr
+                                break
+                            if not cur_tid and first_blank is None:
+                                first_blank = dr
+                        if d_row is None and first_blank is not None:
+                            d_row = first_blank
+                        if d_row is not None:
+                            ws_t.cell(d_row, 2, value=resolved_tid)
+                            ws_t.cell(d_row, 7, value=v2_status)
+                            ws_t.cell(d_row, 8, value=sanitize_xml_string(task_item["notes"]))
+
+                    _apply_dynamic_heights_via_ast(wb_task)
+                    wb_task.save(str(self.task_file))
+                    injected = True
+                else:
+                    insert_r = 3
+                    while insert_r <= (ws_t.max_row or 3) + 1:
+                        c_val = ws_t.cell(insert_r, 3).value
+                        if c_val is None or str(c_val).strip() == "":
+                            break
+                        insert_r += 1
+
+                    for item in generated_tasks:
+                        ws_t.cell(insert_r, 1, value=insert_r - 2)
+                        ws_t.cell(insert_r, 2, value=item["module"])
+                        ws_t.cell(insert_r, 3, value=item["description"])
+                        ws_t.cell(insert_r, 4, value=item["status"])
+                        ws_t.cell(insert_r, 5, value=item["notes"])
+                        for col_i in range(1, 6):
+                            c = ws_t.cell(insert_r, col_i)
+                            c.font = _FONT_DATA
+                            c.border = _BORDER_THIN
+                            c.alignment = _ALIGN_WRAP_LEFT if col_i in (3, 5) else _ALIGN_WRAP_CENTER
+                        ws_t.row_dimensions[insert_r].height = 24
+                        insert_r += 1
+
+                    wb_task.save(str(self.task_file))
+                    injected = True
             finally:
                 wb_task.close()
+
+            if injected and injected_v2:
+                safe_populate_cached_values(str(self.task_file))
 
         return {
             "ok": True,
@@ -643,12 +891,37 @@ class OfficeWorkTracker:
             status_counts[st] = status_counts.get(st, 0) + 1
 
         task_sheets: List[str] = []
+        v2_mode = False
+        master_tasks: List[Dict[str, Any]] = []
+        issues: List[Dict[str, Any]] = []
+        master_status_counts: Dict[str, int] = {}
+        overdue_count = 0
+        open_issues_count = 0
+
         if self.task_file.exists():
             wb_t = openpyxl.load_workbook(str(self.task_file), read_only=True)
             try:
                 task_sheets = list(wb_t.sheetnames)
+                v2_mode = "Master_Tasks" in task_sheets and "Tổng hợp" in task_sheets
             finally:
                 wb_t.close()
+
+        if v2_mode:
+            master_tasks = self.list_tasks()
+            issues = self.list_issues()
+            today_d = datetime.date.today()
+            for t in master_tasks:
+                st = t["status"] or "Chưa bắt đầu"
+                master_status_counts[st] = master_status_counts.get(st, 0) + 1
+                dl_txt = t.get("deadline", "")
+                if dl_txt and st != "Hoàn thành":
+                    try:
+                        dl_d = datetime.datetime.strptime(dl_txt, "%d/%m/%Y").date()
+                        if dl_d < today_d:
+                            overdue_count += 1
+                    except ValueError:
+                        pass
+            open_issues_count = sum(1 for iss in issues if iss.get("status") != "Đã đóng")
 
         return {
             "ok": True,
@@ -660,5 +933,12 @@ class OfficeWorkTracker:
             "task_file": str(self.task_file),
             "task_exists": self.task_file.exists(),
             "task_sheets": task_sheets,
+            "is_v2": v2_mode,
+            "master_tasks_count": len(master_tasks),
+            "master_status_counts": master_status_counts,
+            "overdue_count": overdue_count,
+            "open_issues_count": open_issues_count,
+            "master_tasks": master_tasks,
+            "issues": issues,
         }
 

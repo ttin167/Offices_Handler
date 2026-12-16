@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { CalendarCheck2, CheckSquare, FileSpreadsheet, Pencil, PlusCircle, RefreshCw, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Bug, CalendarCheck2, CheckSquare, FileSpreadsheet, ListChecks, Pencil, PlusCircle, RefreshCw, Trash2, X } from 'lucide-react';
 import { SplitWorkspace } from '../../components/layout/SplitWorkspace';
 import {
   Badge,
@@ -25,6 +25,31 @@ interface TrackerEntry {
   notes: string;
 }
 
+interface MasterTaskItem {
+  row: number;
+  task_id: string;
+  module: string;
+  feature_code: string;
+  work_type: string;
+  name: string;
+  deadline: string;
+  status: string;
+  notes: string;
+}
+
+interface TrackerIssueItem {
+  row: number;
+  issue_id: string;
+  task_id: string;
+  feature_code: string;
+  issue_type: string;
+  severity: string;
+  description: string;
+  found_date: string;
+  status: string;
+  notes: string;
+}
+
 interface TrackerInspectResponse {
   success?: boolean;
   ok?: boolean;
@@ -36,6 +61,13 @@ interface TrackerInspectResponse {
   task_file: string;
   task_exists: boolean;
   task_sheets: string[];
+  is_v2?: boolean;
+  master_tasks_count?: number;
+  master_status_counts?: Record<string, number>;
+  overdue_count?: number;
+  open_issues_count?: number;
+  master_tasks?: MasterTaskItem[];
+  issues?: TrackerIssueItem[];
 }
 
 interface DailySyncResponse {
@@ -57,13 +89,30 @@ const MODULES = [
 
 const CHANGE_TYPES = ['Tạo mới', 'Bổ sung', 'Chỉnh sửa', 'Hủy bỏ'];
 const STATUSES = ['Đang soạn thảo', 'Chờ Review', 'Đã duyệt', 'Đã chốt'];
+const V2_MODULES = ['HRM', 'ESS', 'OFB', 'SYS', 'PRM', 'TMS', 'SIM', 'OM', 'ONB', 'ADMIN'];
+const V2_WORK_TYPES = ['Nghiên cứu / FSD', 'Mockup / Artifact', 'Review / Chốt BR', 'Test / QA', 'Bugfix / Follow-up'];
+const V2_ISSUE_TYPES = ['Bug QA', 'Điểm cần chốt / Open Question', 'Thiếu danh mục / Hạ tầng'];
+const V2_SEVERITIES = ['Critical', 'High', 'Medium', 'Low'];
 
 export function WorkTrackerPage() {
   const toast = useToast();
 
-  const [tab, setTab] = useState<'add' | 'sync'>('add');
+  const [tab, setTab] = useState<'add' | 'sync' | 'v2'>('add');
   const [inspectData, setInspectData] = useState<TrackerInspectResponse | null>(null);
   const [loadingInspect, setLoadingInspect] = useState(false);
+
+  // V2 state
+  const [v2Month, setV2Month] = useState('12');
+  const [v2Year, setV2Year] = useState('2026');
+  const [v2Mod, setV2Mod] = useState(V2_MODULES[0]);
+  const [v2Feat, setV2Feat] = useState('');
+  const [v2WorkType, setV2WorkType] = useState(V2_WORK_TYPES[0]);
+  const [v2TaskName, setV2TaskName] = useState('');
+  const [v2Deadline, setV2Deadline] = useState('');
+  const [issTaskId, setIssTaskId] = useState('HRM-01');
+  const [issType, setIssType] = useState(V2_ISSUE_TYPES[0]);
+  const [issSeverity, setIssSeverity] = useState(V2_SEVERITIES[1]);
+  const [issDesc, setIssDesc] = useState('');
 
   // Add entry state
   const [moduleName, setModuleName] = useState(MODULES[0]);
@@ -219,6 +268,71 @@ export function WorkTrackerPage() {
     }
   };
 
+  const handleInitMonthlyV2 = async () => {
+    setSubmitting(true);
+    try {
+      const res = await apiPost<{ message?: string }>('/api/xlsx/tracker/init-month', {
+        year: Number(v2Year) || 2026,
+        month: Number(v2Month) || 12,
+        force: false,
+      });
+      toast.success('Đã khởi tạo Tracking v2 theo tháng', res.message);
+      await loadStatus();
+    } catch (err) {
+      toast.error('Lỗi khởi tạo Tracking v2', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAddMasterTask = async () => {
+    if (!v2Feat.trim() || !v2TaskName.trim()) {
+      toast.warning('Thiếu thông tin', 'Vui lòng nhập Mã tính năng và Tên đầu việc.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await apiPost<{ task_id?: string }>('/api/xlsx/tracker/task-add', {
+        module: v2Mod,
+        feature_code: v2Feat.trim(),
+        work_type: v2WorkType,
+        name: v2TaskName.trim(),
+        deadline: v2Deadline.trim() || undefined,
+      });
+      toast.success(`Đã thêm Master Task ${res.task_id ?? ''}`, v2TaskName.trim());
+      setV2Feat('');
+      setV2TaskName('');
+      await loadStatus();
+    } catch (err) {
+      toast.error('Lỗi thêm Master Task', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAddIssue = async () => {
+    if (!issTaskId.trim() || !issDesc.trim()) {
+      toast.warning('Thiếu thông tin', 'Vui lòng nhập Task_ID và Mô tả lỗi / Điểm cần chốt.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await apiPost<{ issue_id?: string }>('/api/xlsx/tracker/issue-add', {
+        task_id: issTaskId.trim(),
+        issue_type: issType,
+        severity: issSeverity,
+        description: issDesc.trim(),
+      });
+      toast.success(`Đã ghi Issue ${res.issue_id ?? ''}`, issDesc.trim());
+      setIssDesc('');
+      await loadStatus();
+    } catch (err) {
+      toast.error('Lỗi ghi Issue/Bug', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const leftPanel = (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 dark:border-emerald-900/50 dark:bg-emerald-950/30">
@@ -254,11 +368,12 @@ export function WorkTrackerPage() {
 
       <Tabs
         activeId={tab}
-        onChange={(id) => setTab(id as 'add' | 'sync')}
+        onChange={(id) => setTab(id as 'add' | 'sync' | 'v2')}
         className="w-full"
         options={[
-          { id: 'add', label: 'Ghi đầu việc mới', icon: <PlusCircle className="h-3.5 w-3.5" /> },
-          { id: 'sync', label: 'Tổng hợp Báo cáo Ngày', icon: <CalendarCheck2 className="h-3.5 w-3.5" /> },
+          { id: 'add', label: 'Ghi FSD / Log', icon: <PlusCircle className="h-3.5 w-3.5" /> },
+          { id: 'v2', label: 'Tasks & Issues (v2)', icon: <ListChecks className="h-3.5 w-3.5" /> },
+          { id: 'sync', label: 'Tổng hợp Ngày', icon: <CalendarCheck2 className="h-3.5 w-3.5" /> },
         ]}
       />
 
@@ -385,6 +500,130 @@ export function WorkTrackerPage() {
             ) : null}
           </div>
         </div>
+      ) : tab === 'v2' ? (
+        <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 dark:border-slate-800 dark:bg-slate-950/50">
+          <div className="flex flex-wrap items-end gap-2 border-b border-slate-200 pb-3 dark:border-slate-800">
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">Tháng</label>
+              <input
+                type="number"
+                min={1}
+                max={12}
+                value={v2Month}
+                onChange={(e) => setV2Month(e.target.value)}
+                className="w-16 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">Năm</label>
+              <input
+                type="number"
+                min={2024}
+                max={2035}
+                value={v2Year}
+                onChange={(e) => setV2Year(e.target.value)}
+                className="w-20 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+            <Button size="sm" variant="outline" loading={submitting} onClick={handleInitMonthlyV2}>
+              Khởi tạo Tracking Tháng v2
+            </Button>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">Thêm đầu việc vào Master_Tasks</div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <select
+                value={v2Mod}
+                onChange={(e) => setV2Mod(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              >
+                {V2_MODULES.map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={v2Feat}
+                onChange={(e) => setV2Feat(e.target.value)}
+                placeholder="Mã tính năng (VD: ESS.FR.079)"
+                className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+              <select
+                value={v2WorkType}
+                onChange={(e) => setV2WorkType(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              >
+                {V2_WORK_TYPES.map((w) => (
+                  <option key={w} value={w}>{w}</option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <input
+                type="text"
+                value={v2TaskName}
+                onChange={(e) => setV2TaskName(e.target.value)}
+                placeholder="Tên đầu việc chuẩn..."
+                className="sm:col-span-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+              <input
+                type="text"
+                value={v2Deadline}
+                onChange={(e) => setV2Deadline(e.target.value)}
+                placeholder="Deadline (DD/MM/YYYY)"
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+            <Button size="sm" variant="primary" loading={submitting} onClick={handleAddMasterTask} className="bg-emerald-600 hover:bg-emerald-700">
+              Thêm Master Task
+            </Button>
+          </div>
+
+          <div className="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+              <Bug className="h-3.5 w-3.5 text-amber-600" />
+              <span>Ghi nhận Bug / Điểm cần chốt (Issue_Bug_Log)</span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <input
+                type="text"
+                value={issTaskId}
+                onChange={(e) => setIssTaskId(e.target.value)}
+                placeholder="Task_ID (VD: HRM-08)"
+                className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+              <select
+                value={issType}
+                onChange={(e) => setIssType(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              >
+                {V2_ISSUE_TYPES.map((t) => (
+                  <option key={t} value={t}>{t}</option>
+                ))}
+              </select>
+              <select
+                value={issSeverity}
+                onChange={(e) => setIssSeverity(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+              >
+                {V2_SEVERITIES.map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+            </div>
+            <input
+              type="text"
+              value={issDesc}
+              onChange={(e) => setIssDesc(e.target.value)}
+              placeholder="Mô tả lỗi QA hoặc điểm cần chốt..."
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+            <Button size="sm" variant="outline" loading={submitting} onClick={handleAddIssue}>
+              Lưu vào Issue_Bug_Log
+            </Button>
+          </div>
+        </div>
       ) : (
         <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 dark:border-slate-800 dark:bg-slate-950/50">
           <div>
@@ -427,6 +666,26 @@ export function WorkTrackerPage() {
 
   const rightPanel = (
     <div className="space-y-4">
+      {inspectData?.is_v2 ? (
+        <div className="grid grid-cols-3 gap-2.5">
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 dark:border-emerald-900/50 dark:bg-emerald-950/30">
+            <div className="text-[11px] text-emerald-700 dark:text-emerald-400">Master Tasks (v2)</div>
+            <div className="mt-1 text-lg font-bold text-emerald-900 dark:text-emerald-200">{inspectData.master_tasks_count ?? 0}</div>
+          </div>
+          <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2.5 dark:border-rose-900/50 dark:bg-rose-950/30">
+            <div className="flex items-center gap-1 text-[11px] text-rose-700 dark:text-rose-400">
+              <AlertTriangle className="h-3 w-3" />
+              <span>Quá hạn Deadline</span>
+            </div>
+            <div className="mt-1 text-lg font-bold text-rose-900 dark:text-rose-200">{inspectData.overdue_count ?? 0}</div>
+          </div>
+          <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2.5 dark:border-amber-900/50 dark:bg-amber-950/30">
+            <div className="text-[11px] text-amber-700 dark:text-amber-400">Bug / Vấn đề mở</div>
+            <div className="mt-1 text-lg font-bold text-amber-900 dark:text-amber-200">{inspectData.open_issues_count ?? 0}</div>
+          </div>
+        </div>
+      ) : null}
+
       {inspectData?.status_counts && Object.keys(inspectData.status_counts).length > 0 ? (
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           {Object.entries(inspectData.status_counts).map(([statusLabel, count]) => (

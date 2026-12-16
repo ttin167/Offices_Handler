@@ -33,7 +33,7 @@ except ImportError:
     coordinate_to_tuple = None  # type: ignore
     get_column_letter = None  # type: ignore
 
-from .formula_functions import ExcelFunctions
+from .formula_functions import ExcelFunctions, _excel_truthy
 from .formula_lexer import (
      SafeFormulaASTTransformer,
     _BoundVarSubstitutor,
@@ -244,6 +244,23 @@ class ASTFormulaEvaluator:
         self._func_registry["_XL_POS"] = _safe_pos
         self._func_registry["_XL_CMP"] = _safe_cmp
         self._func_registry["_XL_VAR"] = lambda _name: "#NAME?"
+        self._func_registry["_XL_LAZY_IF"] = self._eval_lazy_if
+        self._func_registry["_XL_LAZY_IFERROR"] = self._eval_lazy_iferror
+
+    @staticmethod
+    def _eval_lazy_if(cond: Any, t_fn: Callable[[], Any], f_fn: Callable[[], Any]) -> Any:
+        if isinstance(cond, list):
+            return ExcelFunctions.IF(cond, t_fn(), f_fn())
+        b, err = _excel_truthy(cond)
+        if err is not None:
+            return err
+        return t_fn() if b else f_fn()
+
+    @staticmethod
+    def _eval_lazy_iferror(val: Any, fallback_fn: Callable[[], Any]) -> Any:
+        if _is_error_val(val):
+            return fallback_fn()
+        return val
 
     def _ensure_sheet_registered(self, sheet: str) -> None:
         if sheet not in self._cell_cache:

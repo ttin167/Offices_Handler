@@ -833,6 +833,19 @@ class ExcelFunctions:
         return str(text1 if text1 is not None else "") == str(text2 if text2 is not None else "")
 
     @staticmethod
+    def CHAR(number: Any) -> str:
+        """Return single character corresponding to ASCII/ANSI code 1..255."""
+        if _is_error_val(number):
+            return str(number)
+        n = _to_num(number)
+        if n is None:
+            return "#VALUE!"
+        code = int(n)
+        if code < 1 or code > 255:
+            return "#VALUE!"
+        return chr(code)
+
+    @staticmethod
     def LEN(text: Any) -> int:
         return len(str(text if text is not None else ""))
 

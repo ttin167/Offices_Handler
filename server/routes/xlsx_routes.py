@@ -504,13 +504,37 @@ def handle_xlsx_eval(handler: Any) -> None:
         send_error(handler, f"Lỗi tính toán công thức offline (AST Eval): {exc}", status=500)
 
 
+def _resolve_tracker_from_body(body: Optional[dict] = None) -> Any:
+    """Instantiate OfficeWorkTracker with sandbox-validated optional workbook filenames."""
+    from pathlib import Path
+    from core.xlsx.tracker import DEFAULT_PROJECT_FILE, DEFAULT_TASK_FILE, TRACKING_DIR, OfficeWorkTracker
+
+    payload = body or {}
+
+    def _safe_tracker_path(raw_val: Any, default_p: Path) -> Path:
+        if not raw_val or not str(raw_val).strip():
+            return default_p
+        txt = str(raw_val).strip()
+        if txt in ("project_tracking.xlsx", "task_tracking.xlsx"):
+            return TRACKING_DIR / txt
+        resolved = resolve_workspace_file(txt)
+        if resolved:
+            return Path(resolved)
+        # Allow creating a new bare .xlsx inside TRACKING_DIR only (no directory separators / traversal)
+        if "/" not in txt and "\\" not in txt and ".." not in txt and txt.lower().endswith(".xlsx"):
+            return TRACKING_DIR / txt
+        raise ValueError(f"Đường dẫn sổ theo dõi ngoài vùng sandbox hợp lệ: {txt}")
+
+    p_file = _safe_tracker_path(payload.get("project_file"), DEFAULT_PROJECT_FILE)
+    t_file = _safe_tracker_path(payload.get("task_file"), DEFAULT_TASK_FILE)
+    return OfficeWorkTracker(project_file=p_file, task_file=t_file)
+
+
 @router.get("/api/xlsx/tracker/inspect")
 def handle_xlsx_tracker_inspect(handler: Any) -> None:
     """Inspect work tracking & daily task workbooks status and recent entries."""
     try:
-        from core.xlsx.tracker import OfficeWorkTracker
-
-        res = OfficeWorkTracker().inspect_workbooks()
+        res = _resolve_tracker_from_body().inspect_workbooks()
         send_json(handler, {"success": True, **res})
     except Exception as exc:
         send_error(handler, f"Lỗi đọc sổ theo dõi công việc: {exc}", status=500)
@@ -520,21 +544,41 @@ def handle_xlsx_tracker_inspect(handler: Any) -> None:
 def handle_xlsx_tracker_init(handler: Any) -> None:
     """Initialize fresh project_tracking.xlsx workbook if absent (or force overwrite)."""
     try:
-        from core.xlsx.tracker import OfficeWorkTracker
-
         body = read_json_body(handler)
-        res = OfficeWorkTracker().init_project_tracking(force=bool(body.get("force", False)))
+        res = _resolve_tracker_from_body(body).init_project_tracking(force=bool(body.get("force", False)))
         send_json(handler, {"success": True, **res})
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
     except Exception as exc:
         send_error(handler, f"Lỗi khởi tạo sổ theo dõi: {exc}", status=500)
+
+
+@router.post("/api/xlsx/tracker/init-month")
+def handle_xlsx_tracker_init_month(handler: Any) -> None:
+    """Initialize Tracking v2 monthly workbooks (Master_Tasks, Issue_Bug_Log, Daily tabs, Dashboard)."""
+    try:
+        import datetime
+
+        body = read_json_body(handler)
+        today = datetime.date.today()
+        year = int(body.get("year") or today.year)
+        month = int(body.get("month") or today.month)
+        res = _resolve_tracker_from_body(body).init_monthly_tracking(
+            year=year,
+            month=month,
+            force=bool(body.get("force", False)),
+        )
+        send_json(handler, {"success": True, **res})
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
+    except Exception as exc:
+        send_error(handler, f"Lỗi khởi tạo Tracking v2 theo tháng: {exc}", status=500)
 
 
 @router.post("/api/xlsx/tracker/add")
 def handle_xlsx_tracker_add(handler: Any) -> None:
     """Append a work record to project_tracking.xlsx."""
     try:
-        from core.xlsx.tracker import OfficeWorkTracker
-
         body = read_json_body(handler)
         module = str(body.get("module", "")).strip()
         code = str(body.get("code", "")).strip()
@@ -544,7 +588,7 @@ def handle_xlsx_tracker_add(handler: Any) -> None:
             send_error(handler, "Cần nhập đủ Bộ phận (module), Mã (code), Tên việc (name) và Nội dung (rules).", status=400)
             return
 
-        res = OfficeWorkTracker().add_entry(
+        res = _resolve_tracker_from_body(body).add_entry(
             module=module,
             code=code,
             name=name,
@@ -554,24 +598,134 @@ def handle_xlsx_tracker_add(handler: Any) -> None:
             status=str(body.get("status", "Đang soạn thảo")),
             notes=str(body.get("notes", "")),
             date_str=body.get("date_str") or None,
+            task_id=str(body.get("task_id") or "").strip() or None,
         )
         send_json(handler, {"success": True, **res})
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
     except Exception as exc:
         send_error(handler, f"Lỗi thêm dòng nhật ký: {exc}", status=500)
+
+
+@router.post("/api/xlsx/tracker/task-add")
+def handle_xlsx_tracker_task_add(handler: Any) -> None:
+    """Append a unique task to `Master_Tasks` in Tracking v2 workbook."""
+    try:
+        body = read_json_body(handler)
+        module = str(body.get("module", "")).strip() or "HRM"
+        feature_code = str(body.get("feature_code") or body.get("code") or "").strip()
+        name = str(body.get("name", "")).strip()
+        if not (feature_code and name):
+            send_error(handler, "Cần nhập đủ Mã tính năng (feature_code) và Tên đầu việc (name).", status=400)
+            return
+
+        res = _resolve_tracker_from_body(body).add_task(
+            module=module,
+            feature_code=feature_code,
+            work_type=str(body.get("work_type") or "Nghiên cứu / FSD"),
+            name=name,
+            deadline=body.get("deadline") or None,
+            notes=str(body.get("notes", "")),
+            task_id=str(body.get("task_id") or "").strip() or None,
+        )
+        send_json(handler, {"success": True, **res})
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
+    except Exception as exc:
+        send_error(handler, f"Lỗi thêm Master Task: {exc}", status=500)
+
+
+@router.post("/api/xlsx/tracker/log-daily")
+def handle_xlsx_tracker_log_daily(handler: Any) -> None:
+    """Upsert a linked Task_ID or ad-hoc progress row into a v2 daily sheet."""
+    try:
+        body = read_json_body(handler)
+        date_str = str(body.get("date_str") or "").strip()
+        task_id = str(body.get("task_id") or "").strip()
+        name = str(body.get("name") or "").strip()
+        status = str(body.get("status") or "").strip()
+        if not (date_str and (task_id or name) and status):
+            send_error(handler, "Cần nhập đủ Ngày (date_str), Trạng thái và Task_ID hoặc Tên đầu việc tự nhập (name).", status=400)
+            return
+        res = _resolve_tracker_from_body(body).log_daily_task(
+            date_str=date_str,
+            task_id=task_id,
+            status=status,
+            notes=str(body.get("notes", "")),
+            module=str(body.get("module") or ""),
+            feature_code=str(body.get("feature_code") or ""),
+            name=name,
+            work_type=str(body.get("work_type") or ""),
+        )
+        send_json(handler, {"success": True, **res})
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
+    except Exception as exc:
+        send_error(handler, f"Lỗi ghi nhận tiến độ ngày: {exc}", status=500)
+
+
+@router.post("/api/xlsx/tracker/issue-add")
+def handle_xlsx_tracker_issue_add(handler: Any) -> None:
+    """Add a QA bug or open question to `Issue_Bug_Log`."""
+    try:
+        body = read_json_body(handler)
+        task_id = str(body.get("task_id") or "").strip()
+        description = str(body.get("description") or "").strip()
+        if not (task_id and description):
+            send_error(handler, "Cần nhập đủ Task_ID và Mô tả lỗi / Điểm cần chốt.", status=400)
+            return
+        res = _resolve_tracker_from_body(body).add_issue(
+            task_id=task_id,
+            description=description,
+            feature_code=str(body.get("feature_code") or ""),
+            issue_type=str(body.get("issue_type") or "Bug QA"),
+            severity=str(body.get("severity") or "Medium"),
+            found_date=body.get("found_date") or None,
+            status=str(body.get("status") or "Mở"),
+            notes=str(body.get("notes") or ""),
+            issue_id=str(body.get("issue_id") or "").strip() or None,
+        )
+        send_json(handler, {"success": True, **res})
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
+    except Exception as exc:
+        send_error(handler, f"Lỗi thêm Issue/Bug: {exc}", status=500)
+
+
+@router.post("/api/xlsx/tracker/issue-update")
+def handle_xlsx_tracker_issue_update(handler: Any) -> None:
+    """Update status/severity/notes of an existing `Issue_ID`."""
+    try:
+        body = read_json_body(handler)
+        issue_id = str(body.get("issue_id") or "").strip()
+        if not issue_id:
+            send_error(handler, "Cần cung cấp Issue_ID.", status=400)
+            return
+        res = _resolve_tracker_from_body(body).update_issue(
+            issue_id=issue_id,
+            status=body.get("status"),
+            severity=body.get("severity"),
+            notes=body.get("notes"),
+        )
+        send_json(handler, {"success": True, **res})
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
+    except Exception as exc:
+        send_error(handler, f"Lỗi cập nhật Issue/Bug: {exc}", status=500)
 
 
 @router.post("/api/xlsx/tracker/sync-daily")
 def handle_xlsx_tracker_sync_daily(handler: Any) -> None:
     """Synthesize daily task summary and optionally inject into task_tracking.xlsx."""
     try:
-        from core.xlsx.tracker import OfficeWorkTracker
-
         body = read_json_body(handler)
-        res = OfficeWorkTracker().sync_daily_report(
+        res = _resolve_tracker_from_body(body).sync_daily_report(
             date_str=body.get("date_str") or None,
             apply_to_task_tracking=bool(body.get("apply_to_task_tracking", False)),
         )
         send_json(handler, {"success": True, **res})
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
     except Exception as exc:
         send_error(handler, f"Lỗi đồng bộ báo cáo ngày: {exc}", status=500)
 
@@ -911,13 +1065,11 @@ def handle_xlsx_finalize(handler: Any) -> None:
 def handle_xlsx_tracker_update(handler: Any) -> None:
     """Update an existing work entry in project_tracking.xlsx."""
     try:
-        from core.xlsx.tracker import OfficeWorkTracker
-
         body = read_json_body(handler)
         row_raw = body.get("row")
         row_idx = int(row_raw) if row_raw not in (None, "", 0, "0") else None
         code = str(body.get("code") or "").strip() or None
-        res = OfficeWorkTracker().update_entry(
+        res = _resolve_tracker_from_body(body).update_entry(
             row=row_idx,
             code=code,
             module=body.get("module"),
@@ -931,6 +1083,8 @@ def handle_xlsx_tracker_update(handler: Any) -> None:
             date_str=body.get("date_str"),
         )
         send_json(handler, {"success": True, **res})
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
     except Exception as exc:
         send_error(handler, f"Lỗi cập nhật đầu việc sổ theo dõi: {exc}", status=500)
 
@@ -939,14 +1093,14 @@ def handle_xlsx_tracker_update(handler: Any) -> None:
 def handle_xlsx_tracker_delete(handler: Any) -> None:
     """Delete an existing work entry from project_tracking.xlsx and renumber STT."""
     try:
-        from core.xlsx.tracker import OfficeWorkTracker
-
         body = read_json_body(handler)
         row_raw = body.get("row")
         row_idx = int(row_raw) if row_raw not in (None, "", 0, "0") else None
         code = str(body.get("code") or "").strip() or None
-        res = OfficeWorkTracker().delete_entry(row=row_idx, code=code)
+        res = _resolve_tracker_from_body(body).delete_entry(row=row_idx, code=code)
         send_json(handler, {"success": True, **res})
+    except ValueError as exc:
+        send_error(handler, str(exc), status=400)
     except Exception as exc:
         send_error(handler, f"Lỗi xóa đầu việc sổ theo dõi: {exc}", status=500)
 

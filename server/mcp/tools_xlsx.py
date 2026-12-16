@@ -366,6 +366,15 @@ def execute_xlsx_tracker_manage(args: Dict[str, Any]) -> Dict[str, Any]:
     act = str(args["action"]).strip().lower()
     if act == "init":
         return tracker.init_project_tracking(force=bool(args.get("force", False)))
+    if act == "init_month":
+        import datetime
+
+        today = datetime.date.today()
+        return tracker.init_monthly_tracking(
+            year=int(args.get("year") or today.year),
+            month=int(args.get("month") or today.month),
+            force=bool(args.get("force", False)),
+        )
     if act == "add":
         return tracker.add_entry(
             module=str(args.get("module", "")),
@@ -377,7 +386,65 @@ def execute_xlsx_tracker_manage(args: Dict[str, Any]) -> Dict[str, Any]:
             status=str(args.get("status", "Đang soạn thảo")),
             notes=str(args.get("notes", "")),
             date_str=args.get("date_str"),
+            task_id=args.get("task_id"),
         )
+    if act == "task_add":
+        return tracker.add_task(
+            module=str(args.get("module", "HRM")),
+            feature_code=str(args.get("feature_code") or args.get("code") or ""),
+            work_type=str(args.get("work_type") or "Nghiên cứu / FSD"),
+            name=str(args.get("name", "")),
+            deadline=args.get("deadline"),
+            notes=str(args.get("notes", "")),
+            task_id=args.get("task_id"),
+        )
+    if act == "task_list":
+        return {
+            "ok": True,
+            "tasks": tracker.list_tasks(
+                module_filter=args.get("module"),
+                status_filter=args.get("status"),
+            ),
+        }
+    if act == "log_daily":
+        return tracker.log_daily_task(
+            date_str=str(args.get("date_str") or ""),
+            task_id=str(args.get("task_id") or ""),
+            status=str(args.get("status") or "Đang thực hiện"),
+            notes=str(args.get("notes", "")),
+            module=str(args.get("module") or ""),
+            feature_code=str(args.get("feature_code") or ""),
+            name=str(args.get("name") or ""),
+            work_type=str(args.get("work_type") or ""),
+        )
+    if act == "issue_add":
+        return tracker.add_issue(
+            task_id=str(args.get("task_id") or ""),
+            description=str(args.get("description") or args.get("rules") or ""),
+            feature_code=str(args.get("feature_code") or ""),
+            issue_type=str(args.get("issue_type") or "Bug QA"),
+            severity=str(args.get("severity") or "Medium"),
+            found_date=args.get("date_str"),
+            status=str(args.get("status") or "Mở"),
+            notes=str(args.get("notes", "")),
+            issue_id=args.get("issue_id"),
+        )
+    if act == "issue_update":
+        return tracker.update_issue(
+            issue_id=str(args.get("issue_id") or ""),
+            status=args.get("status"),
+            severity=args.get("severity"),
+            notes=args.get("notes"),
+        )
+    if act == "issue_list":
+        return {
+            "ok": True,
+            "issues": tracker.list_issues(
+                task_id_filter=args.get("task_id"),
+                severity_filter=args.get("severity"),
+                status_filter=args.get("status"),
+            ),
+        }
     if act == "update":
         return tracker.update_entry(
             row=args.get("row"),
@@ -831,13 +898,34 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "xlsx_tracker_manage",
-        "description": "Full CRUD management for Office Work Tracker (project_tracking.xlsx & task_tracking.xlsx): init, add, list, update, delete, sync_daily, inspect.",
+        "description": "Full CRUD management for Office Work Tracker v1 & v2 (FSD_Mockup_Log, Master_Tasks, Issue_Bug_Log, Daily sheets): init, init_month, add, list, update, delete, sync_daily, inspect, task_add, task_list, log_daily, issue_add, issue_update, issue_list.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["init", "add", "list", "update", "delete", "sync_daily", "inspect"]},
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "init",
+                        "init_month",
+                        "add",
+                        "list",
+                        "update",
+                        "delete",
+                        "sync_daily",
+                        "inspect",
+                        "task_add",
+                        "task_list",
+                        "log_daily",
+                        "issue_add",
+                        "issue_update",
+                        "issue_list",
+                    ],
+                },
                 "project_file": {"type": "string"},
                 "task_file": {"type": "string"},
+                "force": {"type": "boolean", "default": False},
+                "year": {"type": "integer"},
+                "month": {"type": "integer"},
                 "row": {"type": "integer"},
                 "module": {"type": "string"},
                 "code": {"type": "string"},
@@ -849,6 +937,14 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "status": {"type": "string"},
                 "notes": {"type": "string"},
                 "date_str": {"type": "string"},
+                "task_id": {"type": "string"},
+                "feature_code": {"type": "string"},
+                "work_type": {"type": "string"},
+                "deadline": {"type": "string"},
+                "issue_id": {"type": "string"},
+                "issue_type": {"type": "string"},
+                "severity": {"type": "string"},
+                "description": {"type": "string"},
                 "apply_to_task_tracking": {"type": "boolean", "default": False}
             },
             "required": ["action"]
