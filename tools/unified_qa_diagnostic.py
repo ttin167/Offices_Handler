@@ -233,8 +233,11 @@ class ExcelDiagnosticEngine:
 
                 # Text clipping / row height check (ERR_XLSX_004 / Invariant E13)
                 if len(val) > 40 and not str(cell.value).startswith("="):
-                    lines = len(val.split("\n")) + int(len(val) / 45.0)
-                    expected_min_height = max(18.0, lines * 13.5)
+                    col_dim = ws.column_dimensions.get(get_column_letter(c))
+                    col_w = float(getattr(col_dim, "width", None) or 45.0)
+                    chars_per_line = max(45.0, col_w * 0.85)
+                    lines = len(val.split("\n")) + int(len(val) / chars_per_line)
+                    expected_min_height = min(409.0, max(18.0, lines * 13.5))
                     actual_height = ws.row_dimensions[r].height or 15.0
                     al = cell.alignment
                     if (actual_height < expected_min_height - 3.0) or not (al and al.wrap_text):

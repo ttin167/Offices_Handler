@@ -392,11 +392,9 @@ def execute_xlsx_tracker_manage(args: Dict[str, Any]) -> Dict[str, Any]:
         return tracker.add_task(
             module=str(args.get("module", "HRM")),
             feature_code=str(args.get("feature_code") or args.get("code") or ""),
-            work_type=str(args.get("work_type") or "Nghiên cứu / FSD"),
             name=str(args.get("name", "")),
             deadline=args.get("deadline"),
             notes=str(args.get("notes", "")),
-            task_id=args.get("task_id"),
         )
     if act == "task_list":
         return {
@@ -409,19 +407,16 @@ def execute_xlsx_tracker_manage(args: Dict[str, Any]) -> Dict[str, Any]:
     if act == "log_daily":
         return tracker.log_daily_task(
             date_str=str(args.get("date_str") or ""),
-            task_id=str(args.get("task_id") or ""),
+            name=str(args.get("name") or ""),
             status=str(args.get("status") or "Đang thực hiện"),
             notes=str(args.get("notes", "")),
             module=str(args.get("module") or ""),
-            feature_code=str(args.get("feature_code") or ""),
-            name=str(args.get("name") or ""),
-            work_type=str(args.get("work_type") or ""),
+            feature_code=str(args.get("feature_code") or args.get("code") or ""),
         )
     if act == "issue_add":
         return tracker.add_issue(
-            task_id=str(args.get("task_id") or ""),
+            feature_code=str(args.get("feature_code") or args.get("code") or args.get("task_id") or ""),
             description=str(args.get("description") or args.get("rules") or ""),
-            feature_code=str(args.get("feature_code") or ""),
             issue_type=str(args.get("issue_type") or "Bug QA"),
             severity=str(args.get("severity") or "Medium"),
             found_date=args.get("date_str"),
@@ -440,7 +435,7 @@ def execute_xlsx_tracker_manage(args: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "ok": True,
             "issues": tracker.list_issues(
-                task_id_filter=args.get("task_id"),
+                feature_code_filter=args.get("feature_code") or args.get("code") or args.get("task_id"),
                 severity_filter=args.get("severity"),
                 status_filter=args.get("status"),
             ),
@@ -898,7 +893,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "xlsx_tracker_manage",
-        "description": "Full CRUD management for Office Work Tracker v1 & v2 (FSD_Mockup_Log, Master_Tasks, Issue_Bug_Log, Daily sheets): init, init_month, add, list, update, delete, sync_daily, inspect, task_add, task_list, log_daily, issue_add, issue_update, issue_list.",
+        "description": "Full CRUD management for Office Work Tracker v1 & v2 (FSD_Mockup_Log, Master_Tasks, Issue_Bug_Log, Daily sheets — zero Task_ID/work_type in v2): init, init_month, add, list, update, delete, sync_daily, inspect, task_add, task_list, log_daily, issue_add, issue_update, issue_list.",
         "inputSchema": {
             "type": "object",
             "properties": {

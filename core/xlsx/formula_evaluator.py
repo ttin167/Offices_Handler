@@ -19,6 +19,7 @@ v6.0 Upgrades in `ASTFormulaEvaluator`:
 from __future__ import annotations
 
 import ast
+import functools
 import os
 import re
 from collections import deque
@@ -172,6 +173,80 @@ def _parse_a1_bounds(
     if min_c < 1 or max_c > 16384 or min_r < 1 or max_r > 1048576:
         return None
     return min_c, min_r, max_c, max_r
+
+
+@functools.lru_cache(maxsize=8192)
+def _compile_excel_formula_code(clean_f: str, current_sheet: str) -> Any:
+    """Tokenize, AST-transform, and compile a single Excel formula string into a cached Python code object."""
+    tokens = tokenize_excel_formula(clean_f)
+    if not tokens:
+        return None
+
+    py_parts: List[str] = []
+    for kind, val in tokens:
+        if kind == "FUNC":
+            fn = val.upper().replace("_XLFN.", "").replace("_XLWS.", "").replace(".", "_DOT_")
+            py_parts.append(f"_XL_FUNC_{fn}")
+        elif kind == "LPAREN":
+            py_parts.append("(")
+        elif kind == "RPAREN":
+            py_parts.append(")")
+        elif kind in ("COMMA", "SEMICOLON"):
+            py_parts.append(", ")
+        elif kind == "RANGE":
+            if "!" in val:
+                sh, rng = val.split("!", 1)
+            else:
+                sh, rng = current_sheet, val
+            rng = rng.replace("$", "")
+            py_parts.append(f"_XL_RANGE({sh!r}, {rng!r})")
+        elif kind == "CELL":
+            if "!" in val:
+                sh, cell = val.split("!", 1)
+            else:
+                sh, cell = current_sheet, val
+            cell = cell.replace("$", "")
+            py_parts.append(f"_XL_CELL({sh!r}, {cell!r})")
+        elif kind == "STRUCT_REF":
+            py_parts.append(f"_XL_TABLE_REF({val!r})")
+        elif kind == "STRING":
+            inner = val[1:-1].replace('""', '"')
+            py_parts.append(repr(inner))
+        elif kind == "ERROR":
+            py_parts.append(repr(val))
+        elif kind == "NUMBER":
+            py_parts.append(val)
+        elif kind == "IDENT":
+            if val.upper() == "TRUE":
+                py_parts.append("True")
+            elif val.upper() == "FALSE":
+                py_parts.append("False")
+            else:
+                py_parts.append(f"_XL_VAR({val!r})")
+        elif kind == "OP_COMP":
+            if val == "=":
+                py_parts.append(" == ")
+            elif val == "<>":
+                py_parts.append(" != ")
+            else:
+                py_parts.append(f" {val} ")
+        elif kind == "OP_REL":
+            py_parts.append(f" {val} ")
+        elif kind == "OP_ARITH":
+            if val == "^":
+                py_parts.append(" ** ")
+            elif val == "&":
+                py_parts.append(" & ")
+            elif val == "%":
+                py_parts.append(" * 0.01")
+            else:
+                py_parts.append(f" {val} ")
+
+    py_expr = "".join(py_parts).strip()
+    tree = ast.parse(py_expr, mode="eval")
+    tree = SafeFormulaASTTransformer().visit(tree)
+    ast.fix_missing_locations(tree)
+    return compile(tree, "<excel_formula>", "eval")
 
 
 class ASTFormulaEvaluator:
@@ -779,73 +854,15 @@ class ASTFormulaEvaluator:
         if not clean_f.startswith("="):
             return clean_f
 
-        tokens = tokenize_excel_formula(clean_f)
-        if not tokens:
+        try:
+            code = _compile_excel_formula_code(clean_f, current_sheet)
+        except Exception:
+            return "#VALUE!"
+
+        if code is None:
             return 0
 
         self.evaluation_count += 1
-        py_parts: List[str] = []
-        for kind, val in tokens:
-            if kind == "FUNC":
-                fn = val.upper().replace("_XLFN.", "").replace("_XLWS.", "").replace(".", "_DOT_")
-                py_parts.append(f"_XL_FUNC_{fn}")
-            elif kind == "LPAREN":
-                py_parts.append("(")
-            elif kind == "RPAREN":
-                py_parts.append(")")
-            elif kind in ("COMMA", "SEMICOLON"):
-                py_parts.append(", ")
-            elif kind == "RANGE":
-                if "!" in val:
-                    sh, rng = val.split("!", 1)
-                else:
-                    sh, rng = current_sheet, val
-                rng = rng.replace("$", "")
-                py_parts.append(f"_XL_RANGE({sh!r}, {rng!r})")
-            elif kind == "CELL":
-                if "!" in val:
-                    sh, cell = val.split("!", 1)
-                else:
-                    sh, cell = current_sheet, val
-                cell = cell.replace("$", "")
-                py_parts.append(f"_XL_CELL({sh!r}, {cell!r})")
-            elif kind == "STRUCT_REF":
-                py_parts.append(f"_XL_TABLE_REF({val!r})")
-            elif kind == "STRING":
-                inner = val[1:-1].replace('""', '"')
-                py_parts.append(repr(inner))
-            elif kind == "ERROR":
-                py_parts.append(repr(val))
-            elif kind == "NUMBER":
-                py_parts.append(val)
-            elif kind == "IDENT":
-                if val.upper() == "TRUE":
-                    py_parts.append("True")
-                elif val.upper() == "FALSE":
-                    py_parts.append("False")
-                else:
-                    py_parts.append(f"_XL_VAR({val!r})")
-            elif kind == "OP_COMP":
-                if val == "=":
-                    py_parts.append(" == ")
-                elif val == "<>":
-                    py_parts.append(" != ")
-                else:
-                    py_parts.append(f" {val} ")
-            elif kind == "OP_REL":
-                py_parts.append(f" {val} ")
-            elif kind == "OP_ARITH":
-                if val == "^":
-                    py_parts.append(" ** ")
-                elif val == "&":
-                    py_parts.append(" & ")
-                elif val == "%":
-                    py_parts.append(" * 0.01")
-                else:
-                    py_parts.append(f" {val} ")
-
-        py_expr = "".join(py_parts).strip()
-
         scope = dict(self._func_registry)
         scope["_XL_CELL"] = lambda s, c: self._get_cell_or_3d(s, c)
         scope["_XL_RANGE"] = lambda s, r: self.get_range_values(s, r)
@@ -857,13 +874,9 @@ class ASTFormulaEvaluator:
             ref, current_sheet, current_coord=current_coord
         )
         scope["_XL_FUNC_OFFSET"] = self._eval_offset
+        scope["__builtins__"] = {}
 
         try:
-            tree = ast.parse(py_expr, mode="eval")
-            tree = SafeFormulaASTTransformer().visit(tree)
-            ast.fix_missing_locations(tree)
-            code = compile(tree, "<excel_formula>", "eval")
-            scope["__builtins__"] = {}
             return eval(code, scope)
         except ZeroDivisionError:
             return "#DIV/0!"

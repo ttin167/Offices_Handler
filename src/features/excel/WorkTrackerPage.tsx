@@ -27,10 +27,9 @@ interface TrackerEntry {
 
 interface MasterTaskItem {
   row: number;
-  task_id: string;
+  stt: number;
   module: string;
   feature_code: string;
-  work_type: string;
   name: string;
   deadline: string;
   status: string;
@@ -40,7 +39,6 @@ interface MasterTaskItem {
 interface TrackerIssueItem {
   row: number;
   issue_id: string;
-  task_id: string;
   feature_code: string;
   issue_type: string;
   severity: string;
@@ -90,7 +88,6 @@ const MODULES = [
 const CHANGE_TYPES = ['Tạo mới', 'Bổ sung', 'Chỉnh sửa', 'Hủy bỏ'];
 const STATUSES = ['Đang soạn thảo', 'Chờ Review', 'Đã duyệt', 'Đã chốt'];
 const V2_MODULES = ['HRM', 'ESS', 'OFB', 'SYS', 'PRM', 'TMS', 'SIM', 'OM', 'ONB', 'ADMIN'];
-const V2_WORK_TYPES = ['Nghiên cứu / FSD', 'Mockup / Artifact', 'Review / Chốt BR', 'Test / QA', 'Bugfix / Follow-up'];
 const V2_ISSUE_TYPES = ['Bug QA', 'Điểm cần chốt / Open Question', 'Thiếu danh mục / Hạ tầng'];
 const V2_SEVERITIES = ['Critical', 'High', 'Medium', 'Low'];
 
@@ -106,10 +103,9 @@ export function WorkTrackerPage() {
   const [v2Year, setV2Year] = useState('2026');
   const [v2Mod, setV2Mod] = useState(V2_MODULES[0]);
   const [v2Feat, setV2Feat] = useState('');
-  const [v2WorkType, setV2WorkType] = useState(V2_WORK_TYPES[0]);
   const [v2TaskName, setV2TaskName] = useState('');
   const [v2Deadline, setV2Deadline] = useState('');
-  const [issTaskId, setIssTaskId] = useState('HRM-01');
+  const [issFeatCode, setIssFeatCode] = useState('HRM.RP.001');
   const [issType, setIssType] = useState(V2_ISSUE_TYPES[0]);
   const [issSeverity, setIssSeverity] = useState(V2_SEVERITIES[1]);
   const [issDesc, setIssDesc] = useState('');
@@ -292,14 +288,13 @@ export function WorkTrackerPage() {
     }
     setSubmitting(true);
     try {
-      const res = await apiPost<{ task_id?: string }>('/api/xlsx/tracker/task-add', {
+      await apiPost('/api/xlsx/tracker/task-add', {
         module: v2Mod,
         feature_code: v2Feat.trim(),
-        work_type: v2WorkType,
         name: v2TaskName.trim(),
         deadline: v2Deadline.trim() || undefined,
       });
-      toast.success(`Đã thêm Master Task ${res.task_id ?? ''}`, v2TaskName.trim());
+      toast.success(`Đã thêm Master Task [${v2Feat.trim()}]`, v2TaskName.trim());
       setV2Feat('');
       setV2TaskName('');
       await loadStatus();
@@ -311,14 +306,14 @@ export function WorkTrackerPage() {
   };
 
   const handleAddIssue = async () => {
-    if (!issTaskId.trim() || !issDesc.trim()) {
-      toast.warning('Thiếu thông tin', 'Vui lòng nhập Task_ID và Mô tả lỗi / Điểm cần chốt.');
+    if (!issFeatCode.trim() || !issDesc.trim()) {
+      toast.warning('Thiếu thông tin', 'Vui lòng nhập Mã tính năng và Mô tả lỗi / Điểm cần chốt.');
       return;
     }
     setSubmitting(true);
     try {
       const res = await apiPost<{ issue_id?: string }>('/api/xlsx/tracker/issue-add', {
-        task_id: issTaskId.trim(),
+        feature_code: issFeatCode.trim(),
         issue_type: issType,
         severity: issSeverity,
         description: issDesc.trim(),
@@ -532,7 +527,7 @@ export function WorkTrackerPage() {
 
           <div className="space-y-2">
             <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">Thêm đầu việc vào Master_Tasks</div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <select
                 value={v2Mod}
                 onChange={(e) => setV2Mod(e.target.value)}
@@ -549,15 +544,6 @@ export function WorkTrackerPage() {
                 placeholder="Mã tính năng (VD: ESS.FR.079)"
                 className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
               />
-              <select
-                value={v2WorkType}
-                onChange={(e) => setV2WorkType(e.target.value)}
-                className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-              >
-                {V2_WORK_TYPES.map((w) => (
-                  <option key={w} value={w}>{w}</option>
-                ))}
-              </select>
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <input
@@ -588,9 +574,9 @@ export function WorkTrackerPage() {
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <input
                 type="text"
-                value={issTaskId}
-                onChange={(e) => setIssTaskId(e.target.value)}
-                placeholder="Task_ID (VD: HRM-08)"
+                value={issFeatCode}
+                onChange={(e) => setIssFeatCode(e.target.value)}
+                placeholder="Mã tính năng (VD: HRM.RP.001)"
                 className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
               />
               <select

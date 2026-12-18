@@ -622,11 +622,9 @@ def handle_xlsx_tracker_task_add(handler: Any) -> None:
         res = _resolve_tracker_from_body(body).add_task(
             module=module,
             feature_code=feature_code,
-            work_type=str(body.get("work_type") or "Nghiên cứu / FSD"),
             name=name,
             deadline=body.get("deadline") or None,
             notes=str(body.get("notes", "")),
-            task_id=str(body.get("task_id") or "").strip() or None,
         )
         send_json(handler, {"success": True, **res})
     except ValueError as exc:
@@ -637,25 +635,22 @@ def handle_xlsx_tracker_task_add(handler: Any) -> None:
 
 @router.post("/api/xlsx/tracker/log-daily")
 def handle_xlsx_tracker_log_daily(handler: Any) -> None:
-    """Upsert a linked Task_ID or ad-hoc progress row into a v2 daily sheet."""
+    """Upsert a daily progress row into a v2 daily sheet."""
     try:
         body = read_json_body(handler)
         date_str = str(body.get("date_str") or "").strip()
-        task_id = str(body.get("task_id") or "").strip()
         name = str(body.get("name") or "").strip()
         status = str(body.get("status") or "").strip()
-        if not (date_str and (task_id or name) and status):
-            send_error(handler, "Cần nhập đủ Ngày (date_str), Trạng thái và Task_ID hoặc Tên đầu việc tự nhập (name).", status=400)
+        if not (date_str and name and status):
+            send_error(handler, "Cần nhập đủ Ngày (date_str), Tên đầu việc (name) và Trạng thái.", status=400)
             return
         res = _resolve_tracker_from_body(body).log_daily_task(
             date_str=date_str,
-            task_id=task_id,
+            name=name,
             status=status,
             notes=str(body.get("notes", "")),
             module=str(body.get("module") or ""),
             feature_code=str(body.get("feature_code") or ""),
-            name=name,
-            work_type=str(body.get("work_type") or ""),
         )
         send_json(handler, {"success": True, **res})
     except ValueError as exc:
@@ -669,15 +664,14 @@ def handle_xlsx_tracker_issue_add(handler: Any) -> None:
     """Add a QA bug or open question to `Issue_Bug_Log`."""
     try:
         body = read_json_body(handler)
-        task_id = str(body.get("task_id") or "").strip()
+        feature_code = str(body.get("feature_code") or body.get("task_id") or "").strip()
         description = str(body.get("description") or "").strip()
-        if not (task_id and description):
-            send_error(handler, "Cần nhập đủ Task_ID và Mô tả lỗi / Điểm cần chốt.", status=400)
+        if not (feature_code and description):
+            send_error(handler, "Cần nhập đủ Mã tính năng và Mô tả lỗi / Điểm cần chốt.", status=400)
             return
         res = _resolve_tracker_from_body(body).add_issue(
-            task_id=task_id,
+            feature_code=feature_code,
             description=description,
-            feature_code=str(body.get("feature_code") or ""),
             issue_type=str(body.get("issue_type") or "Bug QA"),
             severity=str(body.get("severity") or "Medium"),
             found_date=body.get("found_date") or None,

@@ -1,14 +1,17 @@
 """
 core.xlsx.tracker_v2 — Tracking v2 Schema Builder, Charts, and Master/Issue CRUD.
 
-Implements the Hybrid 3-tier Tracking v2 architecture:
+Implements the Hybrid 3-tier Tracking v2 architecture (zero `Task_ID`, zero `Loại việc`):
 - `Tổng hợp`: Executive KPI Cards (deduplicated from Master_Tasks & Issue_Bug_Log),
-  Module & Work-Type breakdown tables + 2 native Excel charts, and 5-status daily rollup.
-- `Master_Tasks`: Lean single-source-of-truth backlog (`Task_ID`, `Phân hệ`, `Mã tính năng`,
-  `Loại việc`, `Tên đầu việc`, `Deadline`, live `Trạng thái cuối`, `Ghi chú / Blocker`).
-- `Issue_Bug_Log`: Dedicated QA Bug & Open-Question tracker linked via `Task_ID`.
-- Daily sheets (`dd-mm`): Auto-populating left log (`A:H`) via `INDEX/MATCH` + right
-  `DỰ KIẾN NGÀY HÔM SAU` (`J:O`) with automated carry-over check against the next day.
+  Module breakdown table + native stacked bar chart, and 5-status daily rollup.
+- `Master_Tasks`: Lean single-source-of-truth backlog (`STT`, `Phân hệ`, `Mã tính năng`,
+  `Tên đầu việc`, `Deadline`, live `Trạng thái cuối`, `Ghi chú / Blocker`) matched by
+  composite `(Mã tính năng + Tên đầu việc)`.
+- `Issue_Bug_Log`: Dedicated QA Bug & Open-Question tracker linked via `Mã tính năng`.
+- Daily sheets (`dd-mm`): Symmetric 6+6 layout — Left `CÔNG VIỆC TRONG NGÀY` (`A:F`:
+  `STT`, `Phân hệ`, `Mã tính năng`, `Tên đầu việc`, `Trạng thái`, `Ghi chú tiến độ ngày`)
+  + Right `DỰ KIẾN NGÀY HÔM SAU` (`H:M`: `STT`, `Phân hệ`, `Mã tính năng`,
+  `Nội dung dự kiến`, `Ghi chú / Mục tiêu`, `Đối chiếu ngày sau`).
 """
 
 from __future__ import annotations
@@ -45,14 +48,6 @@ TRACKER_MODULES_V2: Tuple[str, ...] = (
     "OM",
     "ONB",
     "ADMIN",
-)
-
-WORK_TYPES_V2: Tuple[str, ...] = (
-    "Nghiên cứu / FSD",
-    "Mockup / Artifact",
-    "Review / Chốt BR",
-    "Test / QA",
-    "Bugfix / Follow-up",
 )
 
 TASK_STATUSES_V2: Tuple[str, ...] = (
@@ -95,6 +90,7 @@ MASTER_MAX_ROW = 200
 ISSUE_MAX_ROW = 500
 DAILY_DATA_START = 3
 DAILY_MAX_ROW = 22
+DAILY_SUMMARY_START = 22
 
 # ---------------------------------------------------------------------------
 # Visual Tokens (Enterprise Navy / Slate + Semantic Status Colors)
@@ -168,9 +164,12 @@ def is_v2_task_workbook(wb: openpyxl.Workbook) -> bool:
 
 
 def is_v2_daily_sheet(ws: Worksheet) -> bool:
-    """Return True when a daily sheet uses the 8-column `Task_ID`-linked v2 layout."""
+    """Return True when a daily sheet uses the symmetric 6+6 Tracking v2 layout."""
     b2 = str(ws.cell(2, 2).value or "").strip()
-    return b2 == "Task_ID" or b2.startswith("Task_ID")
+    c2 = str(ws.cell(2, 3).value or "").strip()
+    d2 = str(ws.cell(2, 4).value or "").strip()
+    m2 = str(ws.cell(2, 13).value or "").strip()
+    return b2 == "Phân hệ" and c2 == "Mã tính năng" and d2 == "Tên đầu việc" and m2 == "Đối chiếu ngày sau"
 
 
 def _sanitize_user_text(raw: Any) -> str:
@@ -179,6 +178,23 @@ def _sanitize_user_text(raw: Any) -> str:
     if cleaned.startswith("="):
         return f"'{cleaned}"
     return cleaned
+
+
+def _split_module_and_feature(raw_item: Dict[str, Any]) -> Tuple[str, str]:
+    """Resolve separate `(module, feature_code)` from either explicit keys or legacy `module_code`."""
+    mod = _sanitize_user_text(raw_item.get("module", ""))
+    feat = _sanitize_user_text(raw_item.get("feature_code", ""))
+    if mod or feat:
+        return mod, feat
+    legacy = _sanitize_user_text(raw_item.get("module_code", ""))
+    if not legacy:
+        return "", ""
+    if "." in legacy:
+        prefix = legacy.split(".", 1)[0].strip().upper()
+        return prefix, legacy
+    if legacy.upper() in TRACKER_MODULES_V2:
+        return legacy.upper(), ""
+    return "", legacy
 
 
 def working_days_in_month(year: int, month: int) -> List[datetime.date]:
@@ -297,36 +313,44 @@ def _apply_exact_cf_palette(
         ws.conditional_formatting.add(cell_range, rule)
 
 
+def _daily_composite_key_formula(row_idx: int) -> str:
+    """Build hidden column `N` key `Mã tính năng|Tên đầu việc` capped at 240 chars for Excel COUNTIFS/MATCH."""
+    return (
+        f'=IF(AND(TRIM(C{row_idx})="",TRIM(D{row_idx})=""),"",'
+        f'LEFT(TRIM(C{row_idx})&"|"&TRIM(D{row_idx}),240))'
+    )
+
+
 def _build_latest_status_formula(
     row_idx: int,
     day_sheet_names: Sequence[str],
-    task_col: str = "A",
 ) -> str:
-    """Build nested `IF(COUNTIFS(...)>0, INDEX/MATCH, ...)` scanning earliest->latest."""
+    """Build nested `IF(COUNTIFS(...)>0, INDEX/MATCH, ...)` matching `(Mã tính năng + Tên đầu việc)`."""
+    key_expr = f'LEFT(TRIM(C{row_idx})&"|"&TRIM(D{row_idx}),240)'
     expr = '"Chưa bắt đầu"'
     for s in day_sheet_names:
         expr = (
-            f"IF(COUNTIFS('{s}'!$B$3:$B${DAILY_MAX_ROW},{task_col}{row_idx},'{s}'!$G$3:$G${DAILY_MAX_ROW},\"<>\")>0,"
-            f"INDEX('{s}'!$G$3:$G${DAILY_MAX_ROW},MATCH({task_col}{row_idx},'{s}'!$B$3:$B${DAILY_MAX_ROW},0)),{expr})"
+            f"IF(COUNTIFS('{s}'!$N$3:$N${DAILY_MAX_ROW},{key_expr},'{s}'!$E$3:$E${DAILY_MAX_ROW},\"<>\")>0,"
+            f"INDEX('{s}'!$E$3:$E${DAILY_MAX_ROW},MATCH({key_expr},'{s}'!$N$3:$N${DAILY_MAX_ROW},0)),{expr})"
         )
-    return f'=IF(TRIM({task_col}{row_idx})="","",{expr})'
+    return f'=IF(TRIM(D{row_idx})="","",{expr})'
 
 
 def _build_daily_concat_formula(sheet_name: str, status_filter: Optional[str] = None) -> str:
-    """Build clean multiline `IFERROR(MID(...))` rollup over rows 3..22 without internal Task_ID."""
+    """Build clean multiline `IFERROR(MID(...))` rollup over daily rows 3..22 (`B:F`)."""
     parts: List[str] = []
     for r in range(DAILY_DATA_START, DAILY_MAX_ROW + 1):
-        base_cond = f"TRIM('{sheet_name}'!E{r})<>\"\""
+        base_cond = f"TRIM('{sheet_name}'!D{r})<>\"\""
         if status_filter is None:
             cond = base_cond
         else:
-            cond = f'AND({base_cond},\'{sheet_name}\'!G{r}="{status_filter}")'
+            cond = f'AND({base_cond},\'{sheet_name}\'!E{r}="{status_filter}")'
         item_expr = (
             f'CHAR(10)&"• "&'
+            f'IF(TRIM(\'{sheet_name}\'!B{r})<>"","["&TRIM(\'{sheet_name}\'!B{r})&"] ","")&'
             f'IF(TRIM(\'{sheet_name}\'!C{r})<>"","["&TRIM(\'{sheet_name}\'!C{r})&"] ","")&'
-            f'IF(TRIM(\'{sheet_name}\'!D{r})<>"","["&TRIM(\'{sheet_name}\'!D{r})&"] ","")&'
-            f"TRIM('{sheet_name}'!E{r})&"
-            f'IF(TRIM(\'{sheet_name}\'!H{r})<>""," - "&LEFT(TRIM(\'{sheet_name}\'!H{r}),180),"")'
+            f"TRIM('{sheet_name}'!D{r})&"
+            f'IF(TRIM(\'{sheet_name}\'!F{r})<>""," - "&LEFT(TRIM(\'{sheet_name}\'!F{r}),180),"")'
         )
         parts.append(f'IF({cond},{item_expr},"")')
     joined = "&".join(parts)
@@ -334,14 +358,15 @@ def _build_daily_concat_formula(sheet_name: str, status_filter: Optional[str] = 
 
 
 def _build_carryover_formula(row_idx: int, next_sheet: Optional[str]) -> str:
-    """Verify next-day plan by Task_ID (if set) or free-text content against next working day."""
+    """Verify next-day plan (`J`=Mã tính năng, `K`=Nội dung dự kiến) against next day (`C`, `D`)."""
     if not next_sheet:
-        return f'=IF(AND(TRIM(K{row_idx})="",TRIM(M{row_idx})=""),"","Chuyển sang tháng sau")'
+        return f'=IF(AND(TRIM(J{row_idx})="",TRIM(K{row_idx})=""),"","Chuyển sang tháng sau")'
     return (
-        f'=IF(AND(TRIM(K{row_idx})="",TRIM(M{row_idx})=""),"",'
-        f'IF(COUNTIF(\'{next_sheet}\'!$E$3:$E${DAILY_MAX_ROW},"?*")=0,"Chưa có log ngày sau",'
-        f'IF(IF(TRIM(K{row_idx})<>"",COUNTIF(\'{next_sheet}\'!$B$3:$B${DAILY_MAX_ROW},K{row_idx}),'
-        f'COUNTIF(\'{next_sheet}\'!$E$3:$E${DAILY_MAX_ROW},"*"&LEFT(TRIM(M{row_idx}),25)&"*"))>0,'
+        f'=IF(AND(TRIM(J{row_idx})="",TRIM(K{row_idx})=""),"",'
+        f'IF(COUNTIF(\'{next_sheet}\'!$D$3:$D${DAILY_MAX_ROW},"?*")=0,"Chưa có log ngày sau",'
+        f'IF(IF(TRIM(J{row_idx})<>"",'
+        f'COUNTIF(\'{next_sheet}\'!$C$3:$C${DAILY_MAX_ROW},LEFT(TRIM(J{row_idx}),200)),'
+        f'COUNTIF(\'{next_sheet}\'!$D$3:$D${DAILY_MAX_ROW},"*"&LEFT(TRIM(K{row_idx}),25)&"*"))>0,'
         f'"Đã triển khai","Trượt kế hoạch")))'
     )
 
@@ -365,7 +390,7 @@ def _populate_master_sheet(
     tasks: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> None:
     ws.views.sheetView[0].showGridLines = True
-    ws.merge_cells("A1:H1")
+    ws.merge_cells("A1:G1")
     _style_cell(
         ws["A1"],
         f"DANH SÁCH ĐẦU VIỆC CHUẨN (MASTER TASKS) — THÁNG {month:02d}/{year}",
@@ -377,14 +402,13 @@ def _populate_master_sheet(
     ws.row_dimensions[1].height = 34
 
     headers: List[Tuple[str, float]] = [
-        ("Task_ID", 12),
+        ("STT", 6),
         ("Phân hệ", 12),
-        ("Mã tính năng", 22),
-        ("Loại việc", 22),
-        ("Tên đầu việc", 48),
+        ("Mã tính năng", 24),
+        ("Tên đầu việc", 52),
         ("Deadline", 14),
-        ("Trạng thái cuối", 23),
-        ("Ghi chú / Blocker", 42),
+        ("Trạng thái cuối", 24),
+        ("Ghi chú / Blocker", 44),
     ]
     ws.row_dimensions[2].height = 28
     for idx, (label, width) in enumerate(headers, start=1):
@@ -408,47 +432,44 @@ def _populate_master_sheet(
     for r in range(3, MASTER_MAX_ROW + 1):
         item = task_map.get(r)
         fill = _FILL_ZEBRA if r % 2 == 0 else _FILL_WHITE
-        t_id = str(item.get("task_id", "")).strip() if item else ""
+        stt_val = (r - 2) if item else None
         mod = str(item.get("module", "")).strip() if item else ""
         feat = str(item.get("feature_code", "")).strip() if item else ""
-        wtype = str(item.get("work_type", "")).strip() if item else ""
         name = str(item.get("name", "")).strip() if item else ""
         deadline_val = _parse_date_value(item.get("deadline")) if item else None
         notes = str(item.get("notes", "")).strip() if item else ""
 
-        _style_cell(ws[f"A{r}"], t_id or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"A{r}"], stt_val, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="0")
         _style_cell(ws[f"B{r}"], mod or None, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="@")
         _style_cell(ws[f"C{r}"], feat or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"D{r}"], wtype or None, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"E{r}"], name or None, font=_F_BOLD, alignment=_A_LEFT, fill=fill, number_format="@")
-        _style_cell(ws[f"F{r}"], deadline_val, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="DD/MM/YYYY")
+        _style_cell(ws[f"D{r}"], name or None, font=_F_BOLD, alignment=_A_LEFT, fill=fill, number_format="@")
+        _style_cell(ws[f"E{r}"], deadline_val, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="DD/MM/YYYY")
         _style_cell(
-            ws[f"G{r}"],
-            _build_latest_status_formula(r, day_sheets, "A"),
+            ws[f"F{r}"],
+            _build_latest_status_formula(r, day_sheets),
             font=_F_BOLD,
             alignment=_A_CENTER,
             fill=fill,
             number_format="@",
         )
-        _style_cell(ws[f"H{r}"], notes or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
+        _style_cell(ws[f"G{r}"], notes or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
 
         if item:
-            lines = max(_estimate_lines(name, 48), _estimate_lines(notes, 42))
+            lines = max(_estimate_lines(name, 52), _estimate_lines(notes, 44))
             ws.row_dimensions[r].height = max(26.0, lines * 16.5 + 8.0)
 
     ws.freeze_panes = "A3"
-    ws.auto_filter.ref = f"A2:H{MASTER_MAX_ROW}"
-    _add_list_validation(ws, f"B3:B{MASTER_MAX_ROW}", TRACKER_MODULES_V2)
-    _add_list_validation(ws, f"D3:D{MASTER_MAX_ROW}", WORK_TYPES_V2)
-    _add_list_validation(ws, f"G3:G{MASTER_MAX_ROW}", TASK_STATUSES_V2)
-    _apply_exact_cf_palette(ws, f"G3:G{MASTER_MAX_ROW}", _STATUS_CF_PALETTE)
+    ws.auto_filter.ref = f"A2:G{MASTER_MAX_ROW}"
+    _add_list_validation(ws, f"B3:B{MASTER_MAX_ROW}", TRACKER_MODULES_V2, show_error=False)
+    _add_list_validation(ws, f"F3:F{MASTER_MAX_ROW}", TASK_STATUSES_V2)
+    _apply_exact_cf_palette(ws, f"F3:F{MASTER_MAX_ROW}", _STATUS_CF_PALETTE)
     overdue_rule = FormulaRule(
-        formula=['AND($A3<>"",$F3<>"",$F3<TODAY(),$G3<>"Hoàn thành")'],
+        formula=['AND($D3<>"",$E3<>"",$E3<TODAY(),$F3<>"Hoàn thành")'],
         fill=PatternFill(start_color="FCA5A5", end_color="FCA5A5", fill_type="solid"),
         font=Font(name="Calibri", size=10, bold=True, color="7F1D1D"),
         stopIfTrue=True,
     )
-    ws.conditional_formatting.add(f"F3:F{MASTER_MAX_ROW}", overdue_rule)
+    ws.conditional_formatting.add(f"E3:E{MASTER_MAX_ROW}", overdue_rule)
     apply_worksheet_print_setup(ws, orientation="landscape", print_title_header_row=2)
 
 
@@ -457,7 +478,7 @@ def _populate_issue_sheet(
     issues: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> None:
     ws.views.sheetView[0].showGridLines = True
-    ws.merge_cells("A1:I1")
+    ws.merge_cells("A1:H1")
     _style_cell(
         ws["A1"],
         "NHẬT KÝ LỖI QA, BLOCKER & ĐIỂM CẦN CHỐT (ISSUE & OPEN QUESTIONS)",
@@ -470,8 +491,7 @@ def _populate_issue_sheet(
 
     headers: List[Tuple[str, float]] = [
         ("Issue_ID", 12),
-        ("Task_ID", 12),
-        ("Mã tính năng", 18),
+        ("Mã tính năng", 20),
         ("Loại", 24),
         ("Mức độ", 12),
         ("Mô tả lỗi / Điểm cần chốt", 52),
@@ -502,10 +522,7 @@ def _populate_issue_sheet(
         item = issue_map.get(r)
         fill = _FILL_ZEBRA if r % 2 == 0 else _FILL_WHITE
         iss_id = str(item.get("issue_id", "")).strip() if item else ""
-        t_id = str(item.get("task_id", "")).strip() if item else ""
         feat = str(item.get("feature_code", "")).strip() if item else ""
-        if not feat and item and t_id:
-            feat = f'=IF(TRIM(B{r})="","",IFERROR(INDEX(Master_Tasks!$C$3:$C${MASTER_MAX_ROW},MATCH(B{r},Master_Tasks!$A$3:$A${MASTER_MAX_ROW},0)),""))'
         i_type = str(item.get("issue_type", "")).strip() if item else ""
         sev = str(item.get("severity", "")).strip() if item else ""
         desc = str(item.get("description", "")).strip() if item else ""
@@ -514,34 +531,26 @@ def _populate_issue_sheet(
         notes = str(item.get("notes", "")).strip() if item else ""
 
         _style_cell(ws[f"A{r}"], iss_id or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"B{r}"], t_id or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(
-            ws[f"C{r}"],
-            feat if feat else f'=IF(TRIM(B{r})="","",IFERROR(INDEX(Master_Tasks!$C$3:$C${MASTER_MAX_ROW},MATCH(B{r},Master_Tasks!$A$3:$A${MASTER_MAX_ROW},0)),""))',
-            font=_F_CODE,
-            alignment=_A_CENTER,
-            fill=fill,
-            number_format="@",
-        )
-        _style_cell(ws[f"D{r}"], i_type or None, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"E{r}"], sev or None, font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"F{r}"], desc or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
-        _style_cell(ws[f"G{r}"], found_dt, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="DD/MM/YYYY")
-        _style_cell(ws[f"H{r}"], st or None, font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"I{r}"], notes or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
+        _style_cell(ws[f"B{r}"], feat or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"C{r}"], i_type or None, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"D{r}"], sev or None, font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"E{r}"], desc or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
+        _style_cell(ws[f"F{r}"], found_dt, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="DD/MM/YYYY")
+        _style_cell(ws[f"G{r}"], st or None, font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"H{r}"], notes or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
 
         if item:
             lines = max(_estimate_lines(desc, 52), _estimate_lines(notes, 38))
             ws.row_dimensions[r].height = max(26.0, lines * 16.5 + 8.0)
 
     ws.freeze_panes = "A3"
-    ws.auto_filter.ref = f"A2:I{ISSUE_MAX_ROW}"
-    _add_list_validation(ws, f"B3:B{ISSUE_MAX_ROW}", f"=Master_Tasks!$A$3:$A${MASTER_MAX_ROW}")
-    _add_list_validation(ws, f"D3:D{ISSUE_MAX_ROW}", ISSUE_TYPES_V2)
-    _add_list_validation(ws, f"E3:E{ISSUE_MAX_ROW}", ISSUE_SEVERITIES_V2)
-    _add_list_validation(ws, f"H3:H{ISSUE_MAX_ROW}", ISSUE_STATUSES_V2)
-    _apply_exact_cf_palette(ws, f"E3:E{ISSUE_MAX_ROW}", _ISSUE_SEV_CF)
-    _apply_exact_cf_palette(ws, f"H3:H{ISSUE_MAX_ROW}", _ISSUE_STATUS_CF)
+    ws.auto_filter.ref = f"A2:H{ISSUE_MAX_ROW}"
+    _add_list_validation(ws, f"B3:B{ISSUE_MAX_ROW}", f"=Master_Tasks!$C$3:$C${MASTER_MAX_ROW}", show_error=False)
+    _add_list_validation(ws, f"C3:C{ISSUE_MAX_ROW}", ISSUE_TYPES_V2)
+    _add_list_validation(ws, f"D3:D{ISSUE_MAX_ROW}", ISSUE_SEVERITIES_V2)
+    _add_list_validation(ws, f"G3:G{ISSUE_MAX_ROW}", ISSUE_STATUSES_V2)
+    _apply_exact_cf_palette(ws, f"D3:D{ISSUE_MAX_ROW}", _ISSUE_SEV_CF)
+    _apply_exact_cf_palette(ws, f"G3:G{ISSUE_MAX_ROW}", _ISSUE_STATUS_CF)
     apply_worksheet_print_setup(ws, orientation="landscape", print_title_header_row=2)
 
 
@@ -552,7 +561,7 @@ def _populate_daily_sheet(
     day_payload: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> None:
     ws.views.sheetView[0].showGridLines = True
-    ws.merge_cells("A1:H1")
+    ws.merge_cells("A1:F1")
     _style_cell(
         ws["A1"],
         f"CÔNG VIỆC TRONG NGÀY ({vn_weekday_label(day_date)})",
@@ -561,9 +570,9 @@ def _populate_daily_sheet(
         fill=_FILL_NAVY,
         border=_B_THIN,
     )
-    ws.merge_cells("J1:O1")
+    ws.merge_cells("H1:M1")
     _style_cell(
-        ws["J1"],
+        ws["H1"],
         "DỰ KIẾN NGÀY HÔM SAU (ĐỐI CHIẾU CARRY-OVER)",
         font=_F_TITLE,
         alignment=_A_CENTER,
@@ -574,25 +583,23 @@ def _populate_daily_sheet(
 
     col_specs: List[Tuple[str, str, float]] = [
         ("A", "STT", 6),
-        ("B", "Task_ID (Tùy chọn)", 13),
-        ("C", "Phân hệ", 10),
-        ("D", "Mã tính năng", 18),
-        ("E", "Tên đầu việc", 40),
-        ("F", "Loại việc", 18),
-        ("G", "Trạng thái", 22),
-        ("H", "Ghi chú tiến độ ngày", 42),
-        ("I", "", 3),
-        ("J", "STT", 6),
-        ("K", "Task_ID (Tùy chọn)", 13),
-        ("L", "Phân hệ / Mã", 18),
-        ("M", "Nội dung dự kiến (Tự nhập)", 40),
-        ("N", "Ghi chú / Mục tiêu", 30),
-        ("O", "Đối chiếu ngày sau", 22),
+        ("B", "Phân hệ", 12),
+        ("C", "Mã tính năng", 20),
+        ("D", "Tên đầu việc", 42),
+        ("E", "Trạng thái", 22),
+        ("F", "Ghi chú tiến độ ngày", 64),
+        ("G", "", 3),
+        ("H", "STT", 6),
+        ("I", "Phân hệ", 12),
+        ("J", "Mã tính năng", 20),
+        ("K", "Nội dung dự kiến", 42),
+        ("L", "Ghi chú / Mục tiêu", 32),
+        ("M", "Đối chiếu ngày sau", 22),
     ]
     ws.row_dimensions[2].height = 26
     for col_l, title, width in col_specs:
         ws.column_dimensions[col_l].width = width
-        if col_l == "I":
+        if col_l == "G":
             continue
         _style_cell(
             ws[f"{col_l}2"],
@@ -603,6 +610,10 @@ def _populate_daily_sheet(
             border=_B_HDR,
         )
 
+    ws["N2"] = "_LookupKey"
+    ws.column_dimensions["N"].hidden = True
+    ws.column_dimensions["N"].width = 2
+
     today_items = (day_payload or {}).get("today", [])
     next_items = (day_payload or {}).get("next_day", [])
 
@@ -612,83 +623,49 @@ def _populate_daily_sheet(
         t_item = today_items[seq - 1] if seq - 1 < len(today_items) else None
         n_item = next_items[seq - 1] if seq - 1 < len(next_items) else None
 
-        t_id = _sanitize_user_text(t_item.get("task_id", "")) if t_item else ""
         t_mod = _sanitize_user_text(t_item.get("module", "")) if t_item else ""
         t_feat = _sanitize_user_text(t_item.get("feature_code", "")) if t_item else ""
         t_name = _sanitize_user_text(t_item.get("name", "")) if t_item else ""
-        t_wtype = _sanitize_user_text(t_item.get("work_type", "")) if t_item else ""
         t_status = _sanitize_user_text(t_item.get("status", "")) if t_item else ""
         t_notes = _sanitize_user_text(t_item.get("notes", "")) if t_item else ""
-        is_adhoc_left = bool(not t_id and t_name)
 
         _style_cell(ws[f"A{idx}"], seq, font=_F_DATA, alignment=_A_CENTER, fill=fill)
-        _style_cell(ws[f"B{idx}"], t_id or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(
-            ws[f"C{idx}"],
-            (t_mod or None) if is_adhoc_left else f'=IF(TRIM(B{idx})="","",IFERROR(INDEX(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},MATCH(B{idx},Master_Tasks!$A$3:$A${MASTER_MAX_ROW},0)),""))',
-            font=_F_DATA,
-            alignment=_A_CENTER,
-            fill=fill,
-            number_format="@",
-        )
-        _style_cell(
-            ws[f"D{idx}"],
-            (t_feat or None) if is_adhoc_left else f'=IF(TRIM(B{idx})="","",IFERROR(INDEX(Master_Tasks!$C$3:$C${MASTER_MAX_ROW},MATCH(B{idx},Master_Tasks!$A$3:$A${MASTER_MAX_ROW},0)),""))',
-            font=_F_CODE,
-            alignment=_A_CENTER,
-            fill=fill,
-            number_format="@",
-        )
-        _style_cell(
-            ws[f"E{idx}"],
-            t_name if is_adhoc_left else f'=IF(TRIM(B{idx})="","",IFERROR(INDEX(Master_Tasks!$E$3:$E${MASTER_MAX_ROW},MATCH(B{idx},Master_Tasks!$A$3:$A${MASTER_MAX_ROW},0)),""))',
-            font=_F_BOLD,
-            alignment=_A_LEFT,
-            fill=fill,
-            number_format="@",
-        )
-        _style_cell(
-            ws[f"F{idx}"],
-            (t_wtype or None) if is_adhoc_left else f'=IF(TRIM(B{idx})="","",IFERROR(INDEX(Master_Tasks!$D$3:$D${MASTER_MAX_ROW},MATCH(B{idx},Master_Tasks!$A$3:$A${MASTER_MAX_ROW},0)),""))',
-            font=_F_DATA,
-            alignment=_A_CENTER,
-            fill=fill,
-            number_format="@",
-        )
-        _style_cell(ws[f"G{idx}"], t_status or None, font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"H{idx}"], t_notes or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
+        _style_cell(ws[f"B{idx}"], t_mod or None, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"C{idx}"], t_feat or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"D{idx}"], t_name or None, font=_F_BOLD, alignment=_A_LEFT, fill=fill, number_format="@")
+        _style_cell(ws[f"E{idx}"], t_status or None, font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"F{idx}"], t_notes or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
 
-        n_id = _sanitize_user_text(n_item.get("task_id", "")) if n_item else ""
-        n_code = _sanitize_user_text(n_item.get("module_code", "")) if n_item else ""
+        n_mod, n_feat = _split_module_and_feature(n_item) if n_item else ("", "")
         n_name = _sanitize_user_text(n_item.get("name", "")) if n_item else ""
         n_goal = _sanitize_user_text(n_item.get("goal", "")) if n_item else ""
-        # Free-text input cells on right table: never blocked by Master_Tasks formulas
         if n_item and not n_name:
             n_name = n_goal
             n_goal = ""
 
-        _style_cell(ws[f"J{idx}"], seq, font=_F_DATA, alignment=_A_CENTER, fill=fill)
-        _style_cell(ws[f"K{idx}"], n_id or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"L{idx}"], n_code or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"M{idx}"], n_name or None, font=_F_BOLD, alignment=_A_LEFT, fill=fill, number_format="@")
-        _style_cell(ws[f"N{idx}"], n_goal or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
+        _style_cell(ws[f"H{idx}"], seq, font=_F_DATA, alignment=_A_CENTER, fill=fill)
+        _style_cell(ws[f"I{idx}"], n_mod or None, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"J{idx}"], n_feat or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"K{idx}"], n_name or None, font=_F_BOLD, alignment=_A_LEFT, fill=fill, number_format="@")
+        _style_cell(ws[f"L{idx}"], n_goal or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
         _style_cell(
-            ws[f"O{idx}"],
+            ws[f"M{idx}"],
             _build_carryover_formula(idx, next_sheet),
             font=_F_BOLD,
             alignment=_A_CENTER,
             fill=fill,
             number_format="@",
         )
+        ws[f"N{idx}"] = _daily_composite_key_formula(idx)
 
-    ws.freeze_panes = "C3"
-    _add_list_validation(ws, f"B3:B{DAILY_MAX_ROW}", f"=Master_Tasks!$A$3:$A${MASTER_MAX_ROW}", show_error=False)
-    _add_list_validation(ws, f"K3:K{DAILY_MAX_ROW}", f"=Master_Tasks!$A$3:$A${MASTER_MAX_ROW}", show_error=False)
-    _add_list_validation(ws, f"G3:G{DAILY_MAX_ROW}", TASK_STATUSES_V2)
-    _apply_exact_cf_palette(ws, f"G3:G{DAILY_MAX_ROW}", _STATUS_CF_PALETTE)
+    ws.freeze_panes = "A3"
+    _add_list_validation(ws, f"B3:B{DAILY_MAX_ROW}", TRACKER_MODULES_V2, show_error=False)
+    _add_list_validation(ws, f"I3:I{DAILY_MAX_ROW}", TRACKER_MODULES_V2, show_error=False)
+    _add_list_validation(ws, f"E3:E{DAILY_MAX_ROW}", TASK_STATUSES_V2)
+    _apply_exact_cf_palette(ws, f"E3:E{DAILY_MAX_ROW}", _STATUS_CF_PALETTE)
     _apply_exact_cf_palette(
         ws,
-        f"O3:O{DAILY_MAX_ROW}",
+        f"M3:M{DAILY_MAX_ROW}",
         (
             ("Đã triển khai", "E2EFDA", "1E4620"),
             ("Trượt kế hoạch", "FCE4D6", "9C2B00"),
@@ -697,6 +674,7 @@ def _populate_daily_sheet(
         ),
     )
     apply_worksheet_print_setup(ws, orientation="landscape", print_title_header_row=2)
+    ws.print_area = f"A1:M{DAILY_MAX_ROW}"
 
 
 def _populate_summary_dashboard(
@@ -721,7 +699,6 @@ def _populate_summary_dashboard(
     ws.row_dimensions[1].height = 34
     ws.row_dimensions[2].height = 8
 
-    # Column widths covering KPI (A:I), Stats (A:E) + Charts (F:I), Daily table (A:I)
     widths: Dict[str, float] = {
         "A": 22,
         "B": 38,
@@ -738,24 +715,24 @@ def _populate_summary_dashboard(
 
     # Block 1: 9 KPI Cards (Rows 3-4)
     kpi_specs: List[Tuple[str, str, str, Optional[str], str]] = [
-        ("A", "TỔNG ĐẦU VIỆC", f"=COUNTA(Master_Tasks!A3:A{MASTER_MAX_ROW})", "0", "EBF1F5"),
-        ("B", "CHƯA BẮT ĐẦU", f'=COUNTIF(Master_Tasks!G3:G{MASTER_MAX_ROW},"Chưa bắt đầu")', "0", "F2F2F2"),
-        ("C", "ĐANG THỰC HIỆN", f'=COUNTIF(Master_Tasks!G3:G{MASTER_MAX_ROW},"Đang thực hiện")', "0", "FFF2CC"),
-        ("D", "CHỜ REVIEW / DEV", f'=COUNTIF(Master_Tasks!G3:G{MASTER_MAX_ROW},"Chờ Review / Chờ Dev")', "0", "DDEBF7"),
-        ("E", "TẠM HOÃN / ISSUE", f'=COUNTIF(Master_Tasks!G3:G{MASTER_MAX_ROW},"Tạm hoãn / Issue")', "0", "FCE4D6"),
-        ("F", "HOÀN THÀNH", f'=COUNTIF(Master_Tasks!G3:G{MASTER_MAX_ROW},"Hoàn thành")', "0", "E2EFDA"),
+        ("A", "TỔNG ĐẦU VIỆC", f"=COUNTA(Master_Tasks!D3:D{MASTER_MAX_ROW})", "0", "EBF1F5"),
+        ("B", "CHƯA BẮT ĐẦU", f'=COUNTIF(Master_Tasks!F3:F{MASTER_MAX_ROW},"Chưa bắt đầu")', "0", "F2F2F2"),
+        ("C", "ĐANG THỰC HIỆN", f'=COUNTIF(Master_Tasks!F3:F{MASTER_MAX_ROW},"Đang thực hiện")', "0", "FFF2CC"),
+        ("D", "CHỜ REVIEW / DEV", f'=COUNTIF(Master_Tasks!F3:F{MASTER_MAX_ROW},"Chờ Review / Chờ Dev")', "0", "DDEBF7"),
+        ("E", "TẠM HOÃN / ISSUE", f'=COUNTIF(Master_Tasks!F3:F{MASTER_MAX_ROW},"Tạm hoãn / Issue")', "0", "FCE4D6"),
+        ("F", "HOÀN THÀNH", f'=COUNTIF(Master_Tasks!F3:F{MASTER_MAX_ROW},"Hoàn thành")', "0", "E2EFDA"),
         ("G", "TỶ LỆ HOÀN THÀNH", "=IF(A4=0,0,F4/A4)", "0.0%", "E2EFDA"),
         (
             "H",
             "QUÁ HẠN DEADLINE",
-            f'=COUNTIFS(Master_Tasks!A3:A{MASTER_MAX_ROW},"<>",Master_Tasks!F3:F{MASTER_MAX_ROW},"<"&TODAY(),Master_Tasks!F3:F{MASTER_MAX_ROW},"<>",Master_Tasks!G3:G{MASTER_MAX_ROW},"<>Hoàn thành")',
+            f'=COUNTIFS(Master_Tasks!D3:D{MASTER_MAX_ROW},"<>",Master_Tasks!E3:E{MASTER_MAX_ROW},"<"&TODAY(),Master_Tasks!E3:E{MASTER_MAX_ROW},"<>",Master_Tasks!F3:F{MASTER_MAX_ROW},"<>Hoàn thành")',
             "0",
             "FCA5A5",
         ),
         (
             "I",
             "BUG / VẤN ĐỀ MỞ",
-            f'=COUNTIFS(Issue_Bug_Log!A3:A{ISSUE_MAX_ROW},"<>",Issue_Bug_Log!H3:H{ISSUE_MAX_ROW},"<>Đã đóng",Issue_Bug_Log!H3:H{ISSUE_MAX_ROW},"<>")',
+            f'=COUNTIFS(Issue_Bug_Log!A3:A{ISSUE_MAX_ROW},"<>",Issue_Bug_Log!G3:G{ISSUE_MAX_ROW},"<>Đã đóng",Issue_Bug_Log!G3:G{ISSUE_MAX_ROW},"<>")',
             "0",
             "FED7AA",
         ),
@@ -774,7 +751,7 @@ def _populate_summary_dashboard(
         )
     ws.row_dimensions[5].height = 10
 
-    # Block 2A: Breakdown by Module (Rows 6-18, Cols A:E)
+    # Block 2: Breakdown by Module (Rows 6-18, Cols A:E) + Native Chart (F6:I18)
     ws.merge_cells("A6:E6")
     _style_cell(
         ws["A6"],
@@ -795,13 +772,13 @@ def _populate_summary_dashboard(
         ws.row_dimensions[r].height = 20
         _style_cell(ws[f"A{r}"], mod, font=_F_BOLD, alignment=_A_CENTER, fill=fill)
         _style_cell(ws[f"B{r}"], f"=COUNTIF(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},A{r})", alignment=_A_CENTER, fill=fill, number_format="0")
-        _style_cell(ws[f"C{r}"], f'=COUNTIFS(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},A{r},Master_Tasks!$G$3:$G${MASTER_MAX_ROW},"Hoàn thành")', alignment=_A_CENTER, fill=fill, number_format="0")
-        _style_cell(ws[f"D{r}"], f'=COUNTIFS(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},A{r},Master_Tasks!$G$3:$G${MASTER_MAX_ROW},"Chờ Review / Chờ Dev")', alignment=_A_CENTER, fill=fill, number_format="0")
+        _style_cell(ws[f"C{r}"], f'=COUNTIFS(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},A{r},Master_Tasks!$F$3:$F${MASTER_MAX_ROW},"Hoàn thành")', alignment=_A_CENTER, fill=fill, number_format="0")
+        _style_cell(ws[f"D{r}"], f'=COUNTIFS(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},A{r},Master_Tasks!$F$3:$F${MASTER_MAX_ROW},"Chờ Review / Chờ Dev")', alignment=_A_CENTER, fill=fill, number_format="0")
         _style_cell(
             ws[f"E{r}"],
-            f'=COUNTIFS(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},A{r},Master_Tasks!$G$3:$G${MASTER_MAX_ROW},"Đang thực hiện")'
-            f'+COUNTIFS(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},A{r},Master_Tasks!$G$3:$G${MASTER_MAX_ROW},"Tạm hoãn / Issue")'
-            f'+COUNTIFS(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},A{r},Master_Tasks!$G$3:$G${MASTER_MAX_ROW},"Chưa bắt đầu")',
+            f'=COUNTIFS(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},A{r},Master_Tasks!$F$3:$F${MASTER_MAX_ROW},"Đang thực hiện")'
+            f'+COUNTIFS(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},A{r},Master_Tasks!$F$3:$F${MASTER_MAX_ROW},"Tạm hoãn / Issue")'
+            f'+COUNTIFS(Master_Tasks!$B$3:$B${MASTER_MAX_ROW},A{r},Master_Tasks!$F$3:$F${MASTER_MAX_ROW},"Chưa bắt đầu")',
             alignment=_A_CENTER,
             fill=fill,
             number_format="0",
@@ -812,40 +789,8 @@ def _populate_summary_dashboard(
     for col_l in ("B", "C", "D", "E"):
         _style_cell(ws[f"{col_l}18"], f"=SUM({col_l}8:{col_l}17)", font=_F_BOLD, alignment=_A_CENTER, fill=_FILL_SUBHDR, border=_B_TOTAL, number_format="0")
 
-    # Block 2B: Breakdown by Work Type (Rows 19-26, Cols A:E)
-    ws.merge_cells("A19:E19")
-    _style_cell(ws["A19"], "THỐNG KÊ ĐẦU VIỆC THEO LOẠI VIỆC", font=_F_SEC, alignment=_A_CENTER, fill=_FILL_SEC)
-    ws.row_dimensions[19].height = 24
-    ws.row_dimensions[20].height = 24
-    for idx, label in enumerate(("Loại việc", "Tổng đầu việc", "Hoàn thành", "Chờ Review / Dev", "Đang làm / Tạm hoãn"), start=1):
-        _style_cell(ws[f"{get_column_letter(idx)}20"], label, font=_F_HDR_DARK, alignment=_A_CENTER, fill=_FILL_SUBHDR, border=_B_HDR)
+    ws.row_dimensions[19].height = 10
 
-    for offset, wtype in enumerate(WORK_TYPES_V2):
-        r = 21 + offset
-        fill = _FILL_ZEBRA if offset % 2 == 1 else _FILL_WHITE
-        ws.row_dimensions[r].height = 20
-        _style_cell(ws[f"A{r}"], wtype, font=_F_BOLD, alignment=_A_LEFT, fill=fill)
-        _style_cell(ws[f"B{r}"], f"=COUNTIF(Master_Tasks!$D$3:$D${MASTER_MAX_ROW},A{r})", alignment=_A_CENTER, fill=fill, number_format="0")
-        _style_cell(ws[f"C{r}"], f'=COUNTIFS(Master_Tasks!$D$3:$D${MASTER_MAX_ROW},A{r},Master_Tasks!$G$3:$G${MASTER_MAX_ROW},"Hoàn thành")', alignment=_A_CENTER, fill=fill, number_format="0")
-        _style_cell(ws[f"D{r}"], f'=COUNTIFS(Master_Tasks!$D$3:$D${MASTER_MAX_ROW},A{r},Master_Tasks!$G$3:$G${MASTER_MAX_ROW},"Chờ Review / Chờ Dev")', alignment=_A_CENTER, fill=fill, number_format="0")
-        _style_cell(
-            ws[f"E{r}"],
-            f'=COUNTIFS(Master_Tasks!$D$3:$D${MASTER_MAX_ROW},A{r},Master_Tasks!$G$3:$G${MASTER_MAX_ROW},"Đang thực hiện")'
-            f'+COUNTIFS(Master_Tasks!$D$3:$D${MASTER_MAX_ROW},A{r},Master_Tasks!$G$3:$G${MASTER_MAX_ROW},"Tạm hoãn / Issue")'
-            f'+COUNTIFS(Master_Tasks!$D$3:$D${MASTER_MAX_ROW},A{r},Master_Tasks!$G$3:$G${MASTER_MAX_ROW},"Chưa bắt đầu")',
-            alignment=_A_CENTER,
-            fill=fill,
-            number_format="0",
-        )
-
-    ws.row_dimensions[26].height = 22
-    _style_cell(ws["A26"], "TỔNG CỘNG", font=_F_BOLD, alignment=_A_CENTER, fill=_FILL_SUBHDR, border=_B_TOTAL)
-    for col_l in ("B", "C", "D", "E"):
-        _style_cell(ws[f"{col_l}26"], f"=SUM({col_l}21:{col_l}25)", font=_F_BOLD, alignment=_A_CENTER, fill=_FILL_SUBHDR, border=_B_TOTAL, number_format="0")
-
-    ws.row_dimensions[27].height = 10
-
-    # Two Native Charts anchored cleanly in F6:I26 (no overlap with A6:E26 or Row 28+)
     chart_mod = BarChart()
     chart_mod.type = "col"
     chart_mod.grouping = "stacked"
@@ -853,27 +798,15 @@ def _populate_summary_dashboard(
     chart_mod.style = 10
     chart_mod.title = "Tiến độ đầu việc theo Phân hệ"
     chart_mod.width = 16.5
-    chart_mod.height = 6.2
+    chart_mod.height = 6.8
     chart_mod.add_data(Reference(ws, min_col=3, min_row=7, max_col=5, max_row=17), titles_from_data=True)
     chart_mod.set_categories(Reference(ws, min_col=1, min_row=8, max_row=17))
     ws.add_chart(chart_mod, "F6")
 
-    chart_wt = BarChart()
-    chart_wt.type = "bar"
-    chart_wt.grouping = "stacked"
-    chart_wt.overlap = 100
-    chart_wt.style = 10
-    chart_wt.title = "Phân bổ theo Loại việc"
-    chart_wt.width = 16.5
-    chart_wt.height = 5.2
-    chart_wt.add_data(Reference(ws, min_col=3, min_row=20, max_col=5, max_row=25), titles_from_data=True)
-    chart_wt.set_categories(Reference(ws, min_col=1, min_row=21, max_row=25))
-    ws.add_chart(chart_wt, "F19")
-
-    # Block 3: Daily Summary Table (Rows 28+)
-    ws.merge_cells("A28:I28")
-    _style_cell(ws["A28"], "NHẬT KÝ TỔNG HỢP THEO NGÀY (BÁO CÁO PM / LEAD)", font=_F_SEC, alignment=_A_CENTER, fill=_FILL_SEC)
-    ws.row_dimensions[28].height = 26
+    # Block 3: Daily Summary Table (Rows 20+)
+    ws.merge_cells("A20:I20")
+    _style_cell(ws["A20"], "NHẬT KÝ TỔNG HỢP THEO NGÀY (BÁO CÁO PM / LEAD)", font=_F_SEC, alignment=_A_CENTER, fill=_FILL_SEC)
+    ws.row_dimensions[20].height = 26
 
     daily_hdrs = (
         "Ngày",
@@ -886,12 +819,12 @@ def _populate_summary_dashboard(
         "Số việc log",
         "Xong trong ngày",
     )
-    ws.row_dimensions[29].height = 26
+    ws.row_dimensions[21].height = 26
     for idx, label in enumerate(daily_hdrs, start=1):
-        _style_cell(ws[f"{get_column_letter(idx)}29"], label, font=_F_HDR_DARK, alignment=_A_CENTER, fill=_FILL_SUBHDR, border=_B_HDR)
+        _style_cell(ws[f"{get_column_letter(idx)}21"], label, font=_F_HDR_DARK, alignment=_A_CENTER, fill=_FILL_SUBHDR, border=_B_HDR)
 
     for offset, d in enumerate(working_days):
-        r = 30 + offset
+        r = DAILY_SUMMARY_START + offset
         s_name = d.strftime("%d-%m")
         fill = _FILL_ZEBRA if offset % 2 == 1 else _FILL_WHITE
         _style_cell(ws[f"A{r}"], vn_weekday_label(d), font=_F_BOLD, alignment=_A_CENTER, fill=fill)
@@ -900,16 +833,16 @@ def _populate_summary_dashboard(
         _style_cell(ws[f"D{r}"], _build_daily_concat_formula(s_name, "Chờ Review / Chờ Dev"), alignment=_A_TOP_LEFT, fill=fill)
         _style_cell(ws[f"E{r}"], _build_daily_concat_formula(s_name, "Đang thực hiện"), alignment=_A_TOP_LEFT, fill=fill)
         _style_cell(ws[f"F{r}"], _build_daily_concat_formula(s_name, "Tạm hoãn / Issue"), alignment=_A_TOP_LEFT, fill=fill)
-        _style_cell(ws[f"G{r}"], f'=COUNTIF(\'{s_name}\'!$O$3:$O${DAILY_MAX_ROW},"Trượt kế hoạch")', font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="0")
-        _style_cell(ws[f"H{r}"], f"=COUNTIF('{s_name}'!$E$3:$E${DAILY_MAX_ROW},\"?*\")", alignment=_A_CENTER, fill=fill, number_format="0")
-        _style_cell(ws[f"I{r}"], f'=COUNTIF(\'{s_name}\'!$G$3:$G${DAILY_MAX_ROW},"Hoàn thành")', font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="0")
+        _style_cell(ws[f"G{r}"], f'=COUNTIF(\'{s_name}\'!$M$3:$M${DAILY_MAX_ROW},"Trượt kế hoạch")', font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="0")
+        _style_cell(ws[f"H{r}"], f"=COUNTIF('{s_name}'!$D$3:$D${DAILY_MAX_ROW},\"?*\")", alignment=_A_CENTER, fill=fill, number_format="0")
+        _style_cell(ws[f"I{r}"], f'=COUNTIF(\'{s_name}\'!$E$3:$E${DAILY_MAX_ROW},"Hoàn thành")', font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="0")
 
     ws.freeze_panes = "A5"
-    last_daily_row = 29 + len(working_days)
-    ws.auto_filter.ref = f"A29:I{last_daily_row}"
-    _apply_exact_cf_palette(ws, f"G30:G{last_daily_row}", (("0", "FFFFFF", "6B7280"),))
+    last_daily_row = (DAILY_SUMMARY_START - 1) + len(working_days)
+    ws.auto_filter.ref = f"A21:I{last_daily_row}"
+    _apply_exact_cf_palette(ws, f"G{DAILY_SUMMARY_START}:G{last_daily_row}", (("0", "FFFFFF", "6B7280"),))
     ws.conditional_formatting.add(
-        f"G30:G{last_daily_row}",
+        f"G{DAILY_SUMMARY_START}:G{last_daily_row}",
         CellIsRule(
             operator="greaterThan",
             formula=["0"],
@@ -918,45 +851,56 @@ def _populate_summary_dashboard(
             stopIfTrue=True,
         ),
     )
-    apply_worksheet_print_setup(ws, orientation="landscape", print_title_header_row=29)
+    apply_worksheet_print_setup(ws, orientation="landscape", print_title_header_row=21)
 
 
 def _apply_dynamic_heights_via_ast(wb: openpyxl.Workbook) -> None:
     """Measure formula-evaluated multiline strings in-memory so wrapped rows never clip (E13)."""
-    ev = ASTFormulaEvaluator(wb)
-    if "Tổng hợp" in wb.sheetnames:
-        ws_sum = wb["Tổng hợp"]
-        col_widths = {"B": 38, "C": 32, "D": 28, "E": 32, "F": 28}
-        for r in range(30, (ws_sum.max_row or 29) + 1):
-            max_lines = 1
-            for col_l, w in col_widths.items():
-                val = ev.get_cell_value("Tổng hợp", f"{col_l}{r}")
-                max_lines = max(max_lines, _estimate_lines(val, w))
-            ws_sum.row_dimensions[r].height = max(24.0, min(400.0, max_lines * 15.0 + 6.0))
-
-    for s_name in _list_day_sheets_chronological(wb):
+    day_sheets = _list_day_sheets_chronological(wb)
+    non_empty_days = set()
+    for s_name in day_sheets:
         ws_d = wb[s_name]
+        day_has_items = False
         for r in range(DAILY_DATA_START, DAILY_MAX_ROW + 1):
             has_data = bool(
-                ws_d.cell(r, 2).value
-                or (ws_d.cell(r, 5).value and not str(ws_d.cell(r, 5).value).startswith("="))
+                ws_d.cell(r, 3).value
+                or ws_d.cell(r, 4).value
+                or ws_d.cell(r, 10).value
                 or ws_d.cell(r, 11).value
-                or ws_d.cell(r, 13).value
             )
             if not has_data:
                 ws_d.row_dimensions[r].height = 22.0
                 continue
-            name_left = ev.get_cell_value(s_name, f"E{r}")
-            note_left = ws_d.cell(r, 8).value
-            name_right = ws_d.cell(r, 13).value
-            goal_right = ws_d.cell(r, 14).value
+            if ws_d.cell(r, 4).value:
+                day_has_items = True
+            name_left = ws_d.cell(r, 4).value
+            note_left = ws_d.cell(r, 6).value
+            name_right = ws_d.cell(r, 11).value
+            goal_right = ws_d.cell(r, 12).value
             lines = max(
-                _estimate_lines(name_left, 40),
-                _estimate_lines(note_left, 42),
-                _estimate_lines(name_right, 40),
-                _estimate_lines(goal_right, 30),
+                _estimate_lines(name_left, 42),
+                _estimate_lines(note_left, 64),
+                _estimate_lines(name_right, 42),
+                _estimate_lines(goal_right, 32),
             )
-            ws_d.row_dimensions[r].height = max(24.0, min(260.0, lines * 15.0 + 6.0))
+            ws_d.row_dimensions[r].height = max(24.0, min(409.0, lines * 15.5 + 12.0))
+        if day_has_items:
+            non_empty_days.add(s_name)
+
+    if "Tổng hợp" in wb.sheetnames:
+        ws_sum = wb["Tổng hợp"]
+        ev: Optional[ASTFormulaEvaluator] = ASTFormulaEvaluator(wb) if non_empty_days else None
+        col_widths = {"B": 38, "C": 32, "D": 28, "E": 32, "F": 28}
+        for idx, s_name in enumerate(day_sheets):
+            r = DAILY_SUMMARY_START + idx
+            if s_name not in non_empty_days or ev is None:
+                ws_sum.row_dimensions[r].height = 24.0
+                continue
+            max_lines = 1
+            for col_l, w in col_widths.items():
+                val = ev.get_cell_value("Tổng hợp", f"{col_l}{r}")
+                max_lines = max(max_lines, _estimate_lines(val, w))
+            ws_sum.row_dimensions[r].height = max(24.0, min(409.0, max_lines * 15.0 + 6.0))
 
 
 # ---------------------------------------------------------------------------
@@ -1067,7 +1011,6 @@ def build_project_tracking_v2_workbook(
                 ("J", item.get("notes", ""), _F_DATA, _A_TOP_LEFT, "@"),
                 ("K", item.get("task_id", ""), _F_CODE, _A_CENTER, "@"),
             )
-            max_lines = 1
             for col_l, v, fnt, aln, nf in vals:
                 _style_cell(ws_log[f"{col_l}{r_idx}"], v or None, font=fnt, alignment=aln, fill=fill, number_format=nf)
             max_lines = max(
@@ -1107,7 +1050,6 @@ def build_project_tracking_v2_workbook(
         for col_l, w in ov_widths.items():
             ws_ov.column_dimensions[col_l].width = w
 
-        # Summary KPI pairs matching original project_tracking_12_2026.xlsx structure
         kpi_pairs = (
             ("A", "B", "TỔNG TÍNH NĂNG / MÀN HÌNH", "=COUNTA(FSD_Mockup_Log!D3:D1000)"),
             ("C", "D", "TÍNH NĂNG TẠO MỚI", '=COUNTIF(FSD_Mockup_Log!F3:F1000,"Tạo mới")'),
@@ -1199,7 +1141,7 @@ def _next_prefixed_id(ws: Worksheet, prefix: str, col: int = 1, start_row: int =
     return f"{prefix}-{max_num + 1:02d}" if prefix != "ISS" else f"ISS-{max_num + 1:03d}"
 
 
-def _find_first_blank_row(ws: Worksheet, key_col: int = 1, start_row: int = 3, limit_row: int = 200) -> int:
+def _find_first_blank_row(ws: Worksheet, key_col: int = 4, start_row: int = 3, limit_row: int = 200) -> int:
     for r in range(start_row, limit_row + 1):
         v = ws.cell(r, key_col).value
         if v is None or str(v).strip() == "":
@@ -1212,16 +1154,24 @@ def add_master_task(
     *,
     module: str,
     feature_code: str,
-    work_type: str,
     name: str,
     deadline: Optional[str] = None,
     notes: str = "",
+    work_type: Optional[str] = None,
     task_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Append a task to `Master_Tasks` in a Tracking v2 workbook."""
+    """Append a unique `(Mã tính năng, Tên đầu việc)` task to `Master_Tasks`."""
+    del work_type, task_id  # Explicitly dropped from Tracking v2 schema
     path = Path(task_file)
     if not path.exists():
         raise FileNotFoundError(f"Task tracking workbook not found: {path}")
+
+    mod_clean = _sanitize_user_text(module) or "HRM"
+    feat_clean = _sanitize_user_text(feature_code)
+    name_clean = _sanitize_user_text(name)
+    notes_clean = _sanitize_user_text(notes)
+    if not name_clean:
+        raise ValueError("Tên đầu việc (`name`) không được để trống.")
 
     wb = openpyxl.load_workbook(str(path))
     try:
@@ -1229,35 +1179,33 @@ def add_master_task(
             raise ValueError(f"Workbook '{path.name}' chưa ở chuẩn Tracking v2 (thiếu Master_Tasks).")
         ws = wb["Master_Tasks"]
         day_sheets = _list_day_sheets_chronological(wb)
-        mod_clean = module.strip() or "HRM"
-        actual_id = (task_id or "").strip() or _next_prefixed_id(ws, mod_clean.upper(), max_row=MASTER_MAX_ROW)
 
-        # Reject duplicate Task_ID
         for r in range(3, MASTER_MAX_ROW + 1):
-            existing = str(ws.cell(r, 1).value or "").strip()
-            if existing and existing.lower() == actual_id.lower():
-                raise ValueError(f"Task_ID '{actual_id}' đã tồn tại ở dòng {r}.")
+            ex_feat = str(ws.cell(r, 3).value or "").strip().lower()
+            ex_name = str(ws.cell(r, 4).value or "").strip().lower()
+            if ex_name and ex_feat == feat_clean.lower() and ex_name == name_clean.lower():
+                raise ValueError(f"Đầu việc '{feat_clean} - {name_clean}' đã tồn tại ở dòng {r}.")
 
-        target_row = _find_first_blank_row(ws, key_col=1, start_row=3, limit_row=MASTER_MAX_ROW)
+        target_row = _find_first_blank_row(ws, key_col=4, start_row=3, limit_row=MASTER_MAX_ROW)
+        stt = target_row - 2
         fill = _FILL_ZEBRA if target_row % 2 == 0 else _FILL_WHITE
 
-        _style_cell(ws[f"A{target_row}"], actual_id, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"A{target_row}"], stt, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="0")
         _style_cell(ws[f"B{target_row}"], mod_clean, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"C{target_row}"], feature_code.strip(), font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"D{target_row}"], work_type.strip() or WORK_TYPES_V2[0], font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"E{target_row}"], name.strip(), font=_F_BOLD, alignment=_A_LEFT, fill=fill, number_format="@")
-        _style_cell(ws[f"F{target_row}"], _parse_date_value(deadline), font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="DD/MM/YYYY")
-        if not str(ws[f"G{target_row}"].value or "").startswith("="):
+        _style_cell(ws[f"C{target_row}"], feat_clean or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"D{target_row}"], name_clean, font=_F_BOLD, alignment=_A_LEFT, fill=fill, number_format="@")
+        _style_cell(ws[f"E{target_row}"], _parse_date_value(deadline), font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="DD/MM/YYYY")
+        if not str(ws[f"F{target_row}"].value or "").startswith("="):
             _style_cell(
-                ws[f"G{target_row}"],
-                _build_latest_status_formula(target_row, day_sheets, "A"),
+                ws[f"F{target_row}"],
+                _build_latest_status_formula(target_row, day_sheets),
                 font=_F_BOLD,
                 alignment=_A_CENTER,
                 fill=fill,
                 number_format="@",
             )
-        _style_cell(ws[f"H{target_row}"], notes.strip() or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
-        lines = max(_estimate_lines(name, 48), _estimate_lines(notes, 42))
+        _style_cell(ws[f"G{target_row}"], notes_clean or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
+        lines = max(_estimate_lines(name_clean, 52), _estimate_lines(notes_clean, 44))
         ws.row_dimensions[target_row].height = max(26.0, lines * 16.5 + 8.0)
 
         _apply_dynamic_heights_via_ast(wb)
@@ -1269,10 +1217,10 @@ def add_master_task(
     return {
         "ok": True,
         "row": target_row,
-        "task_id": actual_id,
+        "stt": stt,
         "module": mod_clean,
-        "feature_code": feature_code.strip(),
-        "name": name.strip(),
+        "feature_code": feat_clean,
+        "name": name_clean,
         "path": str(path),
     }
 
@@ -1299,23 +1247,22 @@ def list_master_tasks(
         out: List[Dict[str, Any]] = []
 
         for r in range(3, (ws_fml.max_row or 2) + 1):
-            t_id = str(ws_fml.cell(r, 1).value or "").strip()
-            if not t_id:
+            name = str(ws_fml.cell(r, 4).value or "").strip()
+            if not name:
                 continue
+            stt_val = ws_fml.cell(r, 1).value
             mod = str(ws_fml.cell(r, 2).value or "").strip()
             feat = str(ws_fml.cell(r, 3).value or "").strip()
-            wtype = str(ws_fml.cell(r, 4).value or "").strip()
-            name = str(ws_fml.cell(r, 5).value or "").strip()
-            dl_raw = ws_fml.cell(r, 6).value
+            dl_raw = ws_fml.cell(r, 5).value
             dl_str = _format_date_str(dl_raw)
 
-            st_val = ws_val.cell(r, 7).value
+            st_val = ws_val.cell(r, 6).value
             if st_val is None or (isinstance(st_val, str) and st_val.startswith("=")):
                 if ev is None:
                     ev = ASTFormulaEvaluator(wb_fml)
-                st_val = ev.get_cell_value("Master_Tasks", f"G{r}")
+                st_val = ev.get_cell_value("Master_Tasks", f"F{r}")
             status_str = str(st_val or "Chưa bắt đầu").strip()
-            notes = str(ws_fml.cell(r, 8).value or "").strip()
+            notes = str(ws_fml.cell(r, 7).value or "").strip()
 
             if module_filter and module_filter.strip().lower() not in mod.lower():
                 continue
@@ -1325,10 +1272,9 @@ def list_master_tasks(
             out.append(
                 {
                     "row": r,
-                    "task_id": t_id,
+                    "stt": stt_val if stt_val is not None else (r - 2),
                     "module": mod,
                     "feature_code": feat,
-                    "work_type": wtype,
                     "name": name,
                     "deadline": dl_str,
                     "status": status_str,
@@ -1344,7 +1290,6 @@ def list_master_tasks(
 def add_issue_entry(
     task_file: Path | str,
     *,
-    task_id: str,
     feature_code: str = "",
     issue_type: str = "Bug QA",
     severity: str = "Medium",
@@ -1353,37 +1298,40 @@ def add_issue_entry(
     status: str = "Mở",
     notes: str = "",
     issue_id: Optional[str] = None,
+    task_id: str = "",
 ) -> Dict[str, Any]:
-    """Append a QA bug or open question into `Issue_Bug_Log`."""
+    """Append a QA bug or open question into `Issue_Bug_Log` linked by `Mã tính năng`."""
     path = Path(task_file)
     if not path.exists():
         raise FileNotFoundError(f"Task tracking workbook not found: {path}")
+
+    feat_clean = _sanitize_user_text(feature_code) or _sanitize_user_text(task_id)
+    desc_clean = _sanitize_user_text(description)
+    if not desc_clean:
+        raise ValueError("Mô tả lỗi / điểm cần chốt (`description`) không được để trống.")
 
     wb = openpyxl.load_workbook(str(path))
     try:
         if "Issue_Bug_Log" not in wb.sheetnames:
             raise ValueError(f"Workbook '{path.name}' chưa có sheet Issue_Bug_Log.")
         ws = wb["Issue_Bug_Log"]
-        actual_id = (issue_id or "").strip() or _next_prefixed_id(ws, "ISS", max_row=ISSUE_MAX_ROW)
+        actual_id = (issue_id or "").strip() or _next_prefixed_id(ws, "ISS", col=1, max_row=ISSUE_MAX_ROW)
         target_row = _find_first_blank_row(ws, key_col=1, start_row=3, limit_row=ISSUE_MAX_ROW)
         fill = _FILL_ZEBRA if target_row % 2 == 0 else _FILL_WHITE
 
         dt_val = _parse_date_value(found_date) or datetime.date.today()
-        feat_val: Any = feature_code.strip()
-        if not feat_val:
-            feat_val = f'=IF(TRIM(B{target_row})="","",IFERROR(INDEX(Master_Tasks!$C$3:$C${MASTER_MAX_ROW},MATCH(B{target_row},Master_Tasks!$A$3:$A${MASTER_MAX_ROW},0)),""))'
+        notes_clean = _sanitize_user_text(notes)
 
         _style_cell(ws[f"A{target_row}"], actual_id, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"B{target_row}"], task_id.strip() or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"C{target_row}"], feat_val, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"D{target_row}"], issue_type.strip() or ISSUE_TYPES_V2[0], font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"E{target_row}"], severity.strip() or "Medium", font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"F{target_row}"], description.strip(), font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
-        _style_cell(ws[f"G{target_row}"], dt_val, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="DD/MM/YYYY")
-        _style_cell(ws[f"H{target_row}"], status.strip() or "Mở", font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="@")
-        _style_cell(ws[f"I{target_row}"], notes.strip() or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
+        _style_cell(ws[f"B{target_row}"], feat_clean or None, font=_F_CODE, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"C{target_row}"], issue_type.strip() or ISSUE_TYPES_V2[0], font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"D{target_row}"], severity.strip() or "Medium", font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"E{target_row}"], desc_clean, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
+        _style_cell(ws[f"F{target_row}"], dt_val, font=_F_DATA, alignment=_A_CENTER, fill=fill, number_format="DD/MM/YYYY")
+        _style_cell(ws[f"G{target_row}"], status.strip() or "Mở", font=_F_BOLD, alignment=_A_CENTER, fill=fill, number_format="@")
+        _style_cell(ws[f"H{target_row}"], notes_clean or None, font=_F_DATA, alignment=_A_LEFT, fill=fill, number_format="@")
 
-        lines = max(_estimate_lines(description, 52), _estimate_lines(notes, 38))
+        lines = max(_estimate_lines(desc_clean, 52), _estimate_lines(notes_clean, 38))
         ws.row_dimensions[target_row].height = max(26.0, lines * 16.5 + 8.0)
         wb.save(str(path))
     finally:
@@ -1394,7 +1342,7 @@ def add_issue_entry(
         "ok": True,
         "row": target_row,
         "issue_id": actual_id,
-        "task_id": task_id.strip(),
+        "feature_code": feat_clean,
         "status": status.strip() or "Mở",
         "path": str(path),
     }
@@ -1428,11 +1376,11 @@ def update_issue_entry(
             raise ValueError(f"Không tìm thấy Issue_ID '{issue_id}'.")
 
         if severity is not None and severity.strip():
-            ws.cell(target_row, 5).value = sanitize_xml_string(severity.strip())
+            ws.cell(target_row, 4).value = sanitize_xml_string(severity.strip())
         if status is not None and status.strip():
-            ws.cell(target_row, 8).value = sanitize_xml_string(status.strip())
+            ws.cell(target_row, 7).value = sanitize_xml_string(status.strip())
         if notes is not None:
-            ws.cell(target_row, 9).value = sanitize_xml_string(notes.strip()) or None
+            ws.cell(target_row, 8).value = _sanitize_user_text(notes) or None
 
         wb.save(str(path))
     finally:
@@ -1451,44 +1399,37 @@ def update_issue_entry(
 def list_issue_entries(
     task_file: Path | str,
     *,
-    task_id_filter: Optional[str] = None,
+    feature_code_filter: Optional[str] = None,
     severity_filter: Optional[str] = None,
     status_filter: Optional[str] = None,
+    task_id_filter: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """List records from `Issue_Bug_Log` with optional filters."""
     path = Path(task_file)
     if not path.exists():
         return []
 
-    wb_val = openpyxl.load_workbook(str(path), data_only=True)
+    feat_needle = (feature_code_filter or task_id_filter or "").strip().lower()
     wb_fml = openpyxl.load_workbook(str(path), data_only=False)
     try:
         if "Issue_Bug_Log" not in wb_fml.sheetnames:
             return []
-        ws_val = wb_val["Issue_Bug_Log"]
         ws_fml = wb_fml["Issue_Bug_Log"]
-        ev: Optional[ASTFormulaEvaluator] = None
         out: List[Dict[str, Any]] = []
 
         for r in range(3, (ws_fml.max_row or 2) + 1):
             iss_id = str(ws_fml.cell(r, 1).value or "").strip()
             if not iss_id:
                 continue
-            t_id = str(ws_fml.cell(r, 2).value or "").strip()
-            feat_val = ws_val.cell(r, 3).value
-            if feat_val is None and str(ws_fml.cell(r, 3).value or "").startswith("="):
-                if ev is None:
-                    ev = ASTFormulaEvaluator(wb_fml)
-                feat_val = ev.get_cell_value("Issue_Bug_Log", f"C{r}")
-            feat = str(feat_val or "").strip()
-            i_type = str(ws_fml.cell(r, 4).value or "").strip()
-            sev = str(ws_fml.cell(r, 5).value or "").strip()
-            desc = str(ws_fml.cell(r, 6).value or "").strip()
-            dt_str = _format_date_str(ws_fml.cell(r, 7).value)
-            st = str(ws_fml.cell(r, 8).value or "").strip()
-            notes = str(ws_fml.cell(r, 9).value or "").strip()
+            feat = str(ws_fml.cell(r, 2).value or "").strip()
+            i_type = str(ws_fml.cell(r, 3).value or "").strip()
+            sev = str(ws_fml.cell(r, 4).value or "").strip()
+            desc = str(ws_fml.cell(r, 5).value or "").strip()
+            dt_str = _format_date_str(ws_fml.cell(r, 6).value)
+            st = str(ws_fml.cell(r, 7).value or "").strip()
+            notes = str(ws_fml.cell(r, 8).value or "").strip()
 
-            if task_id_filter and task_id_filter.strip().lower() != t_id.lower():
+            if feat_needle and feat_needle not in feat.lower():
                 continue
             if severity_filter and severity_filter.strip().lower() != sev.lower():
                 continue
@@ -1499,7 +1440,6 @@ def list_issue_entries(
                 {
                     "row": r,
                     "issue_id": iss_id,
-                    "task_id": t_id,
                     "feature_code": feat,
                     "issue_type": i_type,
                     "severity": sev,
@@ -1511,7 +1451,6 @@ def list_issue_entries(
             )
         return out
     finally:
-        wb_val.close()
         wb_fml.close()
 
 
@@ -1519,19 +1458,24 @@ def log_v2_daily_task(
     task_file: Path | str,
     *,
     sheet_name: str,
-    task_id: str = "",
+    name: str = "",
     status: str = "Đang thực hiện",
     notes: str = "",
     module: str = "",
     feature_code: str = "",
-    name: str = "",
+    task_id: str = "",
     work_type: str = "",
 ) -> int:
-    """Upsert a linked (`Task_ID`) or ad-hoc free-text entry into a Tracking v2 daily sheet."""
-    clean_id = _sanitize_user_text(task_id)
+    """Upsert a daily progress row into a Tracking v2 daily sheet (`A:F`, matched by `Mã tính năng + Tên đầu việc`)."""
+    del task_id, work_type  # Explicitly dropped from Tracking v2 schema
     clean_name = _sanitize_user_text(name)
-    if not clean_id and not clean_name:
-        raise ValueError("Cần cung cấp `task_id` hoặc `name` (tên đầu việc tự nhập).")
+    if not clean_name:
+        raise ValueError("Cần cung cấp `name` (Tên đầu việc).")
+
+    clean_mod = _sanitize_user_text(module)
+    clean_feat = _sanitize_user_text(feature_code)
+    clean_status = _sanitize_user_text(status) or "Đang thực hiện"
+    clean_notes = _sanitize_user_text(notes)
 
     path = Path(task_file)
     wb = openpyxl.load_workbook(str(path))
@@ -1545,16 +1489,14 @@ def log_v2_daily_task(
         target_row: Optional[int] = None
         first_blank: Optional[int] = None
         for r in range(DAILY_DATA_START, DAILY_MAX_ROW + 1):
-            cur_id = str(ws.cell(r, 2).value or "").strip()
-            raw_name_val = str(ws.cell(r, 5).value or "").strip()
-            cur_manual_name = "" if raw_name_val.startswith("=") else raw_name_val
-            if clean_id and cur_id.lower() == clean_id.lower():
+            cur_feat = str(ws.cell(r, 3).value or "").strip()
+            cur_name = str(ws.cell(r, 4).value or "").strip()
+            if cur_name and cur_name.lower() == clean_name.lower() and (
+                not clean_feat or cur_feat.lower() == clean_feat.lower()
+            ):
                 target_row = r
                 break
-            if (not clean_id) and (not cur_id) and cur_manual_name.lower() == clean_name.lower():
-                target_row = r
-                break
-            if not cur_id and not cur_manual_name and first_blank is None:
+            if not cur_name and first_blank is None:
                 first_blank = r
 
         if target_row is None:
@@ -1562,23 +1504,15 @@ def log_v2_daily_task(
                 raise ValueError(f"Sheet '{sheet_name}' đã đầy {DAILY_MAX_ROW - 2} dòng công việc.")
             target_row = first_blank
 
-        if clean_id:
-            ws.cell(target_row, 2).value = clean_id
-        else:
-            ws.cell(target_row, 2).value = None
-            ws.cell(target_row, 5).value = clean_name
-            for col_idx, raw_val in ((3, module), (4, feature_code), (6, work_type)):
-                cleaned = _sanitize_user_text(raw_val)
-                cur_val = str(ws.cell(target_row, col_idx).value or "")
-                if cleaned:
-                    ws.cell(target_row, col_idx).value = cleaned
-                elif cur_val.startswith("="):
-                    ws.cell(target_row, col_idx).value = None
-
-        ws.cell(target_row, 7).value = _sanitize_user_text(status) or "Đang thực hiện"
-        clean_notes = _sanitize_user_text(notes)
+        if clean_mod:
+            ws.cell(target_row, 2).value = clean_mod
+        if clean_feat:
+            ws.cell(target_row, 3).value = clean_feat
+        ws.cell(target_row, 4).value = clean_name
+        ws.cell(target_row, 5).value = clean_status
         if clean_notes:
-            ws.cell(target_row, 8).value = clean_notes
+            ws.cell(target_row, 6).value = clean_notes
+        ws.cell(target_row, 14).value = _daily_composite_key_formula(target_row)
 
         _apply_dynamic_heights_via_ast(wb)
         wb.save(str(path))

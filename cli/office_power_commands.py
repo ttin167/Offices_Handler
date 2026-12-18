@@ -184,11 +184,9 @@ def cmd_xlsx_track(args: argparse.Namespace) -> int:
             res = tracker.add_task(
                 module=args.module,
                 feature_code=args.feature_code,
-                work_type=args.work_type or "Nghiên cứu / FSD",
                 name=args.name,
                 deadline=args.deadline,
                 notes=args.notes or "",
-                task_id=args.task_id,
             )
         elif args.action == "task-list":
             res = {
@@ -199,25 +197,23 @@ def cmd_xlsx_track(args: argparse.Namespace) -> int:
                 ),
             }
         elif args.action == "log-daily":
-            if not (args.date and (args.task_id or args.name) and args.status):
-                raise ValueError("log-daily requires --date, --status, and either --task-id or --name")
+            if not (args.date and args.name and args.status):
+                raise ValueError("log-daily requires --date, --name, and --status")
             res = tracker.log_daily_task(
                 date_str=args.date,
-                task_id=args.task_id or "",
+                name=args.name,
                 status=args.status,
                 notes=args.notes or "",
                 module=args.module or "",
                 feature_code=args.feature_code or args.code or "",
-                name=args.name or "",
-                work_type=args.work_type or "",
             )
         elif args.action == "issue-add":
-            if not (args.task_id and args.description):
-                raise ValueError("issue-add requires --task-id, --description")
+            feat_code = args.feature_code or args.code or args.task_id or ""
+            if not (feat_code and args.description):
+                raise ValueError("issue-add requires --feature-code, --description")
             res = tracker.add_issue(
-                task_id=args.task_id,
+                feature_code=feat_code,
                 description=args.description,
-                feature_code=args.feature_code or "",
                 issue_type=args.issue_type or "Bug QA",
                 severity=args.severity or "Medium",
                 found_date=args.date,
@@ -238,7 +234,7 @@ def cmd_xlsx_track(args: argparse.Namespace) -> int:
             res = {
                 "ok": True,
                 "issues": tracker.list_issues(
-                    task_id_filter=args.task_id,
+                    feature_code_filter=args.feature_code or args.code or args.task_id,
                     severity_filter=args.severity,
                     status_filter=args.issue_status,
                 ),

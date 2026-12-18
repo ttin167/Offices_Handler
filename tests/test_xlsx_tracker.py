@@ -116,37 +116,53 @@ def test_monthly_v2_tracker_crud_formulas_and_sync(tmp_path: Path) -> None:
     t1 = tracker.add_task(
         module="HRM",
         feature_code="HRM.RP.001",
-        work_type="Test / QA",
         name="Test báo cáo nhân sự theo thời gian",
         deadline="04/12/2026",
-        task_id="HRM-01",
     )
     t2 = tracker.add_task(
         module="ESS",
         feature_code="ESS.FR.079",
-        work_type="Nghiên cứu / FSD",
         name="Thiết kế Đăng ký người phụ thuộc",
         deadline="25/12/2026",
-        task_id="ESS-01",
     )
-    assert t1["task_id"] == "HRM-01"
-    assert t2["task_id"] == "ESS-01"
+    assert t1["stt"] == 1
+    assert t2["stt"] == 2
 
-    # Log HRM-01 across multiple days: should NOT double-count on Master_Tasks or Tổng hợp!
-    tracker.log_daily_task("08/12/2026", "HRM-01", "Chờ Review / Chờ Dev", "Gửi review")
-    tracker.log_daily_task("09/12/2026", "HRM-01", "Hoàn thành", "Đã duyệt chốt")
-    tracker.log_daily_task("09/12/2026", "ESS-01", "Đang thực hiện", "Đang viết FSD")
+    # Log across multiple days: should NOT double-count on Master_Tasks or Tổng hợp!
+    tracker.log_daily_task(
+        "08/12/2026",
+        module="HRM",
+        feature_code="HRM.RP.001",
+        name="Test báo cáo nhân sự theo thời gian",
+        status="Chờ Review / Chờ Dev",
+        notes="Gửi review",
+    )
+    tracker.log_daily_task(
+        "09/12/2026",
+        module="HRM",
+        feature_code="HRM.RP.001",
+        name="Test báo cáo nhân sự theo thời gian",
+        status="Hoàn thành",
+        notes="Đã duyệt chốt",
+    )
+    tracker.log_daily_task(
+        "09/12/2026",
+        module="ESS",
+        feature_code="ESS.FR.079",
+        name="Thiết kế Đăng ký người phụ thuộc",
+        status="Đang thực hiện",
+        notes="Đang viết FSD",
+    )
 
     tasks = tracker.list_tasks()
-    by_id = {t["task_id"]: t for t in tasks}
+    by_key = {(t["feature_code"], t["name"]): t for t in tasks}
     assert len(tasks) == 2
-    assert by_id["HRM-01"]["status"] == "Hoàn thành"
-    assert by_id["ESS-01"]["status"] == "Đang thực hiện"
+    assert by_key[("HRM.RP.001", "Test báo cáo nhân sự theo thời gian")]["status"] == "Hoàn thành"
+    assert by_key[("ESS.FR.079", "Thiết kế Đăng ký người phụ thuộc")]["status"] == "Đang thực hiện"
 
     iss = tracker.add_issue(
-        task_id="HRM-01",
-        description="Lỗi lặp tiêu đề Công ty Công ty",
         feature_code="HRM.RP.001",
+        description="Lỗi lặp tiêu đề Công ty Công ty",
         issue_type="Bug QA",
         severity="Low",
         found_date="08/12/2026",
@@ -160,30 +176,29 @@ def test_monthly_v2_tracker_crud_formulas_and_sync(tmp_path: Path) -> None:
     assert ws_sum["C4"].value == 1
     assert ws_sum["G4"].value == 0.5
     assert ws_sum["I4"].value == 1
-    assert len(ws_sum._charts) == 2
+    assert len(ws_sum._charts) == 1
     wb_check.close()
 
     tracker.update_issue(issue_id="ISS-001", status="Đã đóng", notes="DEV đã fix")
     assert tracker.list_issues(status_filter="Mở") == []
 
-    # Sync from FSD_Mockup_Log into v2 daily sheet 10-12
+    # Sync from FSD_Mockup_Log into v2 daily sheet 10-12 matching (feature_code, name)
     tracker.add_entry(
         module="ESS",
         code="ESS.FR.079",
-        name="Đăng ký NPT",
+        name="Thiết kế Đăng ký người phụ thuộc",
         change_type="Tạo mới",
         rules="Chốt luồng WFS",
         status="Đã chốt",
         notes="Đã commit repo",
         date_str="10/12/2026",
-        task_id="ESS-01",
     )
     sync_res = tracker.sync_daily_report("10/12/2026", apply_to_task_tracking=True)
     assert sync_res["injected_to_task_file"] is True
     assert sync_res["target_sheet"] == "10-12"
 
-    by_id_after = {t["task_id"]: t for t in tracker.list_tasks()}
-    assert by_id_after["ESS-01"]["status"] == "Hoàn thành"
+    by_key_after = {(t["feature_code"], t["name"]): t for t in tracker.list_tasks()}
+    assert by_key_after[("ESS.FR.079", "Thiết kế Đăng ký người phụ thuộc")]["status"] == "Hoàn thành"
 
     meta = tracker.inspect_workbooks()
     assert meta["is_v2"] is True
@@ -199,26 +214,61 @@ def test_migrate_t12_payload_builds_zero_error_workbooks(tmp_path: Path) -> None
     wb = openpyxl.load_workbook(out["task_v2"], data_only=True)
     try:
         ws = wb["Tổng hợp"]
-        assert ws["A4"].value == 15
-        assert ws["F4"].value == 7
+        assert ws["A4"].value == 22
+        assert ws["F4"].value == 14
+        assert ws["C4"].value == 6
+        assert ws["D4"].value == 1
+        assert ws["B4"].value == 1
         assert ws["I4"].value == 23
-        assert ws["G31"].value == 2  # 02-12 carry-over count
-        assert ws["G36"].value == 1  # 09-12 carry-over count
-        assert ws["G37"].value == 1  # 10-12 carry-over count
+        assert len(ws._charts) == 1
+        assert ws["G23"].value == 2  # 02-12 carry-over missed count
+        assert ws["G28"].value == 1  # 09-12 carry-over missed count
+        assert ws["G29"].value == 1  # 10-12 carry-over missed count
+        assert ws["H31"].value == 6  # 14-12 logged count
+        assert ws["I31"].value == 3  # 14-12 completed count
+        assert ws["H32"].value == 5  # 15-12 logged count
+        assert ws["I32"].value == 4  # 15-12 completed count
 
-        # Summary report cells for the boss/PM must NOT include internal Task_ID tags
+        # Summary report cells must NOT include internal Task_ID tags or Loại việc stats
         task_id_tag_re = re.compile(r"\[[A-Z]{2,5}-\d{2}\]")
-        for r in range(30, 39):
+        for r in range(22, 33):
             for col_l in ("B", "C", "D", "E", "F"):
                 text_val = str(ws[f"{col_l}{r}"].value or "")
                 assert not task_id_tag_re.search(text_val), f"Unexpected Task_ID in Tổng hợp!{col_l}{r}: {text_val}"
-        assert "[ESS]" in str(ws["B30"].value or "")
-        assert "[HRM.RP.001]" in str(ws["B38"].value or "")
+        assert "[ESS]" in str(ws["B22"].value or "")
+        assert "[HRM.RP.001]" in str(ws["B31"].value or "")
+        assert "[HRM.RP.004]" in str(ws["B32"].value or "")
 
-        # Verify free-text next-day carryover checks across Dec logs
-        assert wb["04-12"]["O3"].value == "Chưa có log ngày sau"
-        assert wb["10-12"]["O3"].value == "Đã triển khai"
-        assert wb["10-12"]["O4"].value == "Trượt kế hoạch"
+        # Verify symmetric 6+6 headers (no Task_ID, no Loại việc, split next-day Phân hệ + Mã tính năng)
+        ws14 = wb["14-12"]
+        assert [ws14.cell(2, c).value for c in range(1, 7)] == [
+            "STT", "Phân hệ", "Mã tính năng", "Tên đầu việc", "Trạng thái", "Ghi chú tiến độ ngày",
+        ]
+        assert [ws14.cell(2, c).value for c in range(8, 14)] == [
+            "STT", "Phân hệ", "Mã tính năng", "Nội dung dự kiến", "Ghi chú / Mục tiêu", "Đối chiếu ngày sau",
+        ]
+        assert ws14["I3"].value == "ESS" and ws14["J3"].value == "ESS.FR.079"
+        assert ws14["M3"].value == "Đã triển khai"
+        assert ws14["M4"].value == "Đã triển khai"
+        assert ws14["M5"].value == "Đã triển khai"
+
+        ws15 = wb["15-12"]
+        assert ws15["I3"].value == "HRM" and ws15["J3"].value == "HRM.RP.004"
+        assert ws15["M3"].value == "Chưa có log ngày sau"
+
+        # Verify Master_Tasks has no Task_ID / Loại việc (7 cols: STT..Ghi chú)
+        ws_master = wb["Master_Tasks"]
+        assert [ws_master.cell(2, c).value for c in range(1, 8)] == [
+            "STT", "Phân hệ", "Mã tính năng", "Tên đầu việc", "Deadline", "Trạng thái cuối", "Ghi chú / Blocker",
+        ]
+        ws_issue = wb["Issue_Bug_Log"]
+        assert [ws_issue.cell(2, c).value for c in range(1, 9)] == [
+            "Issue_ID", "Mã tính năng", "Loại", "Mức độ", "Mô tả lỗi / Điểm cần chốt", "Ngày phát hiện", "Trạng thái", "Ghi chú / Hướng xử lý",
+        ]
+
+        assert wb["04-12"]["M3"].value == "Chưa có log ngày sau"
+        assert wb["10-12"]["M3"].value == "Đã triển khai"
+        assert wb["10-12"]["M4"].value == "Trượt kế hoạch"
 
         for s in wb.sheetnames:
             w = wb[s]
@@ -258,12 +308,12 @@ def test_tracker_v2_cli_mcp_and_http_sandbox(tmp_path: Path) -> None:
             "task_file": str(task_file),
             "module": "ESS",
             "feature_code": "ESS.FR.079",
-            "work_type": "Mockup / Artifact",
             "name": "Thiết kế UI mẫu 07",
             "deadline": "15/12/2026",
         }
     )
-    assert res_task["task_id"] == "ESS-01"
+    assert res_task["stt"] == 1
+    assert res_task["feature_code"] == "ESS.FR.079"
 
     res_log = execute_xlsx_tracker_manage(
         {
@@ -271,7 +321,9 @@ def test_tracker_v2_cli_mcp_and_http_sandbox(tmp_path: Path) -> None:
             "project_file": str(proj_file),
             "task_file": str(task_file),
             "date_str": "11/12/2026",
-            "task_id": "ESS-01",
+            "module": "ESS",
+            "feature_code": "ESS.FR.079",
+            "name": "Thiết kế UI mẫu 07",
             "status": "Chờ Review / Chờ Dev",
             "notes": "Gửi review",
         }
@@ -283,7 +335,7 @@ def test_tracker_v2_cli_mcp_and_http_sandbox(tmp_path: Path) -> None:
             "action": "issue_add",
             "project_file": str(proj_file),
             "task_file": str(task_file),
-            "task_id": "ESS-01",
+            "feature_code": "ESS.FR.079",
             "issue_type": "Điểm cần chốt / Open Question",
             "severity": "High",
             "description": "Chốt layout màn lập đơn",
@@ -296,7 +348,7 @@ def test_tracker_v2_cli_mcp_and_http_sandbox(tmp_path: Path) -> None:
         _resolve_tracker_from_body({"task_file": "../../Windows/System32/evil.xlsx"})
 
 
-def test_v2_adhoc_daily_task_free_text_next_day_and_no_task_id_report(tmp_path: Path) -> None:
+def test_v2_adhoc_daily_task_free_text_next_day_and_composite_disambiguation(tmp_path: Path) -> None:
     import argparse
     from cli.office_power_commands import cmd_xlsx_track
     from core.xlsx.formula_evaluator import safe_populate_cached_values
@@ -307,20 +359,22 @@ def test_v2_adhoc_daily_task_free_text_next_day_and_no_task_id_report(tmp_path: 
     tracker = OfficeWorkTracker(proj_file, task_file)
     tracker.init_monthly_tracking(2026, 12, force=True)
 
-    # 1. Log an ad-hoc daily task directly without Master_Tasks registration
+    # Register two Master_Tasks sharing the exact same Tên đầu việc but different Mã tính năng
+    tracker.add_task(module="ESS", feature_code="ESS.FR.079", name="Cập nhật FSD, giao diện theo feedback")
+    tracker.add_task(module="HRM", feature_code="HRM.AD.000", name="Cập nhật FSD, giao diện theo feedback")
+
+    # 1. Log both with different statuses on 01/12/2026 -> composite lookup must not collide!
     res1 = tracker.log_daily_task(
         date_str="01/12/2026",
         module="ESS",
-        feature_code="ESS.AD",
-        name="Họp đột xuất chốt quy trình",
-        work_type="Review / Chốt BR",
+        feature_code="ESS.FR.079",
+        name="Cập nhật FSD, giao diện theo feedback",
         status="Hoàn thành",
         notes="Đã chốt với PM",
     )
     assert res1["ok"] is True
     assert res1["row"] == 3
 
-    # 2. Log ad-hoc via MCP & CLI without task_id
     res2 = execute_xlsx_tracker_manage(
         {
             "action": "log_daily",
@@ -328,40 +382,42 @@ def test_v2_adhoc_daily_task_free_text_next_day_and_no_task_id_report(tmp_path: 
             "task_file": str(task_file),
             "date_str": "01/12/2026",
             "module": "HRM",
-            "name": "Việc tự nhập khớp ngày sau (chi tiết)",
+            "feature_code": "HRM.AD.000",
+            "name": "Cập nhật FSD, giao diện theo feedback",
             "status": "Đang thực hiện",
         }
     )
     assert res2["ok"] is True
     assert res2["row"] == 4
 
+    # 2. Log ad-hoc via CLI without Master_Tasks registration
     ns_cli = argparse.Namespace(
         action="log-daily",
         project_file=str(proj_file),
         task_file=str(task_file),
         date="02/12/2026",
-        task_id=None,
         module="HRM",
         feature_code=None,
         code=None,
         name="Việc tự nhập khớp ngày sau",
-        work_type="Nghiên cứu / FSD",
         status="Hoàn thành",
         notes="Triển khai sáng 02/12",
         json=True,
     )
     assert cmd_xlsx_track(ns_cli) == 0
 
-    # 3. Populate free-text DỰ KIẾN NGÀY HÔM SAU directly in 01-12 (no Task_ID in col K)
+    # 3. Populate split next-day columns (I=Phân hệ, J=Mã tính năng, K=Nội dung dự kiến) in 01-12
     wb_edit = openpyxl.load_workbook(str(task_file))
     try:
         ws01 = wb_edit["01-12"]
-        ws01["L3"] = "HRM"
-        ws01["M3"] = "Việc tự nhập khớp ngày sau"
-        ws01["L4"] = "SYS"
-        ws01["M4"] = "Việc tự nhập không làm ngày sau"
-        # Verify dropdowns on B3:B22 and K3:K22 allow free text (showErrorMessage=False)
-        soft_dvs = [dv for dv in ws01.data_validations.dataValidation if "B3:B22" in str(dv.sqref) or "K3:K22" in str(dv.sqref)]
+        ws01["I3"] = "HRM"
+        ws01["J3"] = ""
+        ws01["K3"] = "Việc tự nhập khớp ngày sau"
+        ws01["I4"] = "SYS"
+        ws01["J4"] = "SYS.FR.009"
+        ws01["K4"] = "Việc tự nhập không làm ngày sau"
+        # Verify Phân hệ dropdowns on B3:B22 and I3:I22 allow free text (showErrorMessage=False)
+        soft_dvs = [dv for dv in ws01.data_validations.dataValidation if "B3:B22" in str(dv.sqref) or "I3:I22" in str(dv.sqref)]
         assert len(soft_dvs) == 2
         assert all(not dv.showErrorMessage for dv in soft_dvs)
         wb_edit.save(str(task_file))
@@ -372,15 +428,16 @@ def test_v2_adhoc_daily_task_free_text_next_day_and_no_task_id_report(tmp_path: 
     wb_chk = openpyxl.load_workbook(str(task_file), data_only=True)
     try:
         ws_sum = wb_chk["Tổng hợp"]
-        assert ws_sum["A4"].value == 0  # Zero Master_Tasks required
-        assert ws_sum["H30"].value == 2  # Two ad-hoc logs counted on 01-12
-        assert ws_sum["I30"].value == 1
-        assert ws_sum["G30"].value == 1  # One missed free-text plan on 01-12
-        summary_b30 = str(ws_sum["B30"].value or "")
-        assert "[ESS] [ESS.AD] Họp đột xuất chốt quy trình - Đã chốt với PM" in summary_b30
-        assert "[ESS-" not in summary_b30 and "[HRM-" not in summary_b30
-        assert wb_chk["01-12"]["O3"].value == "Đã triển khai"
-        assert wb_chk["01-12"]["O4"].value == "Trượt kế hoạch"
+        assert ws_sum["A4"].value == 2
+        assert ws_sum["F4"].value == 1  # Only ESS.FR.079 Hoàn thành
+        assert ws_sum["C4"].value == 1  # HRM.AD.000 Đang thực hiện
+        assert ws_sum["H22"].value == 2  # Two logs counted on 01-12
+        assert ws_sum["I22"].value == 1
+        assert ws_sum["G22"].value == 1  # One missed plan on 01-12
+        summary_b22 = str(ws_sum["B22"].value or "")
+        assert "[ESS] [ESS.FR.079] Cập nhật FSD, giao diện theo feedback - Đã chốt với PM" in summary_b22
+        assert wb_chk["01-12"]["M3"].value == "Đã triển khai"
+        assert wb_chk["01-12"]["M4"].value == "Trượt kế hoạch"
     finally:
         wb_chk.close()
 
